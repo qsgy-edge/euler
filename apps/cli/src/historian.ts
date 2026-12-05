@@ -41,7 +41,7 @@ export async function runHistorianDemo(sandbox: Sandbox, scenario: string, confi
     run.receive(randomUUID(), fixture.input);
     const deliver = (reply: ModelReply) => {
       const request = run.nextModel(); check(request, 'historian-fixture-request-missing');
-      const attempt = run.startModel(request, request.payload);
+      const attempt = run.startModel(request, request.payload, probe.transport.kind);
       check(run.maySend(attempt.attemptId, request.payload), 'historian-fixture-send-denied');
       console.log(JSON.stringify({ event: 'historian-foreground-request', request, attemptId: attempt.attemptId }));
       probe.transport.send(request.payload, attempt);

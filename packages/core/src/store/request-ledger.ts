@@ -46,6 +46,7 @@ export interface AssemblyMemoryUse {
 
 export interface RequestContext {
   windowId: string; cacheEpoch: string; prefixHash: string; operationHash: string;
+  policyVersion?: number; policyContentHash?: string;
   // The instruction selection belongs to the assembly; P3-only changes can retain the prefix epoch.
   guidanceRunId?: string; guidanceAssemblyId?: string; discoveryGrantId?: string;
 }

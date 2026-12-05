@@ -12,6 +12,7 @@ export type { GuidanceConfig, GuidanceTarget, GuidanceAssembly, InstructionSnaps
 export type { SkillRef, SkillEntry, SkillCatalog, SkillActivation } from './context/skill-catalog.ts';
 export type { GuidanceOperation, RecognizedConstraint, OwnerDirective, GuidanceResolution, GuidanceConflict, GuidanceExecution, SyntheticPermissions } from './context/guidance-conflicts.ts';
 export * from './contracts.ts';
+export { OWNER_POLICY_BYTE_LIMIT } from './context/active-policy.ts';
 export { AgentRun } from './context/agent-run.ts';
 export type { AgentHost, ModelRequest, NeutralRequest } from './context/agent-run.ts';
 export type { MemorySearchTrace, MemoryRetrievalReceipt, MemoryDelivery, RetrievalMeasurement } from './store/memory-retrieval.ts';

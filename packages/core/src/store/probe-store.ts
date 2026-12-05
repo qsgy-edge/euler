@@ -4,7 +4,9 @@ import { isLiveMemoryOperation, matchesMemoryApproval, memoryOperationSummary, p
 import { parseAnalysisArtifact } from '../context/analysis-artifacts.ts';
 import { assertHistorianReply, compartmentBody, isCompartmentEvidenceGap } from '../context/historian.ts';
 import type { Compartment, CompartmentBody, HistorianBounds } from '../context/historian.ts';
-import type { ExportSelection } from '../context/analysis-artifacts.ts';
+import type { AnalysisHeader, ExportSelection } from '../context/analysis-artifacts.ts';
+import { assertPolicyRef, policyMessage, validatePolicyText } from '../context/active-policy.ts';
+import type { PolicyArtifact, PolicyRef } from '../context/active-policy.ts';
 import { replayAgent, responseInputIds } from '../context/agent-state.ts';
 import type { AgentEvent, AgentStatus, ToolResult } from '../context/agent-state.ts';
 import { isUntypedRemember, parseMemoryProposal, parseOwnerAgreement, parseOwnerStatement } from '../context/owner-memory.ts';
@@ -19,13 +21,31 @@ import type { SnapshotFile, StoreSnapshot, SnapshotCleanupManifest } from './sna
 import { recoveryFileNames, restoreFile } from './snapshot-recovery.ts';
 import type { SnapshotRecoveryPlan, SnapshotRecoveryPreparation, SnapshotRecoveryReceipt } from './snapshot-recovery.ts';
 import type { ControlledFile } from '../context/file-contract.ts';
-import { check, localProjects, localScope, requireProject, sameBinding, sha256, sourceEventId, uuid, validateBudget } from '../contracts.ts';
+import { API_VERSION, check, localProjects, localScope, requireProject, sameBinding, sha256, sourceEventId, uuid, validateBudget } from '../contracts.ts';
 import type { Binding, ProbeBudget, SourceAck, SourceExcerpt } from '../contracts.ts';
-import { REQUEST_ENCODING, REQUEST_HASH_ALGORITHM, assemblyIdentityHash, chargedRequestTokens, deriveAssemblyState, freezeRequestPayload } from './request-ledger.ts';
+import { REQUEST_POLICY_HASH, REQUEST_ENCODING, REQUEST_HASH_ALGORITHM, assemblyIdentityHash, chargedRequestTokens, deriveAssemblyState, freezeRequestPayload } from './request-ledger.ts';
 import { MEMORY_QUERY_TOKENIZER, MEMORY_INDEX_TOKENIZER, MEMORY_RANKING_VERSION, SINGLE_HAN_QUERY_TOKENIZER, SINGLE_HAN_RANKING_VERSION,
   assertMemoryRetrievalReceipt, measureRetrievalResult, memoryDelivery, rankMemoryCandidates, retrievalResultHash } from './memory-retrieval.ts';
 import type { MemoryRank, MemorySearchTrace } from './memory-retrieval.ts';
 import type { RequestAssembly, RequestAssemblyInput, RequestAssemblyState, AssemblyMemoryUse, RequestAttempt, RequestEvent, RequestEventKind, RequestRun, RequestStatus, RequestReconciliation } from './request-ledger.ts';
+
+// Older ProbeSession and AgentRun attempts shared the API version as their transport tag.
+function legacyCountingAttempt(attempt: RequestAttempt, ledger: RequestStatus): boolean {
+  if (attempt.adapterVersion !== API_VERSION) return false;
+  const assembly = ledger.assemblies.find(item => item.assemblyId === attempt.assemblyId);
+  return assembly?.route === 'local-counting' && assembly.model === 'none'
+    && assembly.policyHash === REQUEST_POLICY_HASH && !assembly.context;
+}
+
+function hasNotReceivedEvidence(attempt: RequestAttempt, ledger: RequestStatus): boolean {
+  if (attempt.adapterVersion === API_VERSION && !legacyCountingAttempt(attempt, ledger)) return false;
+  return ledger.events.some(event => {
+    if (event.attemptId !== attempt.attemptId || event.kind !== 'model/request-attempt-reconciled@v1') return false;
+    const { evidence } = JSON.parse(event.payload) as { evidence: RequestReconciliation };
+    return evidence.outcome === 'not-received' && evidence.attemptId === attempt.attemptId && evidence.runId === attempt.runId
+      && evidence.payloadHash === attempt.payloadHash && evidence.byteLength === attempt.byteLength;
+  });
+}
 
 export interface FileIdentity { dev: string; ino: string }
 export interface BoundFile { path: string; identity: FileIdentity }
@@ -110,7 +130,19 @@ const memoryRelations = ['same-claim', 'distinct', 'supersedes', 'superseded-by'
 export interface MemoryComparison {
   schema: 'memory-comparison@1'; key: string; relation: typeof memoryRelations[number]; candidate: MemoryRecord; peer: MemoryRecord; feedback: SourceAck[];
 }
-type MemorySourceCheck = Map<string, 'checking' | 'checked'>;
+class MissingDiscoveryArchive extends Error {
+  readonly ref: SourceAck;
+  constructor(ref: SourceAck, cause: Error) { super('source-evidence-gap', { cause }); this.ref = ref; }
+}
+interface DiscoverySources {
+  activity: Activity;
+  projects: readonly string[];
+  assertRead(ref: SourceAck, publishedProject?: string): void;
+}
+interface MemorySourceCheck {
+  records: Map<string, 'checking' | 'checked'>;
+  discovery?: DiscoverySources;
+}
 
 interface CaptureScopeResolution {
   schema: 'capture-scope-resolution@1'; jobId: string; sessionId: string; scope: MemoryScope;
@@ -197,7 +229,7 @@ export type SearchResult = { kind: 'memory'; unitId: string; record: MemoryRecor
     projectId: string; targetProjectId: string; target: SearchTarget; exposureMode: 'status_only'; rank: null };
 export interface SearchPage { status: 'ready' | 'dirty' | 'unavailable'; results: SearchResult[];
   coverage: { allowedProjects: string[]; inspectedProjects: string[]; unavailableProjects: string[];
-    candidateCount: number | null; complete: false; reason: string | null };
+    unavailableReasons?: Record<string, string>; candidateCount: number | null; complete: false; reason: string | null };
   truncated: boolean; nextCursor: string | null; retrieval?: MemorySearchTrace }
 export interface SearchProjectionReceipt { jobId: string; eventId: string; status: 'done' | 'failed'; generation: number; reason: string | null }
 export interface ConflictOperation { status: 'committed' | 'no_op'; left: MemoryOperation; right: MemoryOperation; conflictSetId: string | null }
@@ -246,7 +278,7 @@ interface Fence {
 const DDL = `
 CREATE TABLE schema_meta (
   singleton INTEGER PRIMARY KEY CHECK(singleton=1), store_id TEXT NOT NULL REFERENCES owner_fences(store_id),
-  schema_version INTEGER NOT NULL CHECK(schema_version=31), ddl_hash TEXT NOT NULL,
+  schema_version INTEGER NOT NULL CHECK(schema_version=32), ddl_hash TEXT NOT NULL,
   app_id TEXT NOT NULL, os_user TEXT NOT NULL
 ) STRICT;
 CREATE TABLE owner_fences (
@@ -325,6 +357,12 @@ CREATE TABLE owner_activities (
   FOREIGN KEY(store_id,stream_id) REFERENCES execution_streams(store_id,stream_id),
   FOREIGN KEY(store_id, root_path, root_dev, root_ino) REFERENCES owner_fences(store_id, root_path, root_dev, root_ino)
 ) STRICT;
+CREATE TABLE owner_policies (
+  version INTEGER PRIMARY KEY CHECK(version>0), store_id TEXT NOT NULL REFERENCES owner_fences(store_id),
+  owner_id TEXT NOT NULL, content_hash TEXT NOT NULL, body TEXT NOT NULL
+) STRICT;
+CREATE TRIGGER immutable_owner_policy_update BEFORE UPDATE ON owner_policies BEGIN SELECT RAISE(ABORT,'append-only'); END;
+CREATE TRIGGER immutable_owner_policy_delete BEFORE DELETE ON owner_policies BEGIN SELECT RAISE(ABORT,'append-only'); END;
 CREATE TABLE sessions (
   session_id TEXT PRIMARY KEY, branch_id TEXT NOT NULL, store_id TEXT NOT NULL REFERENCES owner_fences(store_id),
   owner_id TEXT NOT NULL, host_id TEXT NOT NULL, project_id TEXT REFERENCES projects(project_id),
@@ -820,11 +858,11 @@ CREATE TRIGGER immutable_evolution_proposals_delete BEFORE DELETE ON evolution_p
 CREATE TRIGGER immutable_search_projection_jobs_update BEFORE UPDATE ON search_projection_jobs BEGIN SELECT RAISE(ABORT,'append-only'); END;
 CREATE TRIGGER immutable_search_projection_jobs_delete BEFORE DELETE ON search_projection_jobs WHEN euler_purge_writer()!=1 BEGIN SELECT RAISE(ABORT,'append-only'); END;
 CREATE INDEX memory_heads_eligibility ON memory_heads(lifecycle, verification, scope_kind, scope_id, scope_resolved);
-PRAGMA user_version=31;
+PRAGMA user_version=32;
 ` + ['project_rule_publications','capture_scope_sources','capture_scope_resolutions','session_project_bindings','workspaces','workspace_projects','memory_discovery_projects','memory_discovery_targets','presentation_targets','activation_batches','schema_meta','sessions','execution_streams','execution_events','memory_applicability','request_events','projects','project_resources','memory_scopes','conflict_sets','conflict_members','verification_evidence','proposal_evidence','proposal_source_units','projection_jobs','feedback_events','source_query_receipts','store_recovery_events','store_recovered_owners'].map(table => `
 CREATE TRIGGER immutable_${table}_update BEFORE UPDATE ON ${table} ${['request_events','execution_events','execution_streams','store_recovery_events'].includes(table) ? 'WHEN euler_purge_writer()!=1 ' : ''}BEGIN SELECT RAISE(ABORT,'append-only'); END;
 CREATE TRIGGER immutable_${table}_delete BEFORE DELETE ON ${table} WHEN euler_purge_writer()!=1 BEGIN SELECT RAISE(ABORT,'append-only'); END;
-`).join('') + ['project_rule_publications','capture_scope_sources','intent_tasks','capture_scope_resolutions','session_project_bindings','memory_heads','intent_heads','owner_fences','host_operation_delivery','workspaces','workspace_projects','host_presentations','pending_operations','presentation_targets','activation_batches','schema_meta','sessions','intent_events','owner_activities','maintenance_residuals','execution_streams','execution_events','request_runs','request_events','request_assemblies','request_attempts','memory_records','memory_revisions','memory_events','memory_applicability','capture_jobs','provenance_refs',
+`).join('') + ['owner_policies','project_rule_publications','capture_scope_sources','intent_tasks','capture_scope_resolutions','session_project_bindings','memory_heads','intent_heads','owner_fences','host_operation_delivery','workspaces','workspace_projects','host_presentations','pending_operations','presentation_targets','activation_batches','schema_meta','sessions','intent_events','owner_activities','maintenance_residuals','execution_streams','execution_events','request_runs','request_events','request_assemblies','request_attempts','memory_records','memory_revisions','memory_events','memory_applicability','capture_jobs','provenance_refs',
   'verification_runs','verification_evidence','proposal_evidence','proposal_source_units','projection_jobs','feedback_events','search_projection_jobs','source_projection_jobs','conflict_sets','conflict_members','evolution_proposals','memory_discovery_grants','memory_discovery_targets','source_appends','source_units','source_query_receipts','host_info_batches','capture_work','compartments','store_snapshots','store_restores','store_recovery_events','store_recovered_owners'].map(table => `
 CREATE TRIGGER owned_${table}_insert BEFORE INSERT ON ${table}
 WHEN euler_store_writer()!=1 BEGIN SELECT RAISE(ABORT,'store-owned-identity'); END;
@@ -863,7 +901,7 @@ export class ProbeStore {
   readonly #storeId: string;
   readonly #binding: Binding;
   readonly #resources: StoreResources;
-  readonly #queryRequest: ((attempt: RequestAttempt) => RequestReconciliation) | undefined;
+  readonly #queryRequest: ((attempt: RequestAttempt, legacyCounting: boolean) => RequestReconciliation) | undefined;
   readonly #readSource: ((input: SourceAck) => { text: string; role?: 'user' | 'assistant' | 'tool' }) | undefined;
   #depth = 0;
   #committingOperation: string | null = null;
@@ -872,7 +910,7 @@ export class ProbeStore {
   readonly #purgeInputs = new WeakMap<PurgeInput, { text: string; tokens: Set<string>; epoch: number; coordinator: string }>();
 
   constructor(resources: StoreResources, storeId: string, binding: Binding, initialize = false,
-    readSource?: (input: SourceAck) => { text: string; role?: 'user' | 'assistant' | 'tool' }, appId = 'euler', queryRequest?: (attempt: RequestAttempt) => RequestReconciliation) {
+    readSource?: (input: SourceAck) => { text: string; role?: 'user' | 'assistant' | 'tool' }, appId = 'euler', queryRequest?: (attempt: RequestAttempt, legacyCounting: boolean) => RequestReconciliation) {
     this.#queryRequest = queryRequest;
     this.#readSource = readSource;
     this.#storeId = storeId;
@@ -881,8 +919,7 @@ export class ProbeStore {
     this.#verifyResources();
     this.#db = new DatabaseSync(resources.store.path);
     try {
-      this.#db.function('euler_store_writer', () => this.#depth > 0 ? 1 : 0);
-      this.#db.function('euler_purge_writer', () => this.#depth > 0 && this.#purging ? 1 : 0);
+      this.#registerSqlFunctions();
       this.#db.exec('PRAGMA busy_timeout=2000; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;');
       const version = this.#db.prepare('PRAGMA user_version').get()!.user_version;
       if (initialize) {
@@ -896,15 +933,15 @@ export class ProbeStore {
             .run(storeId, binding.ownerId, binding.hostId, resources.root.path, resources.root.identity.dev, resources.root.identity.ino,
               resources.store.path, resources.store.identity.dev, resources.store.identity.ino);
           this.#insertSession(binding, resources.source);
-          this.#db.prepare('INSERT INTO schema_meta VALUES (1,?,31,?,?,?)')
+          this.#db.prepare('INSERT INTO schema_meta VALUES (1,?,32,?,?,?)')
             .run(storeId, probeSchemaDigest, appId, userInfo().username);
         });
       } else {
-        check(version === 31, 'unsupported-probe-schema');
+        check(version === 32, 'unsupported-probe-schema');
         check(this.#db.prepare('PRAGMA journal_mode').get()!.journal_mode === 'wal', 'invalid-journal-mode');
       }
       const schema = this.#db.prepare('SELECT * FROM schema_meta WHERE singleton=1').get();
-      check(schema && schema.store_id === storeId && schema.schema_version === 31 && schema.ddl_hash === probeSchemaDigest
+      check(schema && schema.store_id === storeId && schema.schema_version === 32 && schema.ddl_hash === probeSchemaDigest
         && schema.app_id === appId && schema.os_user === userInfo().username, 'store-schema-identity-mismatch');
       const row = this.#db.prepare('SELECT * FROM owner_fences WHERE store_id=?').get(storeId);
       check(row && row.owner_id === binding.ownerId && row.host_id === binding.hostId, 'store-binding-mismatch');
@@ -949,6 +986,54 @@ export class ProbeStore {
     check(row, 'store-binding-mismatch');
     return { ownerId: this.#binding.ownerId, hostId: this.#binding.hostId, projectId: row.project_id === null ? null : String(row.project_id),
       sessionId, branchId: String(row.branch_id) };
+  }
+
+  #policyArtifact(row: Record<string, unknown>): PolicyArtifact {
+    const { body, owner_id, store_id, version, content_hash } = row;
+    check(typeof body === 'string' && owner_id === this.#binding.ownerId && store_id === this.#storeId
+      && typeof version === 'number' && Number.isSafeInteger(version) && version > 0
+      && typeof content_hash === 'string' && content_hash === sha256(body), 'policy-evidence-gap');
+    validatePolicyText(body);
+    return { ownerId: owner_id, storeId: store_id, version, contentHash: content_hash, text: body };
+  }
+
+  #activePolicy(): PolicyArtifact | null {
+    const row = this.#db.prepare('SELECT * FROM owner_policies ORDER BY version DESC LIMIT 1').get();
+    return row ? this.#policyArtifact(row) : null;
+  }
+
+  activePolicy(activity: Activity): PolicyArtifact | null {
+    return this.withActivity(activity, () => this.#activePolicy());
+  }
+
+  activatePolicy(activity: Activity, ownerId: string, text: string): Omit<PolicyArtifact, 'text'> {
+    check(this.#depth === 0, 'policy-activation-inside-transaction');
+    return this.withActivity(activity, () => {
+      const stream = this.#readStream(activity.streamId);
+      check(stream.ownerKind === 'session' && ownerId === this.#binding.ownerId, 'policy-owner-required');
+      this.#assertStreamNotRecovered(activity.streamId);
+      validatePolicyText(text);
+      const prior = this.#activePolicy(), contentHash = sha256(text);
+      const receipt = { ownerId, storeId: this.#storeId, version: prior?.version ?? 0, contentHash };
+      if (prior?.text === text) return receipt;
+      receipt.version++;
+      this.#db.prepare('INSERT INTO owner_policies(version,store_id,owner_id,content_hash,body) VALUES (?,?,?,?,?)')
+        .run(receipt.version, receipt.storeId, ownerId, contentHash, text);
+      // Select only the last epoch transition of each still-dispatchable run, across sessions in this store.
+      const epochs = this.#db.prepare(`SELECT e.run_id,e.payload,e.hash FROM request_runs r JOIN request_events e
+        ON e.run_id=r.run_id AND e.seq=(SELECT max(t.seq) FROM request_events t WHERE t.run_id=r.run_id
+          AND t.kind='agent/event@v1' AND json_extract(t.payload,'$.event.kind') IN ('cache-epoch-opened','cache-epoch-invalidated','terminal'))
+        WHERE r.state='authorized' AND r.redacted=0 AND json_extract(e.payload,'$.event.kind')='cache-epoch-opened'`).all();
+      for (const row of epochs) {
+        const runId = String(row.run_id), payload = String(row.payload);
+        check(sha256(payload) === row.hash, 'ledger-evidence-gap');
+        const { cacheEpoch } = JSON.parse(payload).event;
+        uuid(cacheEpoch);
+        this.#requestEvent(runId, 'agent/event@v1', null, JSON.stringify({ runId,
+          event: { kind: 'cache-epoch-invalidated', cacheEpoch, reason: 'owner-policy-activated' } }), activity.id);
+      }
+      return receipt;
+    });
   }
 
   sessionProject(activity: Activity): SessionProject | null {
@@ -1138,15 +1223,27 @@ export class ProbeStore {
     });
   }
 
-  assertRetrievedMemory(activity: Activity, snapshot: MemoryRecord, grantId?: string): void {
+  assertRetrievedMemory(activity: Activity, snapshot: MemoryRecord, grantId?: string, coveredProjects?: readonly string[]): void {
     this.withActivity(activity, () => {
-      const projects = grantId ? this.#discoveryProjects(activity, grantId).projects : localProjects(this.#binding);
-      const current = this.#readMemoryUnsafe(snapshot.recordId, projects);
+      const allowed = grantId ? this.#discoveryProjects(activity, grantId).projects : localProjects(this.#binding);
+      const projects = coveredProjects ?? allowed;
+      check(projects.every(project => allowed.includes(project)), 'discovery-not-authorized');
+      const current = this.#readMemoryHead(snapshot.recordId, projects);
       check(current.headEventId === snapshot.headEventId && current.hash === snapshot.hash
         && current.lifecycle === 'active' && current.verification === 'verified' && !current.conflictSetId
         && !memoryTemporalStatus(current, Date.now()), 'memory-stale');
-      this.#validateMemorySources(current, projects);
-      this.#assertRawSourceAccess(activity, current.source, projects);
+      this.#validateMemorySources(current, projects, grantId ? this.#discoverySourceChecks(activity, projects, allowed) : undefined);
+      if (!grantId) this.#assertRawSourceAccess(activity, current.source, projects);
+    });
+  }
+
+  discoveryBudgetBlock(activity: Activity, grantId: string, trace: MemorySearchTrace): 'task-query-budget-exhausted' | 'task-budget-exhausted' | null {
+    return this.withActivity(activity, () => {
+      const grant = this.#discoveryProjects(activity, grantId);
+      if (!grant.remainingQueries) return 'task-query-budget-exhausted';
+      if (!grant.remaining || !trace.candidates.some(hit => (hit.decision === 'page-result-limit' || hit.decision === 'page-byte-budget')
+        && hit.measurement.byteLength <= grant.remainingBytes)) return 'task-budget-exhausted';
+      return null;
     });
   }
 
@@ -1286,11 +1383,11 @@ export class ProbeStore {
       contentHash: String(row[approval ? 'approval_content_hash' : 'source_content_hash']) };
   }
 
-  #publicationApproval(unit: SourceUnit, intent?: Intent): void {
+  #publicationApproval(unit: SourceUnit, intent?: Intent, discovery?: DiscoverySources): void {
     const approval = unit.approval;
     check(approval && sameBinding(approval.binding, unit.ref.binding) && approval.eventId !== unit.ref.eventId,
       'source-publication-approval-required');
-    const decision = this.#archiveRef(approval);
+    const decision = this.#archiveRef(approval, discovery);
     check(!this.#isCaptureOutput(approval), 'source-derived');
     check(decision.role === 'user' && Buffer.byteLength(decision.text) <= 8192, 'source-publication-approval-required');
     let value: Record<string, unknown>;
@@ -1314,7 +1411,7 @@ export class ProbeStore {
       supersedes: input.supersedes ?? null, approval: input.approval ?? null }));
   }
 
-  #sourceUnit(unitId: string): { unit: SourceUnit; text: string } {
+  #sourceUnit(unitId: string, discovery?: DiscoverySources, expectedProject?: string): { unit: SourceUnit; text: string } {
     uuid(unitId);
     const row = this.#db.prepare('SELECT * FROM source_units WHERE unit_id=? AND owner_id=?')
       .get(unitId, this.#binding.ownerId);
@@ -1343,10 +1440,13 @@ export class ProbeStore {
     check(this.#sourceUnitRequestHash(unit) === stored.request_hash, 'source-evidence-gap');
     const project = this.#db.prepare('SELECT owner_id FROM projects WHERE project_id=?').get(unit.projectId);
     check(project?.owner_id === this.#binding.ownerId, 'source-evidence-gap');
-    this.#publicationApproval(unit);
+    if (expectedProject !== undefined) check(unit.projectId === expectedProject, 'source-scope-mismatch');
+    discovery?.assertRead(unit.ref, unit.projectId);
+    discovery?.assertRead(unit.approval, unit.projectId);
+    this.#publicationApproval(unit, undefined, discovery);
     check(!this.#isCaptureOutput(unit.ref), 'source-evidence-gap');
-    const raw = this.#archiveRef(unit.ref).text;
-    this.#analysisReferences(raw);
+    const raw = this.#archiveRef(unit.ref, discovery).text;
+    this.#analysisReferences(raw, discovery, 'published-section');
     const points = Array.from(raw);
     check(unit.offset + unit.length <= points.length, 'source-evidence-gap');
     const text = points.slice(unit.offset, unit.offset + unit.length).join('');
@@ -1355,9 +1455,18 @@ export class ProbeStore {
   }
 
   readonly #checkingAnalysis = new Set<string>();
-  #analysisReferences(text: string): void {
+  #assertAnalysisTask(activity: Activity, header: AnalysisHeader): void {
+    const intent = this.readIntent(activity);
+    check(intent?.status === 'active' && intent.intentId === header.intentId, 'analysis-task-not-active');
+    for (const { request } of header.evidence) if ('unitId' in request && request.grantId) {
+      const grant = this.#db.prepare('SELECT state,intent_id,session_id FROM memory_discovery_grants WHERE grant_id=?').get(request.grantId);
+      check(grant?.state === 'active' && grant.intent_id === intent.intentId && grant.session_id === this.#binding.sessionId, 'discovery-not-authorized');
+    }
+  }
+  #analysisReferences(text: string, discovery?: DiscoverySources, access: 'full' | 'published-section' = 'full'): void {
     const parsed = parseAnalysisArtifact(text);
     if (!parsed) return;
+    if (discovery && access === 'full') this.#assertAnalysisTask(discovery.activity, parsed.header);
     const key = sha256(text);
     check(!this.#checkingAnalysis.has(key) && this.#checkingAnalysis.size < 16, 'analysis-reference-cycle');
     this.#checkingAnalysis.add(key);
@@ -1370,11 +1479,12 @@ export class ProbeStore {
         let source: string;
         if ('ref' in request) {
           check(!this.#isCaptureOutput(request.ref), 'source-derived');
-          source = this.#archiveRef(request.ref).text;
-          this.#analysisReferences(source);
-        } else if (this.#db.prepare('SELECT 1 FROM source_units WHERE unit_id=?').get(request.unitId)) source = this.#sourceUnit(request.unitId).text;
+          discovery?.assertRead(request.ref);
+          source = this.#archiveRef(request.ref, discovery).text;
+          this.#analysisReferences(source, discovery);
+        } else if (this.#db.prepare('SELECT 1 FROM source_units WHERE unit_id=?').get(request.unitId)) source = this.#sourceUnit(request.unitId, discovery).text;
         else {
-          this.#proposalForProjects(request.unitId, this.#registeredProjects());
+          this.#proposalForProjects(request.unitId, discovery?.projects ?? this.#registeredProjects(), this.#binding, discovery);
           source = String(this.#db.prepare('SELECT payload FROM evolution_proposals WHERE proposal_id=?').get(request.unitId)!.payload);
         }
         const excerpt = Array.from(source).slice(request.offset, request.offset + request.limit).join('');
@@ -1385,13 +1495,14 @@ export class ProbeStore {
         check(!this.#isCaptureOutput(exported.approval), 'source-derived');
         for (const item of exported.selection) {
           const unit = this.#db.prepare('SELECT unit_id FROM source_units WHERE unit_id=?').get(item.unitId);
-          if (unit) check(this.#sourceUnit(item.unitId).unit.contentHash === item.hash, 'analysis-evidence-gap');
-          else check(this.#proposalForProjects(item.unitId, this.#registeredProjects()).hash === item.hash, 'analysis-evidence-gap');
+          if (unit) check(this.#sourceUnit(item.unitId, discovery).unit.contentHash === item.hash, 'analysis-evidence-gap');
+          else check(this.#proposalForProjects(item.unitId, discovery?.projects ?? this.#registeredProjects(), this.#binding, discovery).hash === item.hash, 'analysis-evidence-gap');
         }
       }
       if (parsed.header.supersedes) {
         check(!this.#isCaptureOutput(parsed.header.supersedes), 'source-derived');
-        const prior = parseAnalysisArtifact(this.#archiveRef(parsed.header.supersedes).text);
+        discovery?.assertRead(parsed.header.supersedes);
+        const prior = parseAnalysisArtifact(this.#archiveRef(parsed.header.supersedes, discovery).text);
         check(prior && prior.header.artifactId === parsed.header.artifactId
           && prior.header.version + 1 === parsed.header.version, 'analysis-version-mismatch');
       }
@@ -1538,6 +1649,13 @@ export class ProbeStore {
         .run(payload, sha256(payload), source.binding.sessionId, source.eventId);
       this.#archiveRef(source);
     });
+  }
+
+  #registerSqlFunctions(): void {
+    this.#db.function('euler_store_writer', () => this.#depth > 0 ? 1 : 0);
+    this.#db.function('euler_purge_writer', () => this.#depth > 0 && this.#purging ? 1 : 0);
+    this.#db.function('euler_memory_text_matches', { deterministic: true }, (text, hash, indexed) =>
+      typeof text === 'string' && sha256(text) === hash && indexedMemoryText(text) === indexed ? 1 : 0);
   }
 
   #verifyResources(): void {
@@ -1827,8 +1945,7 @@ export class ProbeStore {
           && previous.attempts.every(attempt => attempt.outcome !== 'unknown-sent');
         const unresolved = !settledRuntime && (Boolean(runtime && (!runtime.terminal || runtime.tools.some(tool => !tool.result || tool.result.outcome === 'unknown')))
           || previous.attempts.some(attempt => attempt.outcome === 'received' || (attempt.outcome === 'unknown-sent'
-          && !previous.events.some(event => event.attemptId === attempt.attemptId && event.kind === 'model/request-attempt-reconciled@v1'
-            && (JSON.parse(event.payload) as { evidence: { outcome: string } }).evidence.outcome === 'not-received'))));
+          && !hasNotReceivedEvidence(attempt, previous))));
         check((!unresolved && !previous.events.some(event => event.kind === 'run-recovery-gap'))
           || input.acceptDuplicateRisk === true, 'duplicate-risk-approval-required');
         this.#verifyRequestSources(previous.assemblies, undefined, null);
@@ -1950,6 +2067,14 @@ export class ProbeStore {
           && /^[a-f0-9]{64}$/.test(input.context.operationHash), 'invalid-context-identity');
       }
       this.#assertAgentContext(activity, this.requestStatus(activity, input.runId), input);
+      if (input.context) {
+        const opening = this.#db.prepare("SELECT payload FROM request_events WHERE run_id=? AND kind='agent/event@v1' ORDER BY seq LIMIT 1").get(input.runId)!;
+        const expected = policyMessage(this.#activePolicy(), JSON.parse(String(opening.payload)).event.files);
+        const wire = JSON.parse(input.payload);
+        check(wire?.schema === 'euler-model@1' && wire.messages === undefined && wire.p0?.policy === expected
+          || wire?.schema === undefined && Array.isArray(wire?.messages) && wire.messages[0]?.role === 'system' && wire.messages[0].content === expected,
+        'assembly-policy-mismatch');
+      }
       const usedMemories = input.usedMemories ?? [];
       check(Array.isArray(usedMemories) && usedMemories.length <= (input.context ? input.budget.maxToolCalls * 8 : 16)
         && new Set(usedMemories.map(item => item.recordId)).size === usedMemories.length, 'invalid-assembly-selection');
@@ -2112,6 +2237,8 @@ export class ProbeStore {
     check(assembly.context, 'context-identity-required');
     const agent = this.#readAgentLedger(status);
     const current = agent.cacheEpoch;
+    const policy = this.#activePolicy();
+    check(assembly.context.policyVersion === policy?.version && assembly.context.policyContentHash === policy?.contentHash, 'policy-stale');
     for (const selected of agent.windows.at(-1)?.compartments ?? []) {
       const compartment = this.readCompartment(activity, selected.jobId);
       check(sameSourceAck(compartment.source, selected.source)
@@ -2131,7 +2258,8 @@ export class ProbeStore {
       const text = this.#archiveRef(sources[0]!).text;
       check(Buffer.byteLength(text) === selected.byteLength, 'guidance-snapshot-stale');
       const instruction = JSON.parse(text) as { schema: string; intent: RequestAssemblyInput['intent'];
-        membership: ReturnType<ProbeStore['guidanceMembership']>; problems: string[] };
+        membership: ReturnType<ProbeStore['guidanceMembership']>; ownerPolicy?: PolicyRef; problems: string[] };
+      assertPolicyRef(policy, instruction.ownerPolicy);
       check(instruction.schema === 'instruction-snapshot@1' && instruction.problems.length === 0
         && JSON.stringify(instruction.intent) === JSON.stringify(assembly.intent), 'guidance-snapshot-stale');
       check(JSON.stringify(instruction.membership) === JSON.stringify(this.guidanceMembership(activity,
@@ -2302,12 +2430,16 @@ export class ProbeStore {
       // Establish absence before reading the receiver, so a final send between
       // an empty observation and process exit cannot be mistaken for absence.
       const senderAbsent = Boolean(owner?.pid && processAbsent(Number(owner.pid)));
-      const evidence = this.#queryRequest(attempt);
+      const legacyCounting = legacyCountingAttempt(attempt, status);
+      const evidence = this.#queryRequest(attempt, legacyCounting);
       check(evidence.attemptId === attemptId && evidence.runId === attempt.runId
         && evidence.payloadHash === attempt.payloadHash && evidence.byteLength === attempt.byteLength
         && /^[0-9a-f]{64}$/.test(evidence.receiptHash)
         && ['received', 'not-received'].includes(evidence.outcome), 'invalid-reconciliation-evidence');
-      if (evidence.outcome === 'not-received') check(senderAbsent, 'attempt-owner-still-live');
+      if (evidence.outcome === 'not-received') {
+        check(attempt.adapterVersion !== API_VERSION || legacyCounting, 'reconciliation-reader-unavailable');
+        check(senderAbsent, 'attempt-owner-still-live');
+      }
       this.#verifyRequestSources(status.assemblies, undefined, attempt.assemblyId);
       check(!status.events.some(event => event.attemptId === attemptId && event.kind === 'model/request-attempt-reconciled@v1'), 'attempt-already-reconciled');
       this.#requestEvent(status.run.runId, 'model/request-attempt-reconciled@v1', attemptId, JSON.stringify({
@@ -2496,6 +2628,10 @@ export class ProbeStore {
       const result = replayAgent([...events, event], ledger.attempts.length);
       if ('source' in event) this.#validateSource(event.source);
       if (event.kind === 'opened' && event.discoveryGrantId) uuid(event.discoveryGrantId);
+      if (event.kind === 'cache-epoch-opened') {
+        const policy = this.#activePolicy();
+        check(event.policyVersion === policy?.version && event.policyContentHash === policy?.contentHash, 'policy-stale');
+      }
       if (event.kind === 'source-access') {
         uuid(event.sourceEventId);
         if (event.discoveryGrantId !== null) uuid(event.discoveryGrantId);
@@ -4342,7 +4478,7 @@ export class ProbeStore {
         if (old) this.#db.prepare('DELETE FROM search_fts WHERE rowid=?').run(Number(old.rowid));
         this.#db.prepare('DELETE FROM search_documents WHERE unit_id=?').run(record.recordId);
         if (exposure) {
-          const indexed = `${normalizeSearchText(record.content)} ${cjkBigrams(record.content)}`.trim();
+          const indexed = indexedMemoryText(record.content);
           this.#db.prepare(`INSERT INTO search_documents
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(record.recordId, this.#binding.ownerId, record.recordId, record.revisionId,
             this.#memoryProject(record), record.scope.kind, record.scope.id, record.lifecycle, record.verification, exposure, indexed,
@@ -4372,7 +4508,7 @@ export class ProbeStore {
         const exposure = memoryProjectionExposure(record);
         if (!exposure) continue;
         if (exposure === 'normal') this.#validateMemorySources(record);
-        const indexed = `${normalizeSearchText(record.content)} ${cjkBigrams(record.content)}`.trim();
+        const indexed = indexedMemoryText(record.content);
         const generation = record.revision;
         this.#db.prepare(`INSERT INTO search_documents VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(record.recordId, this.#binding.ownerId,
           record.recordId, record.revisionId, this.#memoryProject(record), record.scope.kind, record.scope.id, record.lifecycle,
@@ -4783,8 +4919,31 @@ export class ProbeStore {
     });
   }
 
+  // A projection label alone cannot localize a fault. Shared scopes, orphan rows and
+  // conflicting identities do not establish that the rest of a grant is unaffected.
+  #isolatedMemoryProject(id: unknown, projects: readonly string[], sourceError?: Error): string | null {
+    if (typeof id !== 'string') return null;
+    const owner = this.#db.prepare(`SELECT h.scope_id FROM memory_heads h JOIN memory_records r USING(record_id)
+      WHERE h.record_id=? AND r.owner_id=? AND h.scope_kind='project' AND NOT EXISTS (
+        SELECT 1 FROM search_documents d WHERE (d.record_id=h.record_id OR d.unit_id=h.record_id)
+        AND (d.unit_id!=h.record_id OR d.record_id!=h.record_id OR d.owner_kind!='memory' OR d.owner_id!=r.owner_id
+          OR d.project_id!=h.scope_id OR d.scope_id!=h.scope_id OR d.scope_kind!='project'
+          OR NOT EXISTS (SELECT 1 FROM memory_revisions v WHERE v.revision_id=d.revision_id AND v.record_id=h.record_id)))`).get(id, this.#binding.ownerId);
+    if (!owner || !projects.includes(String(owner.scope_id))) return null;
+    const project = String(owner.scope_id);
+    try {
+      const head = this.#readMemoryHead(id, [project]);
+      if (this.#memoryProject(head) !== project) return null;
+      if (sourceError !== undefined) {
+        // The actual failed source (including corroboration), not merely the matched head, must belong to this project.
+        if (!(sourceError instanceof MissingDiscoveryArchive) || !this.#sourceAllowedForScope(sourceError.ref, head.scope)) return null;
+      }
+      return project;
+    } catch { return null; }
+  }
+
   searchMemories(activity: Activity, request: SearchRequest): SearchPage {
-    return this.withActivity(activity, () => {
+    const page = this.withActivity(activity, (): SearchPage | null => {
       check(request && typeof request === 'object' && Object.keys(request).every(key =>
         ['query','limit','byteBudget','cursor','grantId','target','noActiveProject','mode'].includes(key)), 'invalid-search-request');
       check(request.noActiveProject === undefined || request.noActiveProject === true, 'invalid-search-request');
@@ -4800,24 +4959,42 @@ export class ProbeStore {
       const groups = [...new Map(queryGroups.map(group => [`${group.kind}:${group.text}`, group])).values()];
       const grant = request.grantId ? this.#discoveryProjects(activity, request.grantId) : null;
       check(!grant || request.target === undefined, 'invalid-search-target');
+      let cursor: { schema: string; scope: string; fingerprint: string; offset: number } | undefined;
+      if (request.cursor !== undefined) {
+        check(typeof request.cursor === 'string' && request.cursor.length <= 2048, 'invalid-search-cursor');
+        try { cursor = JSON.parse(Buffer.from(request.cursor, 'base64url').toString('utf8')); }
+        catch { throw new Error('invalid-search-cursor'); }
+        check(cursor?.schema === 'memory-search-cursor@2' && typeof cursor.scope === 'string' && typeof cursor.fingerprint === 'string'
+          && Number.isSafeInteger(cursor.offset) && cursor.offset > 0, 'invalid-search-cursor');
+      }
       const projects = grant?.projects ?? localProjects(this.#binding);
       const coverage: SearchPage['coverage'] = { allowedProjects: projects, inspectedProjects: [], unavailableProjects: [],
         candidateCount: null, complete: false, reason: null };
       const unavailableCoverage = (reason: string): SearchPage['coverage'] =>
         ({ ...coverage, unavailableProjects: projects, reason });
+      const stop = (status: 'dirty' | 'unavailable', reason: string): SearchPage =>
+        ({ status, results: [], coverage: unavailableCoverage(reason), truncated: true, nextCursor: null });
+      const canIsolate = Boolean(grant && projects.length > 1);
+      const projectGaps = new Map<string, string>();
+      const isolate = (id: unknown, reason: string, sourceError?: Error) => {
+        if (!canIsolate) return false;
+        const project = this.#isolatedMemoryProject(id, projects, sourceError);
+        if (!project) return false;
+        projectGaps.set(project, reason);
+        return true;
+      };
       if (!grant && (this.#binding.projectId === null || request.noActiveProject)) return { status: 'ready', results: [],
         coverage: { ...coverage, allowedProjects: [], inspectedProjects: [], reason: 'no-active-project' },
         truncated: false, nextCursor: null };
       if (grant) {
-        if (grant.remainingQueries === 0) return { status: 'unavailable', results: [],
-          coverage: unavailableCoverage('task-query-budget-exhausted'), truncated: true, nextCursor: null };
+        if (grant.remainingQueries === 0) return stop('unavailable', 'task-query-budget-exhausted');
         const charged = this.#db.prepare(`UPDATE memory_discovery_grants SET used_queries=used_queries+1
           WHERE grant_id=? AND state='active' AND used_queries<max_queries`).run(request.grantId!);
         check(charged.changes === 1, 'discovery-budget-stale');
       }
       const ids = projects.map(() => '?').join(',');
       const scopeArgs = this.#searchScopeArgs(projects);
-      const sourceSql = grant ? ` AND (CASE WHEN h.scope_kind='project' THEN h.scope_id ELSE v.source_project_id END) IN (${ids})` : '';
+      const sourcesIn = (slots: string) => grant ? ` AND (CASE WHEN h.scope_kind='project' THEN h.scope_id ELSE v.source_project_id END) IN (${slots})` : '';
       const projectedSourceSql = grant ? ` AND d.project_id IN (${ids})` : '';
       const canonical = `JOIN memory_records r ON r.record_id=h.record_id
         JOIN memory_revisions v ON v.revision_id=h.revision_id
@@ -4829,68 +5006,99 @@ export class ProbeStore {
             OR d.tokenizer_version!='latin-cjk@3' OR d.source_seq!=v.revision
             OR d.exposure_mode!=CASE WHEN h.verification='verified' AND h.conflict_set_id IS NULL THEN 'normal' ELSE 'status_only' END
             OR d.revision_id!=h.revision_id OR d.lifecycle!=h.lifecycle OR d.verification!=h.verification`;
-      if (!literal) {
-        const missing = this.#db.prepare(`SELECT 1 FROM memory_heads h ${canonical}
-          WHERE r.owner_id=? AND ${this.#searchScopeSql('h', projects)}${sourceSql} AND ${active}
-            AND (${indexLag}) LIMIT 1`).get(this.#binding.ownerId, ...scopeArgs, ...(grant ? projects : []));
-        const extra = this.#db.prepare(`SELECT 1 FROM search_documents d
+      const checkIndex = (): SearchPage | null => {
+        const args = [this.#binding.ownerId, ...scopeArgs, ...(grant ? projects : [])];
+        // Postings can agree with incorrect projected text, even for non-matches. Shared damage must
+        // stop both lanes, including shared rows sourced from a project the literal scan will exclude.
+        let textGap = '';
+        if (canIsolate) {
+          const mismatch = 'NOT euler_memory_text_matches(v.content,v.content_hash,d.content)';
+          textGap = literal ? ` OR (h.scope_kind!='project' AND ${mismatch})` : ` OR ${mismatch}`;
+        }
+        // A retired head must have no projection under either identity. Its old row's owner and
+        // scope labels cannot decide whether to check it against the authorized canonical head.
+        const retired = canIsolate ? ` OR (NOT (${active}) AND EXISTS (SELECT 1 FROM search_documents old
+          WHERE old.record_id=h.record_id OR old.unit_id=h.record_id))` : '';
+        const gapLimit = canIsolate ? SEARCH_CANDIDATE_LIMIT + 1 : 1;
+        // Each side is keyed by record_id. Limit each scan, then count the same discrepancy only once.
+        const gaps = this.#db.prepare(`WITH head_gaps AS (SELECT h.record_id FROM memory_heads h ${canonical}
+          WHERE r.owner_id=? AND ${this.#searchScopeSql('h', projects)}${sourcesIn(ids)} AND ((${active} AND (${indexLag}${textGap}))${retired}) LIMIT ?
+          ), projection_gaps AS (SELECT h.record_id FROM search_documents d
           LEFT JOIN memory_heads h ON h.record_id=d.record_id
           LEFT JOIN memory_records r ON r.record_id=d.record_id
           LEFT JOIN memory_revisions v ON v.revision_id=h.revision_id
           WHERE d.owner_kind='memory' AND d.owner_id=? AND ${this.#searchScopeSql('d', projects)}${projectedSourceSql}
             AND (h.record_id IS NULL OR r.record_id IS NULL OR v.revision_id IS NULL OR h.lifecycle!='active'
-              OR h.scope_resolved!=1 OR ${indexLag}) LIMIT 1`)
-          .get(this.#binding.ownerId, ...scopeArgs, ...(grant ? projects : []));
-        if (missing || extra) return { status: 'dirty', results: [], coverage: unavailableCoverage('index-lag'), truncated: true, nextCursor: null };
+              OR h.scope_resolved!=1 OR ${indexLag}) LIMIT ?)
+          SELECT record_id FROM head_gaps UNION SELECT record_id FROM projection_gaps LIMIT ?`)
+          .all(...args, gapLimit, ...args, gapLimit, gapLimit);
+        if (gaps.length > SEARCH_CANDIDATE_LIMIT || gaps.some(row => !isolate(row.record_id, 'index-lag'))) return stop('dirty', 'index-lag');
         try { this.#db.exec("INSERT INTO search_fts(search_fts,rank) VALUES ('integrity-check',1)"); }
-        catch { return { status: 'dirty', results: [], coverage: unavailableCoverage('fts-integrity-gap'), truncated: true, nextCursor: null }; }
+        catch { return stop('dirty', 'fts-integrity-gap'); }
+        return null;
+      };
+      if (!literal || canIsolate) {
+        const failure = checkIndex();
+        if (failure) return failure;
+        if (projectGaps.size === projects.length || (!terms.length && projectGaps.size)) return stop('dirty', 'index-lag');
       }
       if (!terms.length) return { status: 'ready', results: [], coverage: { ...coverage, reason: 'unsupported-query' }, truncated: false, nextCursor: null };
-      if (terms.length > 16) return { status: 'unavailable', results: [],
-        coverage: unavailableCoverage('query-term-limit'), truncated: true, nextCursor: null };
-      if (grant && (grant.remaining === 0 || grant.remainingBytes === 0)) return { status: 'unavailable', results: [],
-        coverage: unavailableCoverage('task-budget-exhausted'), truncated: true, nextCursor: null };
+      if (terms.length > 16) return stop('unavailable', 'query-term-limit');
+      if (grant && (grant.remaining === 0 || grant.remainingBytes === 0)) return stop('unavailable', 'task-budget-exhausted');
       const match = terms.map(term => `"${term.replaceAll('"', '""')}"`).join(' OR ');
-      const visible = `d.owner_kind='memory' AND d.owner_id=? AND ${this.#searchScopeSql('d', projects)}${projectedSourceSql}`;
-      const visibleArgs = [this.#binding.ownerId, ...scopeArgs, ...(grant ? projects : [])];
+      let readable = projects.filter(project => !projectGaps.has(project));
+      const readableIds = readable.map(() => '?').join(',');
+      const readableSourceSql = grant ? ` AND d.project_id IN (${readableIds})` : '';
+      const visible = `d.owner_kind='memory' AND d.owner_id=? AND ${this.#searchScopeSql('d', readable)}${readableSourceSql}`;
+      const visibleArgs = [this.#binding.ownerId, ...this.#searchScopeArgs(readable), ...(grant ? readable : [])];
+      const canonicalRows = () => this.#db.prepare(`WITH scopes(kind,id) AS (
+          SELECT 'project', project_id FROM projects WHERE project_id IN (${readableIds})
+          UNION ALL SELECT 'personal', ?
+          UNION ALL SELECT DISTINCT 'workspace', workspace_id FROM workspace_projects WHERE project_id IN (${readableIds})
+        ), scoped AS MATERIALIZED (
+          SELECT d.*, h.record_id AS head_id, r.rowid AS record_order, v.content AS canonical_content, v.content_hash AS canonical_hash, (${indexLag}) AS index_lag
+          FROM scopes CROSS JOIN memory_heads h INDEXED BY memory_heads_eligibility ${canonical}
+          WHERE h.scope_kind=scopes.kind AND h.scope_id=scopes.id AND ${active} AND r.owner_id=?${sourcesIn(readableIds)}
+          LIMIT ${SEARCH_CANDIDATE_LIMIT + 1}
+        ) SELECT * FROM scoped ORDER BY record_order`).all(...readable, this.#binding.ownerId, ...readable,
+          this.#binding.ownerId, ...(grant ? readable : []));
       let rows: Record<string, unknown>[];
       try {
-        rows = literal ? this.#db.prepare(`WITH scopes(kind,id) AS (
-          SELECT 'project', project_id FROM projects WHERE project_id IN (${ids})
-          UNION ALL SELECT 'personal', ?
-          UNION ALL SELECT DISTINCT 'workspace', workspace_id FROM workspace_projects WHERE project_id IN (${ids})
-        ), scoped AS MATERIALIZED (
-          SELECT d.*, r.rowid AS record_order, v.content AS canonical_content, (${indexLag}) AS index_lag
-          FROM scopes CROSS JOIN memory_heads h INDEXED BY memory_heads_eligibility ${canonical}
-          WHERE h.scope_kind=scopes.kind AND h.scope_id=scopes.id AND ${active} AND r.owner_id=?${sourceSql}
-          LIMIT ${SEARCH_CANDIDATE_LIMIT + 1}
-        ) SELECT * FROM scoped ORDER BY record_order`).all(...projects, this.#binding.ownerId, ...projects,
-          this.#binding.ownerId, ...(grant ? projects : [])) : this.#db.prepare(`SELECT d.* FROM search_fts
+        rows = literal ? canonicalRows() : this.#db.prepare(`SELECT d.*${grant ? ',v.content AS canonical_content,v.content_hash AS canonical_hash' : ''} FROM search_fts
           JOIN search_documents d ON d.rowid=search_fts.rowid
           JOIN memory_records r ON r.record_id=d.record_id
+          ${grant ? 'LEFT JOIN memory_revisions v ON v.revision_id=d.revision_id AND v.record_id=d.record_id' : ''}
           WHERE search_fts MATCH ? AND ${visible} ORDER BY r.rowid LIMIT ${SEARCH_CANDIDATE_LIMIT + 1}`).all(match, ...visibleArgs);
-      } catch { return { status: 'unavailable', results: [], coverage: unavailableCoverage('index-unavailable'), truncated: true, nextCursor: null }; }
-      if (rows.length > SEARCH_CANDIDATE_LIMIT) return { status: 'unavailable', results: [],
-        coverage: unavailableCoverage(literal ? 'single-han-scan-limit' : 'candidate-limit'), truncated: true, nextCursor: null };
+      } catch { return stop('unavailable', 'index-unavailable'); }
+      if (rows.length > SEARCH_CANDIDATE_LIMIT) return stop('unavailable', literal ? 'single-han-scan-limit' : 'candidate-limit');
       if (literal) {
         for (const row of rows) {
           const content = String(row.canonical_content);
-          if (row.index_lag || row.content_hash !== sha256(content)
-            || row.content !== `${normalizeSearchText(content)} ${cjkBigrams(content)}`.trim()) {
-            return { status: 'dirty', results: [], coverage: unavailableCoverage('index-lag'), truncated: true, nextCursor: null };
-          }
+          if ((row.index_lag || row.content_hash !== sha256(content) || row.content !== indexedMemoryText(content))
+            && !isolate(row.head_id, 'index-lag')) return stop('dirty', 'index-lag');
         }
-        rows = rows.filter(row => String(row.content).includes(literal));
+        readable = readable.filter(project => !projectGaps.has(project));
+        rows = rows.filter(row => !projectGaps.has(String(row.project_id)) && String(row.content).includes(literal));
       }
-      const candidates: SearchResult[] = [];
-      const lanes = groups.map(() => [] as SearchResult[]);
-      const claimKeys = new Map<SearchResult, string>();
-      const candidateRecords = new Map<SearchResult, MemoryRecord>();
-      const now = Date.now();
+      const matchingGroupsFor = (content: string): number[] => {
+        const words = normalizeSearchText(content).split(' ');
+        if (!literal && !numericContextMatches(queryGroups, words)) return [];
+        return groups.flatMap((group, index) =>
+          words.some(word => group.kind === 'han' ? word.includes(group.text) : word === group.text) ? [index] : []);
+      };
+      const matches: { record: MemoryRecord; matchingGroups: number[] }[] = [];
       for (const row of rows) {
-        let record: MemoryRecord;
+        let record: MemoryRecord, matchingGroups: number[] | undefined;
         try {
-          record = grant ? this.#readMemoryUnsafe(String(row.record_id), projects) : this.#readMemoryHead(String(row.record_id));
+          if (grant) {
+            // Even head replay can read the original binding archive. Only real lexical hits need it.
+            const content = row.canonical_content;
+            check(typeof content === 'string' && row.canonical_hash === sha256(content) && row.content_hash === row.canonical_hash
+              && row.content === indexedMemoryText(content), 'search-evidence-gap');
+            matchingGroups = matchingGroupsFor(content);
+            if (!matchingGroups.length) continue;
+          }
+          record = this.#readMemoryHead(String(row.record_id), readable);
           const exposure = memoryProjectionExposure(record);
           check(exposure && row.unit_id === record.recordId && row.revision_id === record.revisionId
             && row.scope_kind === record.scope.kind && row.scope_id === record.scope.id
@@ -4898,22 +5106,52 @@ export class ProbeStore {
             && row.tokenizer_version === 'latin-cjk@3'
             && row.exposure_mode === exposure
             && String(row.content_hash) === record.contentHash
-            && String(row.content) === `${normalizeSearchText(record.content)} ${cjkBigrams(record.content)}`.trim(), 'search-evidence-gap');
+            && String(row.content) === indexedMemoryText(record.content), 'search-evidence-gap');
         } catch (error) {
-          const reason = error instanceof Error && error.message === 'search-evidence-gap' ? 'search-evidence-gap' : 'canonical-evidence-gap';
-          return { status: 'unavailable', results: [], coverage: unavailableCoverage(reason), truncated: true, nextCursor: null };
+          const projectionMismatch = error instanceof Error && error.message === 'search-evidence-gap';
+          const reason = projectionMismatch ? 'search-evidence-gap' : 'canonical-evidence-gap';
+          if (error instanceof Error && isolate(row.record_id, reason, projectionMismatch ? undefined : error)) continue;
+          return stop('unavailable', reason);
         }
+        // Local revalidation may restore an older revision; match the text that would be returned.
         if (!grant) record = this.revalidateMemory(activity, record.recordId).record;
-        const words = normalizeSearchText(record.content).split(' ');
-        const matchingGroups = groups.flatMap((group, index) =>
-          words.some(word => group.kind === 'han' ? word.includes(group.text) : word === group.text) ? [index] : []);
-        if (matchingGroups.length === 0 || !literal && !numericContextMatches(queryGroups, words)) continue;
+        matchingGroups ??= matchingGroupsFor(record.content);
+        if (matchingGroups.length) matches.push({ record, matchingGroups });
+      }
+      // FTS OR near-matches have no source dependency. Establish gaps for matching project records
+      // before checking any shared record against the remaining targets.
+      const sourceChecks = grant ? this.#discoverySourceChecks(activity, readable, projects) : undefined;
+      if (grant) for (const { record } of matches) {
+        if (record.scope.kind !== 'project' || projectGaps.has(record.scope.id) || record.verification === 'stale'
+          || memoryApplicability(record.appliesTo, grant.targets.get(record.scope.id) ?? {}) === 'inapplicable') continue;
+        try { this.#validateMemorySources(record, readable, sourceChecks); }
+        catch (error) {
+          if (error instanceof Error && isolate(record.recordId, 'canonical-evidence-gap', error)) continue;
+          return stop('unavailable', 'canonical-evidence-gap');
+        }
+      }
+      const inspected = projects.filter(project => !projectGaps.has(project));
+      const reasons = new Set(projectGaps.values());
+      const partialReason = reasons.size > 1 ? 'project-unavailable' : reasons.values().next().value ?? null;
+      if (!inspected.length) {
+        const page = stop(partialReason === 'index-lag' ? 'dirty' : 'unavailable', partialReason ?? 'project-unavailable');
+        page.coverage.unavailableReasons = Object.fromEntries(projectGaps);
+        return page;
+      }
+      const candidates: SearchResult[] = [];
+      const lanes = groups.map(() => [] as SearchResult[]);
+      const claimKeys = new Map<SearchResult, string>();
+      const candidateRecords = new Map<SearchResult, MemoryRecord>();
+      const now = Date.now();
+      const finalChecks = inspected.length < readable.length ? this.#discoverySourceChecks(activity, inspected, projects) : sourceChecks;
+      for (const { record, matchingGroups } of matches) {
         const projectId = this.#memoryProject(record);
+        if (projectGaps.has(projectId)) continue;
         const targetProjects = record.scope.kind === 'project' ? [record.scope.id]
-          : record.scope.kind === 'personal' ? projects
+          : record.scope.kind === 'personal' ? inspected
           : record.scope.kind === 'workspace' ? this.#db.prepare(`SELECT project_id FROM workspace_projects
-            WHERE workspace_id=? AND project_id IN (${projects.map(() => '?').join(',')}) ORDER BY project_id`)
-              .all(record.scope.id, ...projects).map(row => String(row.project_id)) : [];
+            WHERE workspace_id=? AND project_id IN (${inspected.map(() => '?').join(',')}) ORDER BY project_id`)
+              .all(record.scope.id, ...inspected).map(row => String(row.project_id)) : [];
         const temporal = memoryTemporalStatus(record, now);
         const parsedConditions = record.appliesTo.map(parseMemoryCondition);
         if (parsedConditions.some(condition => !condition)) continue;
@@ -4925,6 +5163,10 @@ export class ProbeStore {
           if (!grant && applicability === 'applicable' && request.target && (request.target.agent !== undefined && request.target.agent !== 'cli'
             || request.target.platform !== undefined && request.target.platform !== process.platform)) applicability = 'needs-verification';
           if (applicability === 'inapplicable') continue;
+          if (finalChecks && record.verification !== 'stale') {
+            try { this.#validateMemorySources(record, inspected, finalChecks); }
+            catch { return stop('unavailable', 'canonical-evidence-gap'); }
+          }
           const key = record.conflictSetId ? `conflict:${projectId}:${targetProjectId}:${record.conflictSetId}`
             : JSON.stringify([projectId, targetProjectId, record.scope.kind, record.scope.id, record.claimKey,
               applicabilityKey, temporal ?? 'current', record.verification]);
@@ -4935,8 +5177,7 @@ export class ProbeStore {
               projectId, targetProjectId, target, exposureMode: 'status_only', rank: null });
           } else candidates.push({ kind: 'memory', unitId: record.recordId, record, projectId, targetProjectId, target,
             applicability, exposureMode: applicability === 'needs-verification' ? 'reference_only' : 'normal', rank: 0 });
-          if (candidates.length > SEARCH_CANDIDATE_LIMIT) return { status: 'unavailable', results: [],
-            coverage: unavailableCoverage('candidate-limit'), truncated: true, nextCursor: null };
+          if (candidates.length > SEARCH_CANDIDATE_LIMIT) return stop('unavailable', 'candidate-limit');
           const hit = candidates[candidates.length - 1]!;
           claimKeys.set(hit, key);
           candidateRecords.set(hit, record);
@@ -4946,7 +5187,7 @@ export class ProbeStore {
       const documents = [...new Map(candidates.filter(hit => hit.kind === 'memory')
         .map(hit => [hit.record.recordId, { recordId: hit.record.recordId,
           revisionId: hit.record.revisionId, headEventId: hit.record.headEventId, contentHash: hit.record.contentHash,
-          text: `${normalizeSearchText(hit.record.content)} ${cjkBigrams(hit.record.content)}`.trim() }])).values()];
+          text: indexedMemoryText(hit.record.content) }])).values()];
       const ranked = literal ? {
         ranks: new Map<string, MemoryRank>(documents.map(({ recordId }, ordinal) => [recordId, { score: ordinal, ordinal, lanes: [] }])),
         sqliteVersion: String(this.#db.prepare('SELECT sqlite_version() AS version').get()!.version), fusion: false,
@@ -4973,24 +5214,22 @@ export class ProbeStore {
         seen.add(key); return true;
       });
       candidates.splice(0, candidates.length, ...distinct);
-      coverage.inspectedProjects = projects;
+      coverage.inspectedProjects = inspected;
+      coverage.unavailableProjects = projects.filter(project => projectGaps.has(project));
+      if (projectGaps.size) coverage.unavailableReasons = Object.fromEntries(projectGaps);
       coverage.candidateCount = candidates.length;
       const rankingVersion = literal ? SINGLE_HAN_RANKING_VERSION : MEMORY_RANKING_VERSION;
       const queryTokenizer = literal ? SINGLE_HAN_QUERY_TOKENIZER : MEMORY_QUERY_TOKENIZER;
       const fingerprint = sha256(JSON.stringify({ corpusHash, rankingVersion, queryTokenizer, indexTokenizer: MEMORY_INDEX_TOKENIZER,
         candidates: candidates.map(hit => [hit.unitId, hit.projectId, hit.targetProjectId, candidateRecords.get(hit)!.headEventId, hit.rank]) }));
-      const cursorScope = sha256(JSON.stringify([this.#binding.sessionId, request.grantId ?? null, request.query, request.target ?? null, projects,
+      const cursorScope = sha256(JSON.stringify([this.#binding.sessionId, request.grantId ?? null, request.query, request.target ?? null, inspected,
         ...(request.mode ? [request.mode] : [])]));
       let offset = 0;
-      if (request.cursor !== undefined) {
-        check(typeof request.cursor === 'string' && request.cursor.length <= 2048, 'invalid-search-cursor');
-        let cursor: { schema?: string; scope?: string; fingerprint?: string; offset?: number };
-        try { cursor = JSON.parse(Buffer.from(request.cursor, 'base64url').toString('utf8')); }
-        catch { throw new Error('invalid-search-cursor'); }
-        check(cursor.schema === 'memory-search-cursor@2' && cursor.scope === cursorScope
-          && cursor.fingerprint === fingerprint && Number.isSafeInteger(cursor.offset)
-          && cursor.offset! > 0 && cursor.offset! <= candidates.length, 'invalid-search-cursor');
-        offset = cursor.offset!;
+      if (cursor) {
+        // A stale continuation already cost a full authorized query. Commit the charge
+        // before reporting invalid-search-cursor to the caller.
+        if (cursor.scope !== cursorScope || cursor.fingerprint !== fingerprint || cursor.offset > candidates.length) return null;
+        offset = cursor.offset;
       }
       const results: SearchResult[] = [];
       let bytes = 0, end = offset, skipped = 0;
@@ -5026,7 +5265,8 @@ export class ProbeStore {
             decision: decisions.get(hit)!, returnedOrdinal: returnedOrdinal < 0 ? null : returnedOrdinal, measurement: measureRetrievalResult(hit) };
         }) };
       if (!results.length && candidates.length > offset) return { status: 'unavailable', results: [],
-        coverage: { ...coverage, unavailableProjects: projects, reason: 'result-over-budget' }, truncated: true, nextCursor: null, retrieval };
+        coverage: { ...coverage, unavailableProjects: canIsolate ? coverage.unavailableProjects : projects, reason: 'result-over-budget' },
+        truncated: true, nextCursor: null, retrieval };
       if (grant && results.length) {
         const updated = this.#db.prepare(`UPDATE memory_discovery_grants
           SET used_results=used_results+?, used_bytes=used_bytes+? WHERE grant_id=? AND state='active'
@@ -5034,18 +5274,22 @@ export class ProbeStore {
           .run(results.length, bytes, request.grantId!, results.length, bytes);
         check(updated.changes === 1, 'discovery-budget-stale');
       }
-      const truncated = end < candidates.length || skipped > 0;
-      const exhausted = grant && (results.length >= grant.remaining || bytes >= grant.remainingBytes || grant.remainingQueries === 1);
+      const pageLimited = end < candidates.length || skipped > 0;
+      const truncated = pageLimited || projectGaps.size > 0;
+      const exhausted = grant && (results.length >= grant.remaining || bytes >= grant.remainingBytes || grant.remainingQueries === 1
+        || end < candidates.length && !candidates.slice(end).some(hit => Buffer.byteLength(JSON.stringify(hit)) <= grant.remainingBytes - bytes));
       const nextCursor = end < candidates.length && !exhausted
         ? Buffer.from(JSON.stringify({ schema: 'memory-search-cursor@2', scope: cursorScope, fingerprint, offset: end })).toString('base64url') : null;
       const reason = skipped ? 'oversized-candidate-skipped'
-        : truncated && exhausted ? grant?.remainingQueries === 1 ? 'task-query-budget-exhausted' : 'task-budget-exhausted' : null;
+        : pageLimited && exhausted ? grant?.remainingQueries === 1 ? 'task-query-budget-exhausted' : 'task-budget-exhausted' : partialReason;
       const page: SearchPage = { status: 'ready', results, coverage: { ...coverage, reason }, truncated, nextCursor, retrieval };
       for (const result of results) if (result.kind === 'memory') this.#recordMemoryFeedback(result.record, 'retrieved',
         { operation: 'memory-search', request, pageHash: sha256(JSON.stringify(page)), targetProjectId: result.targetProjectId,
           exposureMode: result.exposureMode }, randomUUID());
       return page;
     });
+    check(page, 'invalid-search-cursor');
+    return page;
   }
 
   pendingMemoryProjections(activity: Activity) {
@@ -6101,7 +6345,7 @@ export class ProbeStore {
     check(this.#proposalPublicationPayload(decision.proposal) === this.#proposalPublicationPayload(proposal), 'proposal-publication-approval-mismatch');
   }
 
-  #proposalForProjects(proposalId: string, projects: readonly string[], binding: Binding = this.#binding): EvolutionProposal {
+  #proposalForProjects(proposalId: string, projects: readonly string[], binding: Binding = this.#binding, discovery?: DiscoverySources): EvolutionProposal {
       uuid(proposalId);
       const row = this.#db.prepare('SELECT * FROM evolution_proposals WHERE proposal_id=? AND owner=?').get(proposalId, this.#binding.ownerId);
       check(row && (String(row.scope_kind) !== 'project' || projects.includes(String(row.scope_id))), 'source-scope-mismatch');
@@ -6121,11 +6365,14 @@ export class ProbeStore {
       this.#validateScope(value.scope, projects, binding);
       const refs = [value.input, ...value.evidenceRefs];
       this.#checkEvidenceRows('proposal_evidence', 'proposal_id', proposalId, refs);
-      for (const ref of refs) this.#validateRawSource(ref, undefined, value.scope, projects, binding);
+      for (const ref of refs) this.#validateRawSource(ref, undefined, value.scope, projects, binding, discovery);
       const units = this.#db.prepare('SELECT ordinal,unit_id FROM proposal_source_units WHERE proposal_id=? ORDER BY ordinal').all(proposalId);
       check(Array.isArray(value.sourceUnits ?? []) && units.length === (value.sourceUnits?.length ?? 0)
         && units.every((row, i) => row.ordinal === i && row.unit_id === value.sourceUnits![i]), 'proposal-evidence-gap');
-      for (const id of value.sourceUnits ?? []) check(value.scope.kind === 'project' && this.#sourceUnit(id).unit.projectId === value.scope.id, 'source-scope-mismatch');
+      for (const id of value.sourceUnits ?? []) {
+        check(value.scope.kind === 'project', 'source-scope-mismatch');
+        this.#sourceUnit(id, discovery, value.scope.id);
+      }
       this.#assertProposalPublication(value.input, value);
       return { ...value, hash: String(row.payload_hash) };
   }
@@ -6277,16 +6524,17 @@ export class ProbeStore {
     return this.#suppressionPeers(sources, scope, appliesTo).find(record => record.claimKey === claimKey
       || record.content.trim().normalize('NFC') === claimKey) ?? null;
   }
-  retrieveMemorySource(activity: Activity, request: { recordId: string; offset: number; limit: number; grantId?: string }): SourceExcerpt & { record: MemoryRecord } {
+  retrieveMemorySource(activity: Activity, request: { recordId: string; offset: number; limit: number; grantId?: string },
+    coveredProjects?: readonly string[]): SourceExcerpt & { record: MemoryRecord } {
     return this.withActivity(activity, () => {
       check(request && Object.keys(request).every(key => ['recordId', 'offset', 'limit', 'grantId'].includes(key)), 'invalid-source-request');
       uuid(request.recordId);
       check(Number.isSafeInteger(request.offset) && request.offset >= 0
         && Number.isSafeInteger(request.limit) && request.limit > 0 && request.limit <= 4096, 'invalid-range');
       const grant = request.grantId ? this.#discoveryProjects(activity, request.grantId) : null;
-      const projects = grant?.projects ?? localProjects(this.#binding);
-      const record = this.#readMemoryUnsafe(request.recordId, projects);
-      this.assertRetrievedMemory(activity, record, request.grantId);
+      const projects = coveredProjects ?? grant?.projects ?? localProjects(this.#binding);
+      const record = this.#readMemoryHead(request.recordId, projects);
+      this.assertRetrievedMemory(activity, record, request.grantId, projects);
       const targetProjects = record.scope.kind === 'project' ? [record.scope.id]
         : record.scope.kind === 'workspace' ? this.#db.prepare(`SELECT project_id FROM workspace_projects
           WHERE workspace_id=? AND project_id IN (${projects.map(() => '?').join(',')}) ORDER BY project_id`)
@@ -6326,18 +6574,13 @@ export class ProbeStore {
     });
   }
 
-  #sourceExcerpt(activity: Activity, ref: SourceAck, offset: number, limit: number, projects?: string[]): SourceExcerpt {
+  #sourceExcerpt(activity: Activity, ref: SourceAck, offset: number, limit: number, projects?: readonly string[]): SourceExcerpt {
     check(!this.#isCaptureOutput(ref), 'source-derived');
     this.#assertRawSourceAccess(activity, ref, projects);
     const raw = this.#archiveRef(ref).text;
     const artifact = parseAnalysisArtifact(raw);
     if (artifact) {
-      const intent = this.readIntent(activity);
-      check(intent?.status === 'active' && intent.intentId === artifact.header.intentId, 'analysis-task-not-active');
-      for (const evidence of artifact.header.evidence) if ('unitId' in evidence.request && evidence.request.grantId) {
-        const grant = this.#db.prepare("SELECT state,intent_id,session_id FROM memory_discovery_grants WHERE grant_id=?").get(evidence.request.grantId);
-        check(grant?.state === 'active' && grant.intent_id === intent.intentId && grant.session_id === this.#binding.sessionId, 'discovery-not-authorized');
-      }
+      this.#assertAnalysisTask(activity, artifact.header);
       this.#analysisReferences(raw);
     }
     const points = Array.from(raw);
@@ -6413,11 +6656,16 @@ export class ProbeStore {
     return result;
   }
 
-  #archiveRef(ref: SourceAck): { text: string; role?: 'user' | 'assistant' | 'tool' } {
+  #archiveRef(ref: SourceAck, discovery?: DiscoverySources): { text: string; role?: 'user' | 'assistant' | 'tool' } {
     check(ref?.schema === 'cli-source-ack@1' && ref.status === 'durable'
       && ref.binding?.ownerId === this.#binding.ownerId && ref.binding.hostId === this.#binding.hostId, 'source-scope-mismatch');
     const source = this.sessionSource(ref.binding);
-    sameFile(source.path, source.identity);
+    try { sameFile(source.path, source.identity); }
+    catch (error) {
+      const missing = error as NodeJS.ErrnoException;
+      if (discovery && error instanceof Error && missing.code === 'ENOENT' && missing.path === source.path) throw new MissingDiscoveryArchive(ref, error);
+      throw error;
+    }
     uuid(ref.eventId);
     check(!this.#db.prepare("SELECT 1 FROM source_appends WHERE source_owner=? AND source_event_id=? AND status='pending'")
       .get(ref.binding.sessionId, ref.eventId), 'archive-append-pending');
@@ -6438,21 +6686,23 @@ export class ProbeStore {
   #validateSource(input: SourceAck, content?: string,
     targetScope: MemoryScope = input?.binding.sessionId === this.#binding.sessionId
       ? { kind: 'session', id: this.#binding.sessionId, resolved: false } : localScope(this.#binding), projects: readonly string[] = localProjects(this.#binding),
-    binding: Binding = this.#binding): { text: string; role?: 'user' | 'assistant' | 'tool' } {
+    binding: Binding = this.#binding, discovery?: DiscoverySources): { text: string; role?: 'user' | 'assistant' | 'tool' } {
     check(input?.schema === 'cli-source-ack@1' && input.status === 'durable'
       && input.binding.ownerId === binding.ownerId && input.binding.hostId === binding.hostId, 'source-scope-mismatch');
     this.#validateScope(targetScope, projects, binding);
     check(this.#sourceAllowedForScope(input, targetScope), 'source-scope-mismatch');
-    const source = this.#archiveRef(input);
+    const source = this.#archiveRef(input, discovery);
     if (content !== undefined) {
       check(typeof content === 'string' && content.length > 0 && Buffer.byteLength(content) <= 65536, 'invalid-memory-content');
     }
     return source;
   }
-  #validateRawSource(input: SourceAck, content?: string, targetScope?: MemoryScope, projects?: readonly string[], binding: Binding = this.#binding): void {
-    const source = this.#validateSource(input, content, targetScope, projects, binding);
+  #validateRawSource(input: SourceAck, content?: string, targetScope?: MemoryScope, projects?: readonly string[], binding: Binding = this.#binding,
+    discovery?: DiscoverySources): void {
+    discovery?.assertRead(input);
+    const source = this.#validateSource(input, content, targetScope, projects, binding, discovery);
     check(!this.#isCaptureOutput(input), 'source-derived');
-    this.#analysisReferences(source.text);
+    this.#analysisReferences(source.text, discovery);
   }
 
   #sourceAllowedForScope(ref: SourceAck, scope: MemoryScope): boolean {
@@ -6494,22 +6744,36 @@ export class ProbeStore {
     check(!memoryTemporalStatus(record, Date.now()), 'memory-not-current');
     this.#validateMemorySources(record);
   }
+  #discoverySourceChecks(activity: Activity, projects: readonly string[], allowed: readonly string[]): MemorySourceCheck {
+    const discovery: DiscoverySources = { activity, projects, assertRead: (ref, publishedProject) => {
+      const origin = ref.binding.projectId;
+      if (publishedProject !== undefined) {
+        // An approved publication can belong to a different project from its authoring session.
+        check(projects.includes(publishedProject) && !(origin !== null && allowed.includes(origin) && !projects.includes(origin)), 'source-scope-mismatch');
+      } else if (origin === null) {
+        check(projects.some(project => this.#resolvedSource(ref, project)), 'source-scope-mismatch');
+      } else check(projects.includes(origin), 'source-scope-mismatch');
+      this.#assertRawSourceAccess(activity, ref, projects);
+    } };
+    return { records: new Map(), discovery };
+  }
   #validateMemorySources(record: MemoryRecord, projects: readonly string[] = localProjects(this.#binding),
-    sourceChecks: MemorySourceCheck = new Map()): void {
-    const key = `${record.recordId}/${record.headEventId}`;
-    check(sourceChecks.get(key) !== 'checking', 'comparison-evidence-gap');
-    if (sourceChecks.get(key) === 'checked') return;
-    sourceChecks.set(key, 'checking');
+    sourceChecks: MemorySourceCheck = { records: new Map() }): void {
+    const key = `${record.recordId}/${record.headEventId}`, { records, discovery } = sourceChecks;
+    check(records.get(key) !== 'checking', 'comparison-evidence-gap');
+    if (records.get(key) === 'checked') return;
+    records.set(key, 'checking');
     try {
-      this.#validateRawSource(record.source, undefined, record.scope, projects);
+      this.#validateRawSource(record.source, undefined, record.scope, projects, this.#binding, discovery);
       this.#checkVerification(record, true, projects, sourceChecks);
       for (const row of this.#db.prepare('SELECT * FROM provenance_refs WHERE record_id=? AND revision_id=?')
         .all(record.recordId, record.revisionId)) {
-        this.#validateRawSource(this.#readProvenance(row), undefined, record.scope, projects);
+        const ref = this.#readProvenance(row);
+        this.#validateRawSource(ref, undefined, record.scope, projects, this.#binding, discovery);
       }
-      sourceChecks.set(key, 'checked');
+      records.set(key, 'checked');
     } finally {
-      if (sourceChecks.get(key) === 'checking') sourceChecks.delete(key);
+      if (records.get(key) === 'checking') records.delete(key);
     }
   }
   #verificationEvidence(row: Record<string, unknown>, reason = 'verification-evidence-gap'): SourceAck[] {
@@ -6530,12 +6794,12 @@ export class ProbeStore {
         AND json_extract(payload,'$.runId')=?`).get(record.recordId, record.verificationRunId);
       if (event) check(sha256(String(event.payload)) === event.payload_hash, 'verification-evidence-gap');
       const sourceUnits: string[] = event ? JSON.parse(String(event.payload)).sourceUnits ?? [] : [];
-      for (const ref of evidence) this.#validateVerificationSource(ref, record.scope, sourceUnits, projects);
+      for (const ref of evidence) this.#validateVerificationSource(ref, record.scope, sourceUnits, projects, sourceChecks?.discovery);
       this.#checkComparisonEvidence(record, projects, true, sourceChecks);
     }
   }
   #checkComparisonEvidence(record: MemoryRecord, projects: readonly string[], readSources = true,
-    sourceChecks: MemorySourceCheck = new Map()): void {
+    sourceChecks: MemorySourceCheck = { records: new Map() }): void {
     const links = this.#db.prepare(`SELECT e.event_id,e.kind,e.payload FROM memory_events e WHERE e.record_id=? AND e.revision_id=?
       AND e.seq <= (SELECT seq FROM memory_events WHERE event_id=?)
       AND (json_extract(e.payload,'$.comparisonEventId') IS NOT NULL OR (e.event_id=? AND e.kind='comparison'))
@@ -6563,7 +6827,7 @@ export class ProbeStore {
         this.#verificationEvidence(proof, 'comparison-evidence-gap');
         if (readSources) {
           for (const ref of verdict.evidence as SourceAck[])
-            this.#validateVerificationSource(ref, record.scope, verdict.sourceUnits ?? [], projects);
+            this.#validateVerificationSource(ref, record.scope, verdict.sourceUnits ?? [], projects, sourceChecks.discovery);
           if (verdict.input?.relation === 'same-claim') {
             const input = verdict.input as MemoryComparison;
             for (const endpoint of [input.candidate, input.peer]) {
@@ -6582,12 +6846,15 @@ export class ProbeStore {
       }
     }
   }
-  #validateVerificationSource(ref: SourceAck, scope: MemoryScope, sourceUnits: string[], projects: readonly string[] = localProjects(this.#binding)): void {
-    if (this.#sourceAllowedForScope(ref, scope)) { this.#validateRawSource(ref, undefined, scope, projects); return; }
-    this.#validateScope(scope, projects);
-    const units = sourceUnits.map(id => this.#sourceUnit(id).unit);
-    check(scope.kind === 'project' && ref.binding.ownerId === this.#binding.ownerId && ref.binding.hostId === this.#binding.hostId
-      && units.every(unit => unit.projectId === scope.id) && units.some(unit => sameSourceAck(unit.ref, ref)), 'source-scope-mismatch');
+  #validateVerificationSource(ref: SourceAck, scope: MemoryScope, sourceUnits: string[], projects: readonly string[] = localProjects(this.#binding),
+    discovery?: DiscoverySources): void {
+    if (scope.kind === 'project' && sourceUnits.length) {
+      this.#validateScope(scope, projects);
+      // Only units actually expanded for this verification can stand in for the full raw reference.
+      const units = sourceUnits.map(id => this.#sourceUnit(id, discovery, scope.id).unit);
+      if (units.some(unit => sameSourceAck(unit.ref, ref))) return;
+    }
+    this.#validateRawSource(ref, undefined, scope, projects, this.#binding, discovery);
   }
   #withMemoryHash(record: Omit<MemoryRecord, 'hash'> & { hash?: string }): MemoryRecord {
     const { hash: _hash, ...snapshot } = record;
@@ -6786,6 +7053,7 @@ export class ProbeStore {
   #checkStoreIntegrity(): 'healthy' | 'projection-failed' {
     const sqliteHealth = checkSqliteSnapshot(this.#db, 'canonical');
     this.#recoveryReceipts();
+    for (const row of this.#db.prepare('SELECT * FROM owner_policies ORDER BY version').all()) this.#policyArtifact(row);
     for (const row of this.#db.prepare('SELECT * FROM store_snapshots').all()) this.#snapshotManifest(row);
     for (const row of this.#db.prepare('SELECT * FROM source_query_receipts').all()) this.#readSourceQueryReceipt(row);
     const checked = new Set<string>();
@@ -7317,6 +7585,13 @@ export class ProbeStore {
           stage.prepare(`INSERT OR IGNORE INTO ${table} (${columns.join(',')}) VALUES (${columns.map(() => '?').join(',')})`)
             .run(...Object.values(row) as (string | number | null)[]);
         };
+        // Restoring task data must not roll back the owner's dispatch policy.
+        for (const row of this.#db.prepare('SELECT * FROM owner_policies ORDER BY version').all()) {
+          const policy = this.#policyArtifact(row);
+          const previous = stage.prepare('SELECT * FROM owner_policies WHERE version=?').get(policy.version);
+          if (previous) check(this.#policyArtifact(previous).contentHash === policy.contentHash, 'policy-restore-conflict');
+          else copy('owner_policies', row);
+        }
         stage.exec('DELETE FROM store_restores');
         for (const table of ['store_recovery_events', 'store_recovered_owners', 'store_restores']) {
           for (const row of this.#db.prepare(`SELECT * FROM ${table}`).all()) copy(table, row);
@@ -7358,8 +7633,7 @@ export class ProbeStore {
     finally {
       source.close();
       this.#db = new DatabaseSync(this.#resources.store.path);
-      this.#db.function('euler_store_writer', () => this.#depth > 0 ? 1 : 0);
-      this.#db.function('euler_purge_writer', () => this.#depth > 0 && this.#purging ? 1 : 0);
+      this.#registerSqlFunctions();
       this.#db.exec('PRAGMA busy_timeout=2000; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA journal_mode=WAL;');
     }
     this.#transaction(() => {
@@ -8323,6 +8597,9 @@ function sourceUnitLocator(kind: SourceSearchHit['kind'], unitId: string, versio
   return kind === 'proposal' ? `proposal@1/${unitId}/${version}` : `source-unit@1/${unitId}`;
 }
 
+function indexedMemoryText(content: string): string {
+  return `${normalizeSearchText(content)} ${cjkBigrams(content)}`.trim();
+}
 function normalizeSearchText(value: string): string {
   return searchRuns(value).map(run => run.text).join(' ');
 }

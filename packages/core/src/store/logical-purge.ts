@@ -11,7 +11,7 @@ import { parseCorrectionCommand } from '../context/memory-correction.ts';
 
 // Implemented database carriers participating in logical purge.
 export const PURGE_DATABASE_INVENTORY = {
-  control: ['intent_tasks', 'schema_meta', 'owner_fences', 'maintenance_residuals', 'owner_activities', 'sessions', 'projects',
+  control: ['owner_policies', 'intent_tasks', 'schema_meta', 'owner_fences', 'maintenance_residuals', 'owner_activities', 'sessions', 'projects',
     'project_resources', 'workspaces', 'workspace_projects', 'memory_scopes', 'source_projection_health',
     'store_recovery_events', 'store_recovered_owners', 'execution_streams', 'execution_events'],
   content: ['project_rule_publications', 'session_project_bindings', 'intent_events', 'intent_heads', 'memory_discovery_grants', 'memory_discovery_projects',

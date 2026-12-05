@@ -1,10 +1,55 @@
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { API_VERSION, ProbeSession, sha256 } from '@euler/core';
 import { bindingOf, createSandbox } from '../src/sandbox.ts';
 import { openProbe } from '../src/probe.ts';
+
+// Load the shape of a sealed pre-fix ledger, including its original negative receipt.
+for (const local of [true, false]) test(`legacy absence is usable only for a proven counting assembly (local=${local})`, () => {
+  const sandbox = createSandbox();
+  const probe = openProbe(sandbox);
+  try {
+    const runId = probe.session.runId;
+    const turn = probe.session.prepare(sandbox.fixture.eventId, sandbox.fixture.text);
+    const localAssembly = probe.store.requestStatus(probe.activity, runId).assemblies[0]!;
+    // Both runs have a local assembly: recovery must inspect the attempted one.
+    const assembly = local ? localAssembly : probe.store.appendRequestAssembly(probe.activity, {
+      ...localAssembly, route: 'http://127.0.0.1/v1', payload: turn.payload,
+    });
+    const attempt = probe.store.startRequestAttempt(probe.activity, { runId, assemblyId: assembly.assemblyId,
+      payloadHash: assembly.payloadHash, byteLength: assembly.byteLength, adapterVersion: API_VERSION });
+    probe.store.sealRequestRun(probe.activity, runId);
+    assert.throws(() => probe.store.reconcileRequestAttempt(probe.activity, attempt.attemptId),
+      local ? /attempt-owner-still-live/ : /reconciliation-reader-unavailable/);
+    const ledger = probe.store.requestStatus(probe.activity, runId);
+    const kind = 'model/request-attempt-reconciled@v1';
+    const reconciledAt = new Date().toISOString();
+    const payload = JSON.stringify({ schema: kind, runId, attemptId: attempt.attemptId, reconciledAt, evidence: {
+      runId, attemptId: attempt.attemptId, payloadHash: attempt.payloadHash, byteLength: attempt.byteLength,
+      outcome: 'not-received', receiptHash: sha256(readFileSync(join(sandbox.root, 'counting-receiver.jsonl'))),
+    } });
+    const fixture = new DatabaseSync(join(sandbox.root, 'probe.sqlite'));
+    try {
+      fixture.function('euler_store_writer', () => 1);
+      fixture.prepare('INSERT INTO request_events VALUES (?,?,?,?,?,?,?,?,?)').run(randomUUID(), runId, ledger.events.length + 1,
+        kind, attempt.attemptId, probe.activity.id, reconciledAt, payload, sha256(payload));
+    } finally { fixture.close(); }
+    const before = probe.store.requestStatus(probe.activity, runId);
+    const resume = (acceptDuplicateRisk: boolean) => new ProbeSession(probe.store, probe.activity,
+      { version: API_VERSION, binding: bindingOf(sandbox), source: probe.archive, transport: probe.transport },
+      undefined, { relatedRunId: runId, acceptDuplicateRisk });
+    if (!local) assert.throws(() => resume(false), /duplicate-risk-approval-required/);
+    const successor = resume(!local);
+    assert.equal(probe.store.requestStatus(probe.activity, successor.runId).run.relatedRunId, runId);
+    assert.deepEqual(probe.store.requestStatus(probe.activity, runId), before);
+    assert.equal(probe.transport.count, 0);
+    successor.close();
+  } finally { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
+});
 
 // A known completed predecessor must not silently repeat the same source.
 test('received predecessor requires explicit duplicate-risk approval', () => {

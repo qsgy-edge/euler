@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import { randomUUID } from 'node:crypto';
-import { openSync, closeSync, ftruncateSync, fsyncSync } from 'node:fs';
+import { openSync, closeSync, constants, fstatSync, readSync, ftruncateSync, fsyncSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
-import { requireProject, DEFAULT_BUDGET, ProbeStore, check } from '@euler/core';
+import { requireProject, DEFAULT_BUDGET, OWNER_POLICY_BYTE_LIMIT, ProbeStore, check } from '@euler/core';
 import type { ProbeBudget } from '@euler/core';
 import { createSandbox, createSessionSandbox, createSandboxSession, openSandbox, bindingOf, resourcesOf } from './sandbox.ts';
 import type { Sandbox } from './sandbox.ts';
@@ -235,13 +235,30 @@ function registeredArchiveBinding(sandbox: Sandbox, budget: ProbeBudget, session
   } finally { probe.close(); }
 }
 
+function readPolicyFile(path: string): string {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    check(stat.isFile() && stat.size > 0 && stat.size <= OWNER_POLICY_BYTE_LIMIT, 'invalid-policy-file');
+    const bytes = Buffer.alloc(stat.size + 1);
+    let used = 0;
+    while (used < bytes.length) {
+      const count = readSync(fd, bytes, used, bytes.length - used, null);
+      if (!count) break;
+      used += count;
+    }
+    check(used === stat.size, 'policy-file-changed');
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, used));
+  } finally { closeSync(fd); }
+}
+
 async function main() {
   const args = parseArgs({ allowPositionals: true, options: {
     sandbox: { type: 'string' }, owner: { type: 'string' }, host: { type: 'string' },
     scenario: { type: 'string', default: 'success' }, budget: { type: 'string' },
     request: { type: 'string' }, job: { type: 'string' }, record: { type: 'string' }, reservation: { type: 'string' },
     'transport-config': { type: 'string' }, 'capture-config': { type: 'string' }, 'historian-config': { type: 'string' }, interactive: { type: 'boolean', default: false },
-    attempt: { type: 'string' }, snapshot: { type: 'string' }, session: { type: 'string' },
+    file: { type: 'string' }, attempt: { type: 'string' }, snapshot: { type: 'string' }, session: { type: 'string' },
     'accept-duplicate-risk': { type: 'boolean', default: false },
     'wait-child-launch': { type: 'boolean', default: false },
     'host-info': { type: 'string', default: 'durable' }, 'no-active-project': { type: 'boolean', default: false },
@@ -249,6 +266,17 @@ async function main() {
   } });
   check(args.positionals.length <= 1, 'invalid-command');
   const command = args.positionals[0] ?? 'success';
+  check(args.values.file === undefined || command === 'policy-activate', 'policy-only-option');
+  if (command === 'policy-activate') {
+    check(args.values.sandbox && args.values.owner && args.values.file, 'policy-sandbox-owner-file-required');
+    const sandbox = openSandbox(args.values.sandbox);
+    check(sandbox.sessionBinding && args.values.owner === sandbox.sessionBinding.ownerId, 'policy-owner-required');
+    const binding = args.values.session ? registeredArchiveBinding(sandbox, AGENT_BUDGET, args.values.session) : bindingOf(sandbox);
+    const probe = openProbe(sandbox, AGENT_BUDGET, undefined, binding, undefined, true);
+    try { emit('policy-activated', probe.store.activatePolicy(probe.activity, args.values.owner, readPolicyFile(args.values.file))); }
+    finally { probe.close(); }
+    return;
+  }
   if (command === 'session-create') {
     const existing = args.values.sandbox ? openSandbox(args.values.sandbox) : null;
     check(existing?.sessionBinding || args.values.owner && args.values.host, 'explicit-owner-host-required');
