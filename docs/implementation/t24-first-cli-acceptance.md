@@ -4,7 +4,7 @@ Issue：[#25](https://github.com/qsgy-edge/euler/issues/25)。综合证据核对
 
 ## 结论
 
-**Gate：BLOCKED。B1/B2 已闭合，B4 的 Windows 独立检索项通过。B3、B5 仍阻塞，组合候选受影响的三平台 portable CI 另行对账；初始 schema 未冻结。**
+**Gate：BLOCKED。B1/B2 已闭合，B4 的 Windows 独立检索项通过。[B3、B5 搁置](https://github.com/qsgy-edge/euler/issues/25#issuecomment-7431203600)，保留未通过判定；[组合候选的三平台 CI](#组合候选的三平台-ci) 尚缺托管作业。#25 保持开放，初始 schema 未冻结。**
 
 普通 CLI 输入、显式项目绑定及待定候选自动续办已由 [#54 / PR #56](https://github.com/qsgy-edge/euler/pull/56)、[#55 / PR #58](https://github.com/qsgy-edge/euler/pull/58) 交付，并在合并基线上通过受影响组合复验。共享 Core 三平台回归、Windows 实际 CLI/文件操作、候选验证、恢复与清理证据符合下述限定场景。真实 provider 与部分独立证据尚未齐备。
 
@@ -13,6 +13,20 @@ Issue：[#25](https://github.com/qsgy-edge/euler/issues/25)。综合证据核对
 判定依据是 [I01/I03/I05/I08](../architecture/issues/15-euler-v1-spec.md)、[08 §4a](../architecture/issues/08-automate-memory-evolution.md)、[X-card](../architecture/issues/12-build-evidence-experiment-matrix.md) 和 [D8 / Physical contract](../architecture/issues/13-select-target-v1-migration.md)。#25 是验收票；缺功能与基础验证交回所属实施票。
 
 ## 被测身份与原始证据
+
+### 组合候选的三平台 CI
+
+Windows B4 首测绑定 `d8d27d1`。本地 CI 候选 `ci/t24-portable-d8d27d1`（`f65fe8df9b4acbf5e90a3298c65f7553486f644d`）与它的**完整 Git tree 相同**：`608a20719bcc9b0cd55ff2d20f5019e61bbe34ae`。该候选仅以远端 `main` 的 `475fc45` 为父提交；相对它改动 `apps/` 15 个、`packages/` 9 个、`scripts/` 15 个文件，以及 `docs/` 下 8 个文件。workflow、依赖锁与 fixtures 未变，未带入本地 `artifacts/` 或中间开发提交。旧 [Shared checks](https://github.com/qsgy-edge/euler/actions/runs/43252918351) 的三个 job 和三个制品均属于 `475fc45`，不能计入候选。
+
+| 宿主 | 同实现的本地证据 | 候选托管 CI |
+|---|---|---|
+| Windows | `npm run check` 首次 1 项失败，复跑 1,077 通过、1 跳过；分别见 `artifacts/t18-owner-policy-20261204-045246/{checked-tree,rerun-tree}.log`。本次在原系统临时卷 `C:` 跑 workflow 指定的 `file-cli`、`file-tools`、`guidance` 三个测试文件：40 通过、1 跳过、0 失败，退出 0。 | 尚无 `windows-latest` job 和制品。 |
+| Linux | WSL2 Ubuntu 20.04：离线安装、类型检查、构建均成功；三项实现改动触及的全部 8 个 `*.test.ts` 文件串行执行，157/157 通过，退出 0。 | 尚无 `ubuntu-latest` job 和制品。 |
+| macOS | 无同实现原生运行记录。 | 尚无 `macos-latest` job 和制品。 |
+
+本次 Windows 与本机 WSL2 均用 Node `v24.18.0`，从 `c97e704` 的同一份 Git 导出离线安装（排除旧 held-out 文件）；此提交相对 B4 首测只改三份验收 Markdown。执行命令、日志和退出码在 `artifacts/t24-portable-c97e704/{windows.ps1,wsl.sh,windows.log,wsl.log,windows.exit,wsl.exit}`。Windows／WSL2 日志 SHA-256 分别为 `436239313e1ffe7801831854214ed9d0bce22d43685cec84e5a2e531ec665699`、`9220ee09ec38fd3ba3b5764ff98bde0479642dc23a3f3e9cef6f0451d66bd36f`。
+
+候选尚未推送。取得托管结果后，按 commit/tree 对齐三个 job 的全量测试、Windows 原卷步骤，以及各平台 19 个 evidence 命令与上传制品；脚本退出成功与收据中的实际判定分列。此项与 B3、B5 的停点独立。
 
 ### PR #70 合并基线
 
@@ -932,6 +946,6 @@ PR #61 最终 head `c3a6993`（tree `dea7613`）的 database restore 单用例�
 
 ## 放行条件与支持范围
 
-B1/B2 的实施及受影响组合证据已闭合。B4 的 Windows 独立批已判定；放行还需闭合 B3、B5，并核对最终组合候选受影响的三平台 portable CI。历史判定保留。初始 `migrations/001-initial.sql`、schema version、DDL SHA-256 和实现 commit 在通过后冻结，此后只做 forward migration。
+B1/B2 的实施及受影响组合证据已闭合，B4 的 Windows 独立批通过。B3、B5 暂停主动补测，仍是冻结前置。B3 按缺项恢复：有能检验询问进入 Host 的新取证条件、可区分的上游凭据域／缓存控制，或能按请求身份对账的供应商收据时，只补对应项；不重复付费抽样。B5 只在取得历史实例的同期记录时重开该案归因；自然复发另案保全，不回填旧判。候选的三平台 portable CI 可独立推进，结果不解除这两项。历史判定保留。初始 `migrations/001-initial.sql`、schema version、DDL SHA-256 和实现 commit 在通过后冻结，此后只做 forward migration。
 
 有效结论为共享 Core 三平台 CI、Windows 合成普通 CLI、候选续办与本文列出的组合路径通过；首次完整 capability 仍 blocked。该结论不授权 MC 重建、真实数据迁移、owner 切换或 T27 canary。
