@@ -43,7 +43,7 @@ if (process.argv[2] === 'packet') {
     });
     console.log(JSON.stringify({ recordId: record.recordId, content, original, record }));
   } finally { probe.close(); }
-} else for (const kind of ['attributed', 'public-snapshot', 'ambiguous', 'source-only', 'source-object-quote', 'non-roundtrip', 'request-hash', 'json-boundary'] as const) {
+} else for (const kind of ['attributed', 'public-snapshot', 'ambiguous', 'source-only', 'source-object-quote', 'overwritten-source-object', 'non-roundtrip', 'request-hash', 'json-boundary'] as const) {
   test(`privacy purge preserves owner policy authority for an ${kind} copy`, async () => {
     const sandbox = createSessionSandbox(randomUUID(), randomUUID());
     const directory = mkdtempSync(join(tmpdir(), 'euler-policy-input-'));
@@ -64,6 +64,7 @@ if (process.argv[2] === 'packet') {
         try { return db.prepare(sql).all(); } finally { db.close(); }
       };
       const copy = kind === 'non-roundtrip' ? `{"rule":${JSON.stringify(target.content)},"rule":"Independent rule."}`
+        : kind === 'overwritten-source-object' ? `{"quote":${target.original},"quote":null,"rule":"Independent rule."}`
         : kind === 'ambiguous' ? 'Independent rule.\n' + target.content
         : kind === 'source-only' ? JSON.stringify({ quote: target.original, rule: 'Independent rule.' })
         : kind === 'source-object-quote' ? JSON.stringify({ quote: JSON.parse(target.original), rule: 'Independent rule.' })
@@ -71,7 +72,7 @@ if (process.argv[2] === 'packet') {
       activate('unrelated', kind === 'json-boundary' ? JSON.stringify({ mode: 'strict' }) : 'Preserve this independent historical rule.');
       const affected = activate('affected', copy);
       const packet = () => run([fileURLToPath(import.meta.url), 'packet', sandbox.root]);
-      const ambiguous = ['ambiguous', 'source-only', 'source-object-quote', 'non-roundtrip'].includes(kind);
+      const ambiguous = ['ambiguous', 'source-only', 'source-object-quote', 'overwritten-source-object', 'non-roundtrip'].includes(kind);
       const before = ambiguous ? null : packet();
       if (before) assert.ok(before.payload.includes(target.recordId));
       const first = purge();
@@ -95,7 +96,7 @@ if (process.argv[2] === 'packet') {
         assert.equal(rows('SELECT count(*) AS n FROM memory_records')[0]!.n, 1);
         assert.equal(rows("SELECT count(*) AS n FROM memory_events WHERE kind LIKE 'purge-%'")[0]!.n, 0);
         assert.equal(rows('SELECT count(*) AS n FROM owner_policies')[0]!.n, 3);
-        if (kind === 'source-object-quote') {
+        if (kind === 'source-object-quote' || kind === 'overwritten-source-object') {
           const probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
           try {
             assert.deepEqual(probe.store.readMemory(probe.activity, target.recordId), target.record);

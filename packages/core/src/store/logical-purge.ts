@@ -186,8 +186,10 @@ function dependencyValues(value: unknown, qualifiedSources: Map<string, SourceAc
       if (values.has(next)) continue;
       values.add(next);
       if (/^\s*[\[{"]/u.test(next)) {
-        try { pending.push(JSON.parse(next)); }
-        catch { /* Free text may start with a bracket; canonical JSON columns are checked by the planner. */ }
+        try {
+          const parsed = JSON.parse(next); pending.push(parsed);
+          if (compactPolicyJson(next) !== JSON.stringify(parsed)) pending.push(...overwrittenMembers(next));
+        } catch { /* Free text may start with a bracket; canonical JSON columns are checked by the planner. */ }
       } else {
         const rule = /^设为项目规则[：:]([^\r\n]+)$/u.exec(next)?.[1]?.trim();
         if (rule) values.add('published-rule:' + sha256(rule));
@@ -256,6 +258,33 @@ function compactPolicyJson(body: string): string {
   return body.replace(/"(?:\\.|[^"\\])*"|\s+/gu, token => token.startsWith('"') ? token : '');
 }
 
+// JSON.parse keeps the last member of a repeated name. For valid input retain
+// earlier members as complete one-member objects, including their original key.
+function overwrittenMembers(json: string): string[] {
+  const result: string[] = [];
+  const stack: { start: number; members?: Map<string, string> }[] = [];
+  for (const token of json.matchAll(/"(?:\\.|[^"\\])*"|[\[\]{},]/gu)) {
+    const char = token[0];
+    if (char === '{' || char === '[') {
+      stack.push({ start: token.index + 1, ...(char === '{' ? { members: new Map() } : {}) });
+    } else if (char === ',' || char === ']' || char === '}') {
+      const frame = stack.at(-1)!;
+      if (frame.members) {
+        const member = json.slice(frame.start, token.index).trim();
+        if (member) {
+          const key = JSON.parse(/^"(?:\\.|[^"\\])*"/u.exec(member)![0]) as string;
+          const previous = frame.members.get(key);
+          if (previous !== undefined) result.push('{' + previous + '}');
+          frame.members.set(key, member);
+        }
+      }
+      if (char === ',') frame.start = token.index + 1;
+      else stack.pop();
+    }
+  }
+  return result;
+}
+
 function policyIdentity(owner: unknown, store: unknown, version: unknown, hash: unknown): string | undefined {
   if (typeof owner === 'string' && typeof store === 'string' && Number.isSafeInteger(version) && typeof hash === 'string')
     return JSON.stringify([owner, store, version, hash]);
@@ -281,11 +310,7 @@ function copyReferences(body: unknown, knownSources: Map<string, SourceAck[]>, e
       if (/^\s*[\[{"]/u.test(value)) {
         try {
           const parsed: unknown = JSON.parse(value);
-          // A non-round-tripping publication may contain repeated keys. Inspect
-          // every original string, not just values that survived decoding.
-          if (compactPolicyJson(value) !== JSON.stringify(parsed)) {
-            for (const token of value.matchAll(/"(?:\\.|[^"\\])*"/gu)) pending.push(JSON.parse(token[0]));
-          }
+          if (compactPolicyJson(value) !== JSON.stringify(parsed)) pending.push(...overwrittenMembers(value));
           pending.push(parsed); continue;
         } catch { /* Ordinary policy text. */ }
       }
@@ -299,7 +324,7 @@ function copyReferences(body: unknown, knownSources: Map<string, SourceAck[]>, e
       if (typeof obj.payload_hash === 'string') payloadRefs.add(obj.payload_hash);
       if (typeof obj.assemblyId === 'string') assemblyRefs.add(obj.assemblyId);
       if (typeof obj.assembly_id === 'string') assemblyRefs.add(obj.assembly_id);
-      if (collectSubtrees) subtrees.add(canonicalObject(value));
+      if (collectSubtrees) subtrees.add(objectFingerprint(value));
       const projection = evidence && projectionFields(obj, evidence);
       for (const [key, child] of Object.entries(value)) {
         texts.push(key); literals.add(key);
@@ -311,17 +336,26 @@ function copyReferences(body: unknown, knownSources: Map<string, SourceAck[]>, e
   return { texts, literals: [...literals], policyRefs, payloadRefs, assemblyRefs, subtrees };
 }
 
-function canonicalObject(value: unknown): string {
-  return JSON.stringify(value, (_key, node) => node && typeof node === 'object' && !Array.isArray(node)
-    ? Object.fromEntries(Object.keys(node).sort().map(key => [key, node[key]])) : node);
+function objectFingerprint(value: unknown): string {
+  return sha256(JSON.stringify(value, (_key, node) => node && typeof node === 'object' && !Array.isArray(node)
+    ? Object.fromEntries(Object.keys(node).sort().map(key => [key, node[key]])) : node));
+}
+
+function structuredBody(body: string): string | undefined {
+  if (!/^\s*[\[{]/u.test(body)) return undefined;
+  let value: unknown;
+  try { value = JSON.parse(body); } catch { return undefined; }
+  // Lossy decoding is not an identity for the original body.
+  if (compactPolicyJson(body) !== JSON.stringify(value) && overwrittenMembers(body).length) return undefined;
+  return objectFingerprint(value);
 }
 
 function policyContainsCopy(values: ReturnType<typeof copyReferences>, ids: string[], markers: string[]) {
   return values.texts.some(value => ids.some(id => value.includes(id)) || markers.some(marker => value.includes(marker)))
     || values.literals.some(value => markers.includes(value))
     || markers.some(marker => {
-      if (!/^\s*[\[{]/u.test(marker)) return false;
-      try { return values.subtrees.has(canonicalObject(JSON.parse(marker))); } catch { return false; }
+      const shape = structuredBody(marker);
+      return shape !== undefined && values.subtrees.has(shape);
     });
 }
 
@@ -363,7 +397,7 @@ function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected:
   assembliesByDigest: Map<string, Row[]>, evidence: ArchiveEvidence): Set<string> {
   const revisions = rows.get('memory_revisions')!;
   const locators = new Set<string>(), recordIds = new Set<SQLInputValue>([recordId]);
-  const attempts = new Map(rows.get('request_attempts')!.map(row => [row.attempt_id, row.assembly_id]));
+  const attempts = new Map(rows.get('request_attempts')!.map(row => [row.attempt_id, row]));
   const packets = new Map<string, string[]>();
   for (const [locator, body] of evidence.bodies) {
     const hash = sha256(body);
@@ -407,11 +441,23 @@ function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected:
       if (assemblies.every(row => producedBy.has(row.assembly_id!)))
         for (const locator of packets.get(hash) ?? []) locators.add(locator);
     }
+    // Tool results belong to the response that actually declared the call in
+    // that run. Identical provider call IDs in two runs are independent.
+    const calls = new Map<string, string>();
     for (const row of rows.get('request_events')!) if (row.kind === 'agent/event@v1' && typeof row.payload === 'string') {
       const event = JSON.parse(row.payload).event;
-      if (event?.kind !== 'response' || !producedBy.has(attempts.get(event.attemptId)!)) continue;
-      const output = exactSource(event.source, evidence.sources);
-      if (output) locators.add(output.locator);
+      if (event?.kind === 'response') {
+        const attempt = attempts.get(event.attemptId);
+        if (!attempt || attempt.run_id !== row.run_id || !producedBy.has(attempt.assembly_id!)) continue;
+        const output = exactSource(event.source, evidence.sources);
+        if (!output) continue;
+        locators.add(output.locator);
+        for (const call of event.calls) calls.set(JSON.stringify([row.run_id, call.callId]), call.argumentsHash);
+      } else if (event?.kind === 'tool-result' && typeof event.result?.argumentsHash === 'string'
+        && calls.get(JSON.stringify([row.run_id, event.result.callId])) === event.result.argumentsHash) {
+        const output = exactSource(event.result.source, evidence.sources);
+        if (output) locators.add(output.locator);
+      }
     }
   } while (size !== locators.size + recordIds.size);
   return locators;
@@ -482,8 +528,16 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     const list = assembliesByDigest.get(row.payload_hash) ?? [];
     list.push(row); assembliesByDigest.set(row.payload_hash, list);
   }
+  const sourceShapes = new Map<string, Set<string>>(), shapeByLocator = new Map<string, string>();
+  for (const [locator, body] of sourceBodies) {
+    const shape = structuredBody(body);
+    if (!shape) continue;
+    shapeByLocator.set(locator, shape);
+    const owners = sourceShapes.get(shape) ?? new Set(); owners.add(locator); sourceShapes.set(shape, owners);
+  }
+  const ownedShapes = new Set<string>(), unresolvedShapes = new Set<string>();
   const entryRefs = carriers.map(carrier => carrier.entries.map(entry => {
-    const refs = copyReferences(entry.content ?? entry.value, allSources, evidence);
+    const refs = copyReferences(entry.content ?? entry.value, allSources, evidence, entry.content !== undefined);
     if (entry.content !== undefined) refs.payloadRefs.add(sha256(entry.content));
     return refs;
   }));
@@ -553,7 +607,8 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
       // carriers may explicitly refer to a request without being its receiver.
       const receiver = carrier.role === 'receiver' ? (entry.value as { record: { attemptId: string | null; runId: string | null } }).record : null;
       const byRequest = (!receiver || receiver.attemptId === null && receiver.runId === null) && intersects(refs.payloadRefs, erasedInputDigests);
-      if (!entryValues[ci]![ei]!.some(value => tokens.has(value)) && !intersects(refs.policyRefs, removedPolicyRefs) && !byRequest) continue;
+      if (!entryValues[ci]![ei]!.some(value => tokens.has(value)) && !intersects(refs.policyRefs, removedPolicyRefs)
+        && !intersects(refs.subtrees, ownedShapes) && !byRequest) continue;
       selectedEntries.add(key); changed = true;
       if (entry.source) selectedLocators.add(entry.source.locator);
       if (receiver && receiver.attemptId === null && receiver.runId === null) continue;
@@ -589,8 +644,16 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
         changed = true;
       }
     }
-    if (changed || !activePolicy) continue;
+    if (changed) continue;
     const revisions = selected.get('memory_revisions') ?? [];
+    const shapes = new Set([...selectedLocators].map(locator => shapeByLocator.get(locator)));
+    for (const row of revisions) shapes.add(structuredBody(String(row.content)));
+    for (const shape of shapes) if (shape && !ownedShapes.has(shape)) {
+      const owners = sourceShapes.get(shape) ?? new Set<string>();
+      if ([...owners].some(locator => !selectedLocators.has(locator))) unresolvedShapes.add(shape);
+      else { ownedShapes.add(shape); unresolvedShapes.delete(shape); changed = true; }
+    }
+    if (changed || !activePolicy) continue;
     const sourceTexts = carriers.flatMap((carrier, ci) => carrier.entries.flatMap((e, ei) =>
       e.source && e.content && selectedEntries.has(`${ci}/${ei}`) ? [e.content] : []));
     policyCopyMarkers = [...new Set([...revisions.map(row => String(row.content)), ...sourceTexts, ...erasedInputDigests].filter(Boolean))];
@@ -656,6 +719,12 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     const refs = entryRefs[ci]![ei]!;
     check(!refs.literals.some(text => mixedDigests.has(text) || (!(entry.source && text === entry.content) && mixedDigests.has(sha256(text)))),
       'purge-unqualified-source-reference');
+  }
+  if (unresolvedShapes.size) for (const [ci, carrier] of carriers.entries()) for (const [ei, entry] of carrier.entries.entries()) {
+    if (selectedEntries.has(`${ci}/${ei}`)) continue;
+    const own = entry.source && shapeByLocator.get(entry.source.locator);
+    for (const shape of entryRefs[ci]![ei]!.subtrees)
+      check(shape === own || !unresolvedShapes.has(shape), 'purge-unqualified-source-reference');
   }
   const erasedPolicyHashes = new Set(historicalPolicies.values());
   const removedSources = new Set(carriers.flatMap((carrier, ci) => carrier.entries

@@ -10,7 +10,7 @@ import { AgentRun, DEFAULT_BUDGET, GuidanceSession } from '@euler/core';
 import type { ModelReply, PurgeManifest, SourceAck } from '@euler/core';
 import { openProbe } from '../src/probe.ts';
 import { cliEntry, sendCommand, startCli } from '../src/process-driver.ts';
-import { bindingOf, createSandboxSession, createSessionSandbox, openSandbox } from '../src/sandbox.ts';
+import { bindingOf, createSandbox, createSandboxSession, createSessionSandbox, openSandbox } from '../src/sandbox.ts';
 
 const budget = { ...DEFAULT_BUDGET, contextLimit: 24000, maxTotalTokens: 96000 };
 const route = { provider: 'fixture', model: 'policy-run-isolation', route: 'fixture', authNamespace: 'synthetic' };
@@ -102,6 +102,57 @@ function seedCandidateReference(root: string, kind: 'payload' | 'assembly' | 'pa
   } finally { a.close(); }
 }
 
+function seedNestedSourceObject(root: string) {
+  const probe = openProbe(openSandbox(root), budget, undefined, undefined, undefined, true);
+  try {
+    const observation = { topic: 'inventory', note: `Synthetic stock count ${randomUUID()}` };
+    const source = probe.archive.append(randomUUID(), JSON.stringify(observation));
+    const target = capture(probe, source, 'File the synthetic stock count.');
+    const copy = probe.archive.append(randomUUID(), JSON.stringify({ observation }, null, 2));
+    const independentText = JSON.stringify({ observation: { ...observation, note: 'Count not yet available.' } }, null, 2);
+    const independent = probe.archive.append(randomUUID(), independentText);
+    return { target, copy, independent, independentText };
+  } finally { probe.close(); }
+}
+
+function seedToolResult(root: string) {
+  const sandbox = openSandbox(root), bindingB = { ...bindingOf(sandbox), sessionId: randomUUID(), branchId: randomUUID() };
+  createSandboxSession(sandbox, bindingB);
+  const toolRun = (probe: Probe, label: string) => {
+    const run = new AgentRun(probe.store, probe.activity, { binding: probe.binding, source: probe.archive }, route, budget);
+    run.receive(randomUUID(), `Check inventory ${label}.`);
+    const request = run.nextModel()!, attempt = run.startModel(request, request.payload);
+    assert.equal(run.maySend(attempt.attemptId, request.payload), true);
+    probe.transport.send(request.payload, attempt);
+    const id = randomUUID(), text = `Inventory ${label} checked.`;
+    run.finishModel(attempt.attemptId, { text: '', calls: [{ id, name: 'controlled.echo', arguments: { text } }], stop: 'tools' });
+    assert.ok(run.startTool(id));
+    run.finishTool(id, text);
+    const source = run.status().tools.find(tool => tool.callId === id)!.result!.source!;
+    const original = probe.archive.read(source).text;
+    assert.deepEqual(JSON.parse(original), { callId: id, outcome: 'success', modelResult: text });
+    run.cancel(); // No later request uses the result as context.
+    const job = probe.store.queueCaptureBoundary(probe.activity, run.runId, attempt.attemptId)!;
+    const lease = probe.store.claimCaptureJob(probe.activity, job.jobId, budget, 30000);
+    assert.ok(lease, 'claim the tool boundary capture job in the synthetic project');
+    const { record } = probe.store.captureProposedMemory(lease, { type: 'fact', content: JSON.stringify({ note: text, payloadHash: request.payloadHash }) });
+    assert.ok(record);
+    assert.deepEqual(record.source, source);
+    return { record, original, runId: run.runId, ledger: probe.store.requestStatus(probe.activity, run.runId) };
+  };
+  const b = openProbe(sandbox, budget, undefined, bindingB, undefined, true);
+  const independent = (() => { try { return toolRun(b, 'B'); } finally { b.close(); } })();
+  const a = openProbe(sandbox, budget, undefined, undefined, undefined, true);
+  try {
+    const target = targetMemory(a);
+    const policy = a.store.activatePolicy(a.activity, a.binding.ownerId, archivedPolicyCopy(a, target));
+    const affected = toolRun(a, 'A');
+    assert.equal(affected.ledger.assemblies[0]!.context?.policyContentHash, policy.contentHash);
+    a.store.activatePolicy(a.activity, a.binding.ownerId, 'Use the current synthetic inventory.');
+    return { target, affected, independent, policy };
+  } finally { a.close(); }
+}
+
 function seedPartialExcerpts(root: string) {
   const sandbox = openSandbox(root), binding = bindingOf(sandbox);
   const bindingB = { ...binding, sessionId: randomUUID(), branchId: randomUUID() };
@@ -188,6 +239,7 @@ function seedGuidance(root: string) {
 }
 
 const seeds = { runs: seedRuns, 'candidate-reference': seedCandidateReference,
+  'nested-source-object': seedNestedSourceObject, 'tool-result': seedToolResult,
   'record-reference': (root: string) => seedCandidateReference(root, 'record'), ack: seedAck, guidance: seedGuidance,
   'assembly-reference': (root: string) => seedCandidateReference(root, 'assembly'),
   'packet-reference': (root: string) => seedCandidateReference(root, 'packet'), 'partial-excerpts': seedPartialExcerpts,
@@ -325,6 +377,51 @@ if (process.argv[2] === 'seed') {
           assert.equal(a.archive.events().some(e => e.ack.eventId === record.source.eventId), false);
         }
       } finally { a.close(); }
+    } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
+  });
+
+  test('purge removes an archive entry containing the original source object without an explicit reference', async () => {
+    const sandbox = createSessionSandbox(randomUUID(), randomUUID());
+    try {
+      const { target, copy, independent, independentText } = seed(sandbox.root, 'nested-source-object');
+      await approvedPurge(sandbox.root, target.recordId, manifest => {
+        const entries = manifest.carriers.filter(c => c.role === 'source').flatMap(c => c.entries);
+        assert.ok(entries.some(e => e.id === copy.eventId && e.hash === copy.hash));
+        assert.equal(entries.some(e => e.id === independent.eventId), false);
+      });
+      const probe = openProbe(sandbox, budget, undefined, undefined, undefined, true);
+      try {
+        probe.store.auditStore(probe.activity);
+        assert.equal(probe.archive.events().some(e => e.ack.eventId === copy.eventId), false);
+        assert.equal(probe.archive.read(independent).text, independentText);
+      } finally { probe.close(); }
+    } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
+  });
+
+  test('purge includes a candidate sourced from the affected tool result but preserves the independent run', async () => {
+    const sandbox = createSandbox();
+    try {
+      const { target, affected, independent, policy } = seed(sandbox.root, 'tool-result');
+      const result = affected.record.source;
+      await approvedPurge(sandbox.root, target.recordId, manifest => {
+        assert.deepEqual(manifest.ownerPolicyVersions, [policy]);
+        assert.deepEqual(manifest.records.map(r => r.recordId).sort(), [target.recordId, affected.record.recordId].sort());
+        const entries = manifest.carriers.filter(c => c.role === 'source').flatMap(c => c.entries);
+        assert.ok(entries.some(e => e.id === result.eventId && e.hash === result.hash));
+        assert.equal(entries.some(e => e.id === independent.record.source.eventId), false);
+      });
+      const a = openProbe(sandbox, budget, undefined, undefined, undefined, true);
+      try {
+        a.store.auditStore(a.activity);
+        assert.throws(() => a.store.readMemory(a.activity, affected.record.recordId));
+        assert.equal(a.archive.events().some(e => e.ack.eventId === result.eventId), false);
+      } finally { a.close(); }
+      const b = openProbe(sandbox, budget, undefined, independent.record.source.binding, undefined, true);
+      try {
+        assert.deepEqual(b.store.readMemory(b.activity, independent.record.recordId), independent.record);
+        assert.equal(b.archive.read(independent.record.source).text, independent.original);
+        assert.deepEqual(b.store.requestStatus(b.activity, independent.runId), independent.ledger);
+      } finally { b.close(); }
     } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
   });
 
