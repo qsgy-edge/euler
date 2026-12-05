@@ -4,7 +4,7 @@ Issue：[#25](https://github.com/qsgy-edge/euler/issues/25)。综合证据核对
 
 ## 结论
 
-**Gate：BLOCKED。B1/B2 已闭合，B4 的 Windows 独立检索项通过。[B3、B5 搁置](https://github.com/qsgy-edge/euler/issues/25#issuecomment-7431203600)，保留未通过判定；[组合候选的三平台 CI](#组合候选的三平台-ci) 尚缺托管作业。#25 保持开放，初始 schema 未冻结。**
+**Gate：BLOCKED。B1/B2 已闭合，B4 的 Windows 独立检索项通过。[B3、B5 搁置](https://github.com/qsgy-edge/euler/issues/25#issuecomment-7431203600)，保留未通过判定；[组合候选的三平台 CI](#组合候选的三平台-ci) 等待托管结果核验。#25 保持开放，初始 schema 未冻结。**
 
 普通 CLI 输入、显式项目绑定及待定候选自动续办已由 [#54 / PR #56](https://github.com/qsgy-edge/euler/pull/56)、[#55 / PR #58](https://github.com/qsgy-edge/euler/pull/58) 交付，并在合并基线上通过受影响组合复验。共享 Core 三平台回归、Windows 实际 CLI/文件操作、候选验证、恢复与清理证据符合下述限定场景。真实 provider 与部分独立证据尚未齐备。
 
@@ -16,17 +16,17 @@ Issue：[#25](https://github.com/qsgy-edge/euler/issues/25)。综合证据核对
 
 ### 组合候选的三平台 CI
 
-Windows B4 首测绑定 `d8d27d1`。本地 CI 候选 `ci/t24-portable-d8d27d1`（`f65fe8df9b4acbf5e90a3298c65f7553486f644d`）与它的**完整 Git tree 相同**：`608a20719bcc9b0cd55ff2d20f5019e61bbe34ae`。该候选仅以远端 `main` 的 `475fc45` 为父提交；相对它改动 `apps/` 15 个、`packages/` 9 个、`scripts/` 15 个文件，以及 `docs/` 下 8 个文件。workflow、依赖锁与 fixtures 未变，未带入本地 `artifacts/` 或中间开发提交。旧 [Shared checks](https://github.com/qsgy-edge/euler/actions/runs/43252918351) 的三个 job 和三个制品均属于 `475fc45`，不能计入候选。
+Windows B4 首测绑定 `d8d27d1`。CI 候选 `ci/t24-portable-d8d27d1`（`f65fe8df9b4acbf5e90a3298c65f7553486f644d`）与它的**完整 Git tree 相同**：`608a20719bcc9b0cd55ff2d20f5019e61bbe34ae`。该候选仅以远端 `main` 的 `475fc45` 为父提交；相对它改动 `apps/` 15 个、`packages/` 9 个、`scripts/` 15 个文件，以及 `docs/` 下 8 个文件。workflow、依赖锁与 fixtures 未变，未带入本地 `artifacts/` 或中间开发提交。旧 [Shared checks](https://github.com/qsgy-edge/euler/actions/runs/43252918351) 的三个 job 和三个制品均属于 `475fc45`，不能计入候选。
 
 | 宿主 | 同实现的本地证据 | 候选托管 CI |
 |---|---|---|
-| Windows | `npm run check` 首次 1 项失败，复跑 1,077 通过、1 跳过；分别见 `artifacts/t18-owner-policy-20261204-045246/{checked-tree,rerun-tree}.log`。本次在原系统临时卷 `C:` 跑 workflow 指定的 `file-cli`、`file-tools`、`guidance` 三个测试文件：40 通过、1 跳过、0 失败，退出 0。 | 尚无 `windows-latest` job 和制品。 |
-| Linux | WSL2 Ubuntu 20.04：离线安装、类型检查、构建均成功；三项实现改动触及的全部 8 个 `*.test.ts` 文件串行执行，157/157 通过，退出 0。 | 尚无 `ubuntu-latest` job 和制品。 |
-| macOS | 无同实现原生运行记录。 | 尚无 `macos-latest` job 和制品。 |
+| Windows | `npm run check` 首次 1 项失败，复跑 1,077 通过、1 跳过；分别见 `artifacts/t18-owner-policy-20261204-045246/{checked-tree,rerun-tree}.log`。本次在原系统临时卷 `C:` 跑 workflow 指定的 `file-cli`、`file-tools`、`guidance` 三个测试文件：40 通过、1 跳过、0 失败，退出 0。 | [Windows 作业](https://github.com/qsgy-edge/euler/actions/runs/47474847594/job/145531750353)，结果待核。 |
+| Linux | WSL2 Ubuntu 20.04：离线安装、类型检查、构建均成功；三项实现改动触及的全部 8 个 `*.test.ts` 文件串行执行，157/157 通过，退出 0。 | [Ubuntu 作业](https://github.com/qsgy-edge/euler/actions/runs/47474847594/job/145531750477)，结果待核。 |
+| macOS | 无同实现原生运行记录。 | [macOS 作业](https://github.com/qsgy-edge/euler/actions/runs/47474847594/job/145531750175)，结果待核。 |
 
 本次 Windows 与本机 WSL2 均用 Node `v24.18.0`，从 `c97e704` 的同一份 Git 导出离线安装（排除旧 held-out 文件）；此提交相对 B4 首测只改三份验收 Markdown。执行命令、日志和退出码在 `artifacts/t24-portable-c97e704/{windows.ps1,wsl.sh,windows.log,wsl.log,windows.exit,wsl.exit}`。Windows／WSL2 日志 SHA-256 分别为 `436239313e1ffe7801831854214ed9d0bce22d43685cec84e5a2e531ec665699`、`9220ee09ec38fd3ba3b5764ff98bde0479642dc23a3f3e9cef6f0451d66bd36f`。
 
-候选尚未推送。取得托管结果后，按 commit/tree 对齐三个 job 的全量测试、Windows 原卷步骤，以及各平台 19 个 evidence 命令与上传制品；脚本退出成功与收据中的实际判定分列。此项与 B3、B5 的停点独立。
+[Shared checks #47474847594（attempt 1）](https://github.com/qsgy-edge/euler/actions/runs/47474847594) 由候选分支 push 触发，`head_sha` 为 `f65fe8d`。验收按 commit/tree 对齐三个 job 的全量测试、Windows 原卷步骤，以及各平台 19 个 evidence 命令与上传制品；脚本退出成功与收据中的实际判定分列。此项与 B3、B5 的停点独立。
 
 ### PR #70 合并基线
 
