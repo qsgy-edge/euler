@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { readFileSync, rmSync } from 'node:fs';
-import test from 'node:test';
+import { readFileSync, renameSync, rmSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import test, { type TestContext } from 'node:test';
+import { AgentRun, AnalysisArtifacts } from '@euler/core';
+import { AGENT_BUDGET } from '../src/agent-cli.ts';
+import { approvedSourceUnit } from './support/source-publication.ts';
+import { evolutionBudget } from './support/memory-evolution.ts';
 import corpus from '../../../fixtures/t10-retrieval-dev.json' with { type: 'json' };
 import supplement from '../../../fixtures/t10-retrieval-supplement.json' with { type: 'json' };
 import { createSandbox, createSandboxSession, bindingOf } from '../src/sandbox.ts';
@@ -73,25 +78,44 @@ test('explicit single-Han memory search pages through authorized cross-session m
   } finally { writer.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
 });
 
-test('single-Han search stops at its scoped scan limit even when only one record matches', () => {
-  const sandbox = createSandbox(), probe = openProbe(sandbox);
-  try {
-    for (let index = 0; index <= 256; index++) {
-      const input = probe.archive.append(randomUUID(), index === 256 ? '记住决定：唯一榆桥记录' : `记住决定：无关条目 ${index}`, 'user');
-      assert.equal(probe.store.rememberMemory(probe.activity, { input, hostInfo: 'durable' }).status, 'activated');
+test('single-Han search limits the readable matching scope, not already excluded project rows', t => {
+  const { a, b, first, second, remember, search } = discoveryPair(t);
+  const remoteIds: string[] = [];
+  for (let index = 0; index <= 256; index++) {
+    const input = second.archive.append(randomUUID(), index === 256 ? '记住决定：唯一榆桥记录' : `记住决定：无关条目 ${index}`, 'user');
+    const saved = second.store.rememberMemory(second.activity, { input, hostInfo: 'durable' });
+    assert.equal(saved.status, 'activated');
+    remoteIds.push(saved.record!.recordId);
+  }
+  while (second.store.drainSearchProjection(second.activity, 128).length) { /* drain the fixture */ }
+  const literal = { query: '榆', mode: 'single-han' as const };
+  const page = second.store.searchMemories(second.activity, literal);
+  assert.equal(page.status, 'unavailable');
+  assert.equal(page.coverage.reason, 'single-han-scan-limit');
+  assert.deepEqual(page.coverage.inspectedProjects, []);
+  assert.deepEqual(page.results, []);
+  assert.equal(page.truncated, true);
+  assert.equal(page.nextCursor, null);
+  const normal = second.store.searchMemories(second.activity, { query: '榆桥' });
+  assert.equal(normal.results.length, 1);
+  assert.equal(normal.retrieval?.candidates[0]?.scoreKind, 'bm25');
+
+  const local = remember(first, '榆桥保留标识');
+  first.store.drainSearchProjection(first.activity);
+  assert.equal(search(literal).coverage.reason, 'single-han-scan-limit');
+  const expectPartial = () => {
+    for (const query of [literal, { query: '榆桥' }]) {
+      const partial = search(query);
+      assert.deepEqual(partial.results.map(hit => hit.unitId), [local]);
+      assert.deepEqual(partial.coverage.inspectedProjects, [a]);
+      assert.deepEqual(partial.coverage.unavailableReasons, { [b]: 'index-lag' });
     }
-    while (probe.store.drainSearchProjection(probe.activity, 128).length) { /* drain the fixture */ }
-    const page = probe.store.searchMemories(probe.activity, { query: '榆', mode: 'single-han' });
-    assert.equal(page.status, 'unavailable');
-    assert.equal(page.coverage.reason, 'single-han-scan-limit');
-    assert.deepEqual(page.coverage.inspectedProjects, []);
-    assert.deepEqual(page.results, []);
-    assert.equal(page.truncated, true);
-    assert.equal(page.nextCursor, null);
-    const normal = probe.store.searchMemories(probe.activity, { query: '榆桥' });
-    assert.equal(normal.results.length, 1);
-    assert.equal(normal.retrieval?.candidates[0]?.scoreKind, 'bm25');
-  } finally { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
+  };
+  remember(second, '待索引条目');
+  expectPartial();
+  second.store.drainSearchProjection(second.activity);
+  for (const id of remoteIds.slice(0, 129)) second.store.forgetMemory(second.activity, id, second.store.readMemory(second.activity, id));
+  expectPartial(); // Each forgotten head is also visible from its obsolete projection.
 });
 
 test('D01/D03/D04/D05: frozen exact, boundary, synonym and single-Han judgments', () => {
@@ -214,6 +238,34 @@ test('numeric terms gate near neighbors before normal result admission', () => {
     assert.deepEqual(probe.store.searchMemories(probe.activity, { query: 'RFC 99 route' }).results, []);
   } finally { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
 });
+
+for (const request of [{ query: 'RFC 43 route' }, { query: '榆', mode: 'single-han' as const }]) {
+  test(`local search matches the revision that survives source revalidation: ${request.query}`, () => {
+    const sandbox = createSandbox(), probe = openProbe(sandbox);
+    const binding = { ...probe.binding, sessionId: randomUUID() };
+    createSandboxSession(sandbox, binding);
+    const sibling = openProbe(sandbox, undefined, undefined, binding);
+    try {
+      const original = probe.store.rememberMemory(probe.activity, {
+        input: probe.archive.append(randomUUID(), '记住决定：RFC 42 route', 'user'), hostInfo: 'durable' }).record!;
+      const text = 'RFC 43 route 榆', source = sibling.archive.append(randomUUID(), text, 'user');
+      const newer = probe.store.reviseMemory(probe.activity, original.recordId, original, source, text, [source]).record;
+      probe.store.drainSearchProjection(probe.activity);
+      assert.deepEqual(probe.store.searchMemories(probe.activity, request).results.map(hit => hit.unitId), [newer.recordId]);
+      const archive = sibling.store.sessionSource(binding).path;
+      renameSync(archive, archive + '.away');
+      try {
+        const page = probe.store.searchMemories(probe.activity, request);
+        assert.equal(page.status, 'ready');
+        assert.deepEqual(page.results, []);
+        assert.equal(probe.store.readMemory(probe.activity, original.recordId).revisionId, original.revisionId);
+      } finally { renameSync(archive + '.away', archive); }
+      probe.store.drainSearchProjection(probe.activity);
+      const hit = probe.store.searchMemories(probe.activity, { query: 'RFC 42 route' }).results[0];
+      assert.ok(hit?.kind === 'memory' && hit.record.revisionId === original.revisionId);
+    } finally { sibling.close(); probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
+  });
+}
 
 test('a number bound to identifiers on both sides rejects an interrupted phrase', () => {
   const sandbox = createSandbox();
@@ -501,6 +553,439 @@ test('X01/X02/X05/X09: only an owner-bound task grant can discover another regis
     first.store.transitionIntent(first.activity, completed.eventId, resumedInput, { status: 'active', step: 'new-analysis' });
     assert.throws(() => first.store.authorizeMemoryDiscovery(first.activity, nextConsent, [secondBinding.projectId], 2), /discovery-consent-required/);
   } finally { second.close(); first.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
+});
+
+function discoveryPair(t: TestContext, maxResults = 24, options: { platforms?: [string, string]; maxBytes?: number } = {}) {
+  const sandbox = createSandbox();
+  const a = sandbox.fixture.projectId, b = randomUUID();
+  const binding = { ...bindingOf(sandbox), projectId: b, sessionId: randomUUID() };
+  createSandboxSession(sandbox, binding);
+  const first = openProbe(sandbox), second = openProbe(sandbox, undefined, undefined, binding);
+  t.after(() => { second.close(); first.close(); rmSync(sandbox.root, { recursive: true, force: true }); });
+  const goal = 'Compare the two approved projects', projects = [a, b].sort();
+  first.store.transitionIntent(first.activity, null, first.archive.append(randomUUID(), goal), { status: 'active', step: 'analysis' }, goal);
+  const targets = options.platforms ? { [a]: { agent: 'cli', platform: options.platforms[0] }, [b]: { agent: 'cli', platform: options.platforms[1] } } : {};
+  const approval = approveDiscovery(first, projects, maxResults, targets, options.maxBytes);
+  const { grantId } = first.store.authorizeMemoryDiscovery(first.activity, approval, projects, maxResults, targets, options.maxBytes);
+  const remember = (probe: typeof first, text: string) => probe.store.rememberMemory(probe.activity,
+    { input: probe.archive.append(randomUUID(), `记住决定：${text}`, 'user'), hostInfo: 'durable' }).record!.recordId;
+  const search = (request: Parameters<typeof first.store.searchMemories>[1]) => first.store.searchMemories(first.activity, { ...request, grantId });
+  return { sandbox, a, b, projects, first, second, remember, search, grantId };
+}
+
+test('discovery returns only independently readable projects until their peer catches up', t => {
+  const { sandbox, a, b, projects, first, second, remember, search, grantId } = discoveryPair(t);
+  const a1 = remember(first, 'Cedar 榆 east Spruce'), a2 = remember(first, 'Cedar 榆 west Spruce');
+  const b1 = remember(second, 'Cedar 榆 northern marker');
+  first.store.drainSearchProjection(first.activity);
+  second.store.drainSearchProjection(second.activity);
+  remember(second, 'Unrelated pending change');
+  for (const query of [{ query: 'Cedar' }, { query: '榆', mode: 'single-han' as const }]) {
+    const page = search(query);
+    assert.equal(page.status, 'ready');
+    assert.deepEqual(page.coverage, { allowedProjects: projects, inspectedProjects: [a], unavailableProjects: [b],
+      unavailableReasons: { [b]: 'index-lag' }, candidateCount: 2, complete: false, reason: 'index-lag' });
+    assert.deepEqual(new Set(page.results.map(hit => hit.unitId)), new Set([a1, a2]));
+    assert.equal(page.truncated, true);
+    assert.equal(page.nextCursor, null);
+    assert.ok(!JSON.stringify(page).includes(b1));
+  }
+  const empty = search({ query: 'absent' });
+  assert.deepEqual(empty.results, []);
+  assert.deepEqual(empty.coverage.unavailableReasons, { [b]: 'index-lag' });
+  const tiny = search({ query: 'Cedar', byteBudget: 1 });
+  assert.equal(tiny.coverage.reason, 'result-over-budget');
+  assert.deepEqual(tiny.coverage.inspectedProjects, [a]);
+  assert.deepEqual(tiny.coverage.unavailableProjects, [b]);
+  assert.deepEqual(tiny.coverage.unavailableReasons, { [b]: 'index-lag' });
+  const small = { query: 'Spruce', limit: 1 }, one = search(small);
+  assert.ok(one.nextCursor);
+  const two = search({ ...small, cursor: one.nextCursor });
+  assert.notEqual(two.results[0]!.unitId, one.results[0]!.unitId);
+  assert.equal(two.nextCursor, null);
+  second.store.drainSearchProjection(second.activity);
+  const db = new DatabaseSync(`${sandbox.root}/probe.sqlite`, { readOnly: true });
+  try {
+    const used = () => Number(db.prepare('SELECT used_queries FROM memory_discovery_grants WHERE grant_id=?').get(grantId)!.used_queries);
+    const before = used();
+    for (let i = 0; i < 2; i++) assert.throws(() => search({ ...small, cursor: one.nextCursor! }), /invalid-search-cursor/);
+    assert.equal(used(), before + 2);
+  } finally { db.close(); }
+  const restored = search({ query: 'Cedar' });
+  assert.deepEqual(restored.coverage.inspectedProjects, projects);
+  assert.deepEqual(restored.coverage.unavailableProjects, []);
+  assert.deepEqual(new Set(restored.results.map(hit => hit.unitId)), new Set([a1, a2, b1]));
+});
+
+test('a missing confirmed project archive does not spend result budget on unreadable records', t => {
+  const { a, b, first, second, remember, search, grantId } = discoveryPair(t, 2);
+  const local = remember(first, 'Birch local');
+  remember(second, 'Birch remote');
+  for (const probe of [first, second]) probe.store.drainSearchProjection(probe.activity);
+  const archive = second.store.sessionSource(second.binding).path;
+  renameSync(archive, archive + '.away');
+  try {
+    for (let index = 0; index < 2; index++) {
+      const page = search({ query: 'Birch' });
+      assert.deepEqual(page.results.map(hit => hit.unitId), [local]);
+      assert.deepEqual(page.coverage.inspectedProjects, [a]);
+      assert.deepEqual(page.coverage.unavailableReasons, { [b]: 'canonical-evidence-gap' });
+      assert.equal(page.nextCursor, null);
+    }
+    assert.equal(search({ query: 'Birch' }).coverage.reason, 'task-budget-exhausted');
+    first.store.revokeMemoryDiscovery(first.activity, grantId);
+    assert.throws(() => search({ query: 'Birch' }), /discovery-not-authorized/);
+  } finally { renameSync(archive + '.away', archive); }
+});
+
+test('a missing corroborating archive in B leaves independent matches in A readable', t => {
+  const { sandbox, first, second, a, b, search, remember } = discoveryPair(t);
+  const binding = { ...second.binding, sessionId: randomUUID() };
+  createSandboxSession(sandbox, binding);
+  const sibling = openProbe(sandbox, undefined, undefined, binding);
+  try {
+    const local = remember(first, 'Laurel 桂 green');
+    const remote = remember(second, 'Laurel 桂 red');
+    assert.equal(remember(sibling, 'Laurel 桂 red'), remote);
+    for (const probe of [first, second]) probe.store.drainSearchProjection(probe.activity);
+    assert.deepEqual(new Set(search({ query: 'Laurel' }).results.map(hit => hit.unitId)), new Set([local, remote]));
+    const archive = sibling.store.sessionSource(binding).path;
+    renameSync(archive, archive + '.away');
+    try {
+      for (const query of [{ query: 'Laurel' }, { query: '桂', mode: 'single-han' as const }]) {
+        const page = search(query);
+        assert.deepEqual(page.results.map(hit => hit.unitId), [local]);
+        assert.deepEqual(page.coverage.inspectedProjects, [a]);
+        assert.deepEqual(page.coverage.unavailableReasons, { [b]: 'canonical-evidence-gap' });
+      }
+    } finally { renameSync(archive + '.away', archive); }
+  } finally { sibling.close(); }
+});
+
+test('a shared fact applicable only to B does not block an independently supported A target', t => {
+  const { a, b, first, second, search, remember } = discoveryPair(t, 24, { platforms: ['linux', 'win32'] });
+  const local = remember(first, 'Aspen 杨 local');
+  const own = first.archive.append(randomUUID(), 'Aspen 杨 target observation');
+  const supporting = second.archive.append(randomUUID(), 'Windows observation');
+  const captured = first.store.captureMemory(first.activity, own, 'Aspen 杨 shared', {
+    type: 'fact', scope: { kind: 'personal', id: first.binding.ownerId, resolved: true }, appliesTo: ['platform:win32'] }).record;
+  const verified = first.store.verifyMemory(first.activity, captured.recordId, captured, 'pass', [supporting]).record;
+  first.store.activateMemory(first.activity, verified.recordId, verified);
+  first.store.drainSearchProjection(first.activity);
+  assert.deepEqual(search({ query: 'Aspen' }).results.filter(hit => hit.unitId === captured.recordId).map(hit => hit.targetProjectId), [b]);
+  remember(second, 'Pending project update');
+  for (const query of [{ query: 'Aspen' }, { query: '杨', mode: 'single-han' as const }]) {
+    const page = search(query);
+    assert.deepEqual(page.results.map(hit => [hit.unitId, hit.targetProjectId]), [[local, a]]);
+    assert.deepEqual(page.coverage.unavailableReasons, { [b]: 'index-lag' });
+  }
+});
+
+test('partial discovery excludes the unavailable source and target of shared facts; shared lag fails closed', t => {
+  const { a, b, projects, first, second, remember, search } = discoveryPair(t);
+  function personal(probe: typeof first, text: string) {
+    const source = probe.archive.append(randomUUID(), text, 'user');
+    const saved = probe.store.captureMemory(probe.activity, source, text, {
+      type: 'fact', scope: { kind: 'personal', id: probe.binding.ownerId, resolved: true }, appliesTo: [] }).record;
+    const verified = probe.store.verifyMemory(probe.activity, saved.recordId, saved, 'pass', [source]).record;
+    return probe.store.activateMemory(probe.activity, verified.recordId, verified).record.recordId;
+  }
+  const sharedA = personal(first, 'Elm from A');
+  personal(second, 'Elm from B');
+  second.store.drainSearchProjection(second.activity);
+  remember(second, 'Oak project change');
+  const partial = search({ query: 'Elm' });
+  assert.deepEqual(partial.results.map(hit => [hit.unitId, hit.projectId, hit.targetProjectId]), [[sharedA, a, a]]);
+  assert.deepEqual(partial.coverage.unavailableReasons, { [b]: 'index-lag' });
+  personal(second, 'Another pending shared change');
+  const blocked = search({ query: 'Elm' });
+  assert.equal(blocked.status, 'dirty');
+  assert.deepEqual(blocked.coverage.unavailableProjects, projects);
+  assert.deepEqual(blocked.results, []);
+});
+
+test('partial discovery needs all supporting evidence of a returned fact in the readable subset', t => {
+  const { projects, first, second, remember, search } = discoveryPair(t);
+  const source = first.archive.append(randomUUID(), 'Alder 椴 detail from A');
+  const supporting = second.archive.append(randomUUID(), 'Supporting detail from B');
+  const saved = first.store.captureMemory(first.activity, source, 'Alder 椴 joint observation', {
+    type: 'fact', scope: { kind: 'personal', id: first.binding.ownerId, resolved: true }, appliesTo: [] }).record;
+  const verified = first.store.verifyMemory(first.activity, saved.recordId, saved, 'pass', [source, supporting]).record;
+  first.store.activateMemory(first.activity, verified.recordId, verified);
+  first.store.drainSearchProjection(first.activity);
+  assert.ok(search({ query: 'Alder' }).results.some(hit => hit.unitId === saved.recordId));
+  remember(second, 'Pending local change');
+  for (const query of [{ query: 'Alder' }, { query: '椴', mode: 'single-han' as const }]) {
+    const page = search(query);
+    assert.equal(page.status, 'unavailable');
+    assert.equal(page.coverage.reason, 'canonical-evidence-gap');
+    assert.deepEqual(page.coverage.inspectedProjects, []);
+    assert.deepEqual(page.coverage.unavailableProjects, projects);
+    assert.deepEqual(page.results, []);
+  }
+});
+
+test('ungranted verification and missing same-project corroboration cannot support a partial result', t => {
+  const { a, b, sandbox, first, second, projects, remember, search } = discoveryPair(t);
+  const peer = (projectId: string) => {
+    const binding = { ...first.binding, projectId, sessionId: randomUUID() };
+    createSandboxSession(sandbox, binding);
+    return openProbe(sandbox, undefined, undefined, binding);
+  };
+  const c = peer(randomUUID()), sibling = peer(sandbox.fixture.projectId);
+  try {
+    const own = first.archive.append(randomUUID(), 'Maple 枫 local'), other = c.archive.append(randomUUID(), 'Independent detail in C');
+    const captured = first.store.captureMemory(first.activity, own, 'Maple 枫 fact', {
+      type: 'fact', scope: { kind: 'personal', id: first.binding.ownerId, resolved: true }, appliesTo: [] }).record;
+    const verified = first.store.verifyMemory(first.activity, captured.recordId, captured, 'pass', [other]).record;
+    first.store.activateMemory(first.activity, verified.recordId, verified);
+    const record = remember(first, 'Willow 柳 decision');
+    assert.equal(remember(sibling, 'Willow 柳 decision'), record);
+    first.store.drainSearchProjection(first.activity);
+    remember(second, 'Unrelated B update');
+    const archive = sibling.store.sessionSource(sibling.binding).path;
+    renameSync(archive, archive + '.away');
+    try {
+      for (const request of [{ query: 'Maple' }, { query: '枫', mode: 'single-han' as const }]) {
+        const page = search(request);
+        assert.deepEqual(page.results, []);
+        assert.equal(page.coverage.reason, 'canonical-evidence-gap');
+        assert.deepEqual(page.coverage.unavailableProjects, projects);
+      }
+      for (const request of [{ query: 'Willow' }, { query: '柳', mode: 'single-han' as const }]) {
+        const page = search(request);
+        assert.deepEqual(page.results, []);
+        assert.deepEqual(page.coverage.inspectedProjects, []);
+        assert.deepEqual(page.coverage.unavailableReasons, { [a]: 'canonical-evidence-gap', [b]: 'index-lag' });
+      }
+    } finally { renameSync(archive + '.away', archive); }
+    assert.deepEqual(search({ query: 'Willow' }).results.map(hit => hit.unitId), [record]);
+  } finally { sibling.close(); c.close(); }
+});
+
+test('discovery checks a report citing an uncovered project only for actual lexical matches', t => {
+  const { a, b, first, second, remember, search, grantId } = discoveryPair(t);
+  const ref = second.archive.append(randomUUID(), 'Birch');
+  const unit = second.store.publishSourceUnit(second.activity, approvedSourceUnit(second,
+    { ref, projectId: b, kind: 'source', offset: 0, length: 5 }));
+  second.store.drainSourceProjection(second.activity);
+  const report = new AnalysisArtifacts(first.store, first.activity, first.archive).saveReport({
+    eventId: randomUUID(), title: 'Tree list', facts: 'Birch', inferences: 'None', recommendations: 'None', unresolved: 'None',
+    evidence: [{ request: { unitId: unit.unitId, offset: 0, limit: 5, grantId, queryId: randomUUID() }, hash: unit.contentHash }] });
+  const independent = remember(first, 'RFC 42 route');
+  const saved = first.store.captureMemory(first.activity, report.ref, 'RFC 43 route', {
+    type: 'fact', scope: { kind: 'project', id: a, resolved: true }, appliesTo: [] }).record;
+  const verified = first.store.verifyMemory(first.activity, saved.recordId, saved, 'pass', [report.ref]).record;
+  first.store.activateMemory(first.activity, saved.recordId, verified);
+  first.store.drainSearchProjection(first.activity);
+  assert.deepEqual(search({ query: 'RFC 43 route' }).results.map(hit => hit.unitId), [saved.recordId]);
+  remember(second, 'Local pending change');
+  const dependent = search({ query: 'RFC 43 route' });
+  assert.equal(dependent.coverage.reason, 'canonical-evidence-gap');
+  assert.deepEqual(dependent.results, []);
+  for (const [query, expected] of [['RFC 42 route', [independent]], ['RFC 99 route', []]] as const) {
+    const page = search({ query });
+    assert.equal(page.status, 'ready', query);
+    assert.deepEqual(page.results.map(hit => hit.unitId), expected);
+    assert.deepEqual(page.coverage.inspectedProjects, [a]);
+    assert.deepEqual(page.coverage.unavailableReasons, { [b]: 'index-lag' });
+  }
+});
+
+test('granted FTS discards a numeric near-match before replaying its project binding', t => {
+  const { a, b, sandbox, first, second, remember, search } = discoveryPair(t);
+  const binding = { ...first.binding, projectId: null, sessionId: randomUUID() };
+  createSandboxSession(sandbox, binding);
+  let writer = openProbe(sandbox, undefined, undefined, binding, undefined, true);
+  try {
+    const archived = writer.store.sessionSource(binding).path;
+    const id = remember(writer, 'RFC 43 route');
+    writer.store.confirmSessionProject(writer.activity, writer.archive.append(randomUUID(), '/bind ' + JSON.stringify({ projectId: a, root: null })), a, null);
+    writer.close(); writer = openProbe(sandbox, undefined, undefined, binding, undefined, true);
+    assert.equal(writer.store.resumeProjectCaptures(writer.activity, 'durable').jobs[0]?.record?.recordId, id);
+    const independent = remember(first, 'RFC 42 route');
+    first.store.drainSearchProjection(first.activity);
+    assert.deepEqual(search({ query: 'RFC 43 route' }).results.map(hit => hit.unitId), [id]);
+    remember(second, 'Pending B');
+    renameSync(archived, archived + '.away');
+    try {
+      assert.equal(search({ query: 'RFC 43 route' }).coverage.reason, 'canonical-evidence-gap');
+      for (const [query, expected] of [['RFC 42 route', [independent]], ['RFC 99 route', []]] as const) {
+        const page = search({ query });
+        assert.equal(page.status, 'ready', query);
+        assert.deepEqual(page.results.map(hit => hit.unitId), expected);
+        assert.deepEqual(page.coverage.unavailableReasons, { [b]: 'index-lag' });
+      }
+    } finally { renameSync(archived + '.away', archived); }
+  } finally { writer.close(); }
+});
+
+test('a new task can use the recorded approved section but not the previous task’s full report', t => {
+  const { a, b, projects, first, second, sandbox, remember } = discoveryPair(t);
+  const section = 'Linden 椴';
+  const report = new AnalysisArtifacts(first.store, first.activity, first.archive).saveReport({ eventId: randomUUID(),
+    title: 'Tree survey', facts: `Fir\n${section}`, inferences: 'None', recommendations: 'None', unresolved: 'None', evidence: [] });
+  const unit = first.store.publishSourceUnit(first.activity, approvedSourceUnit(first, { ref: report.ref, projectId: a,
+    kind: 'report-section', offset: report.bodyOffset + Array.from(report.body.slice(0, report.body.indexOf(section))).length, length: Array.from(section).length }));
+  first.store.drainSourceProjection(first.activity);
+  const raw = first.archive.append(randomUUID(), `记住：${section}`);
+  const job = first.store.queueOwnerCapture(first.activity, raw);
+  const propose = first.store.claimCaptureJob(first.activity, job.jobId, evolutionBudget, 30000)!;
+  first.store.captureProposedMemory(propose, { type: 'decision', content: section });
+  const verify = first.store.claimCaptureJob(first.activity, job.jobId, evolutionBudget, 30000)!;
+  assert.ok(first.store.searchCaptureSources(verify, 'Linden').results.some(hit => hit.unitId === unit.unitId));
+  first.store.expandCaptureSource(verify, { ref: raw, offset: 0, limit: 4096 });
+  assert.equal(first.store.expandCaptureSource(verify, { ref: report.ref, offset: unit.offset, limit: 4096 }).text, section);
+  const qualified = first.store.completeCaptureVerification(verify, { result: 'pass', evidence: [raw, report.ref] }).record!;
+  const promoted = first.store.promoteMemory(first.activity, qualified.recordId, qualified);
+  assert.equal(promoted.status, 'activated');
+
+  // Same report ref; this verification used it as a full document, not as the published unit.
+  const saved = first.store.captureMemory(first.activity, first.archive.append(randomUUID(), 'Fir input'), 'Fir 杉 from the report', {
+    type: 'fact', scope: { kind: 'project', id: a, resolved: true }, appliesTo: [] }).record;
+  const verified = first.store.verifyMemory(first.activity, saved.recordId, saved, 'pass', [report.ref]).record;
+  first.store.activateMemory(first.activity, saved.recordId, verified);
+  first.store.drainSearchProjection(first.activity);
+  const previous = first.store.readIntent(first.activity)!;
+  first.store.transitionIntent(first.activity, previous.eventId, first.archive.append(randomUUID(), 'Done'), { status: 'completed', step: 'done' });
+  remember(second, 'B pending');
+  const binding = { ...first.binding, sessionId: randomUUID() };
+  createSandboxSession(sandbox, binding);
+  const reader = openProbe(sandbox, undefined, undefined, binding);
+  try {
+    const goal = 'Inspect the two projects';
+    reader.store.transitionIntent(reader.activity, null, reader.archive.append(randomUUID(), goal), { status: 'active', step: 'analysis' }, goal);
+    const { grantId } = reader.store.authorizeMemoryDiscovery(reader.activity, approveDiscovery(reader, projects, 8), projects, 8);
+    for (const query of [{ query: 'Fir' }, { query: '杉', mode: 'single-han' as const }]) {
+      const page = reader.store.searchMemories(reader.activity, { ...query, grantId });
+      assert.equal(page.coverage.reason, 'canonical-evidence-gap');
+      assert.deepEqual(page.results, []);
+    }
+    for (const query of [{ query: 'Linden' }, { query: '椴', mode: 'single-han' as const }]) {
+      const page = reader.store.searchMemories(reader.activity, { ...query, grantId });
+      assert.deepEqual(page.results.map(hit => hit.unitId), [qualified.recordId]);
+      assert.deepEqual(page.coverage.unavailableReasons, { [b]: 'index-lag' });
+      reader.store.assertRetrievedMemory(reader.activity, promoted.record, grantId, [a]);
+    }
+  } finally { reader.close(); }
+});
+
+for (const budget of ['results', 'bytes'] as const) test(`no tool cursor when recovered sources leave insufficient ${budget}`, t => {
+  const maxBytes = budget === 'bytes' ? 13600 : 131072;
+  const { sandbox, a, b, first, second, remember, grantId } = discoveryPair(t, budget === 'results' ? 3 : 12, { maxBytes });
+  for (const text of ['河岸标识为榆', `备用榆 ${'x'.repeat(2000)}`, `后备榆 ${'y'.repeat(2000)}`]) remember(first, text);
+  first.store.drainSearchProjection(first.activity);
+  remember(second, 'Unrelated pending change');
+  const run = new AgentRun(first.store, first.activity, { binding: first.binding, source: first.archive, discoveryGrantId: grantId },
+    { provider: 'fixture', model: 'budget', route: 'fixture', authNamespace: 'synthetic' }, AGENT_BUDGET);
+  try {
+    run.receive(randomUUID(), 'Check the earlier label');
+    const frozen = run.nextModel()!, attempt = run.startModel(frozen, frozen.payload);
+    assert.ok(run.maySend(attempt.attemptId, frozen.payload));
+    run.finishModel(attempt.attemptId, { text: '', stop: 'tools', calls: [{ id: 'find', name: 'memory.search',
+      arguments: { query: '榆', mode: 'single-han' } }] });
+    run.startTool('find');
+    const result = run.coreToolResult('find')!;
+    assert.equal(result.outcome, 'success', result.modelResult);
+    const page = JSON.parse(result.modelResult);
+    assert.equal(page.results.length, 2);
+    assert.deepEqual(page.coverage.inspectedProjects, [a]);
+    assert.deepEqual(page.coverage.unavailableReasons, { [b]: 'index-lag' });
+    if (budget === 'bytes') {
+      const db = new DatabaseSync(`${sandbox.root}/probe.sqlite`, { readOnly: true });
+      try {
+        const remaining = maxBytes - Number(db.prepare('SELECT used_bytes FROM memory_discovery_grants WHERE grant_id=?').get(grantId)!.used_bytes);
+        // The third hit has the same serialized size as the second (same-length labels and padding).
+        const sizes = page.results.map((hit: unknown) => Buffer.byteLength(JSON.stringify(hit)));
+        assert.ok(maxBytes - sizes[0] - sizes[1] >= sizes[1] && remaining > 0 && remaining < sizes[1], JSON.stringify({ sizes, remaining }));
+      } finally { db.close(); }
+    }
+    assert.equal(page.coverage.reason, 'task-budget-exhausted');
+    assert.equal(page.nextCursor, null);
+    run.finishTool('find', result.modelResult, result.outcome);
+    assert.equal(JSON.parse(run.nextModel()!.payload).p2.at(-1).results[0].modelResult, result.modelResult);
+  } finally { run.cancel(); }
+});
+
+test('forgotten projections isolate B only with a proven project identity', t => {
+  const { a, b, projects, sandbox, first, second, remember, search } = discoveryPair(t);
+  const local = remember(first, 'Olive 榄 first');
+  remember(second, 'Olive 榄 second');
+  const forgotten = remember(second, 'Previous B decision');
+  for (const probe of [first, second]) probe.store.drainSearchProjection(probe.activity);
+  second.store.forgetMemory(second.activity, forgotten, second.store.readMemory(second.activity, forgotten));
+  for (const request of [{ query: 'Olive' }, { query: '榄', mode: 'single-han' as const }]) {
+    const page = search(request);
+    assert.deepEqual(page.coverage.inspectedProjects, [a]);
+    assert.deepEqual(page.coverage.unavailableReasons, { [b]: 'index-lag' });
+    assert.deepEqual(page.results.map(hit => hit.unitId), [local]);
+  }
+  const source = second.archive.append(randomUUID(), 'Shared source');
+  const saved = second.store.captureMemory(second.activity, source, 'Shared former decision', {
+    type: 'fact', scope: { kind: 'personal', id: second.binding.ownerId, resolved: true }, appliesTo: [] }).record;
+  const verified = second.store.verifyMemory(second.activity, saved.recordId, saved, 'pass', [source]).record;
+  const shared = second.store.activateMemory(second.activity, saved.recordId, verified).record;
+  second.store.drainSearchProjection(second.activity);
+  second.store.forgetMemory(second.activity, shared.recordId, shared);
+  const db = new DatabaseSync(`${sandbox.root}/probe.sqlite`);
+  try { db.prepare('UPDATE search_documents SET owner_id=? WHERE record_id=?').run(randomUUID(), shared.recordId); }
+  finally { db.close(); }
+  for (const request of [{ query: 'Olive' }, { query: '榄', mode: 'single-han' as const }]) {
+    const page = search(request);
+    assert.equal(page.status, 'dirty');
+    assert.deepEqual(page.coverage.inspectedProjects, []);
+    assert.deepEqual(page.coverage.unavailableProjects, projects);
+    assert.deepEqual(page.results, []);
+    assert.equal(page.nextCursor, null);
+  }
+  second.store.drainSearchProjection(second.activity);
+  assert.deepEqual(search({ query: 'Olive' }).coverage.inspectedProjects, projects);
+});
+
+test('a shared index gap or an orphan projection blocks the whole discovery page despite local lag', t => {
+  const { sandbox, projects, first, second, remember, search } = discoveryPair(t);
+  const local = remember(first, 'Birch 榆 local');
+  const source = second.archive.append(randomUUID(), 'Shared record');
+  const saved = second.store.captureMemory(second.activity, source, 'Hazel 榛 shared', {
+    type: 'fact', scope: { kind: 'personal', id: second.binding.ownerId, resolved: true }, appliesTo: [] }).record;
+  const verified = second.store.verifyMemory(second.activity, saved.recordId, saved, 'pass', [source]).record;
+  const shared = second.store.activateMemory(second.activity, saved.recordId, verified).record;
+  const remote = remember(second, 'Birch 榆 remote');
+  for (const probe of [first, second]) probe.store.drainSearchProjection(probe.activity);
+  const db = new DatabaseSync(`${sandbox.root}/probe.sqlite`);
+  try {
+    const row = db.prepare('SELECT rowid,content FROM search_documents WHERE record_id=?').get(remote)!;
+    const blocked = (reason: string) => {
+      for (const request of [{ query: 'Birch' }, { query: '榆', mode: 'single-han' as const }]) {
+        const page = search(request);
+        assert.equal(page.status, 'dirty');
+        assert.deepEqual(page.results, []);
+        assert.deepEqual(page.coverage.inspectedProjects, []);
+        assert.deepEqual(page.coverage.unavailableProjects, projects);
+        assert.equal(page.coverage.reason, reason);
+        assert.equal(page.nextCursor, null);
+      }
+    };
+    db.prepare("INSERT INTO search_fts(search_fts,rowid,content) VALUES ('delete',?,?)").run(row.rowid!, row.content!);
+    blocked('fts-integrity-gap');
+    db.prepare('INSERT INTO search_fts(rowid,content) VALUES (?,?)').run(row.rowid!, row.content!);
+    const content = db.prepare('SELECT content FROM search_documents WHERE record_id=?').get(shared.recordId)!.content!;
+    const setSharedText = (value: string) => {
+      db.prepare('UPDATE search_documents SET content=? WHERE record_id=?').run(value, shared.recordId);
+      db.exec("INSERT INTO search_fts(search_fts) VALUES ('rebuild')");
+    };
+    setSharedText('irrelevant');
+    blocked('index-lag');
+    remember(second, 'Birch pending');
+    blocked('index-lag');
+    assert.equal(search({ query: 'Hazel' }).status, 'dirty');
+    setSharedText(String(content));
+    const revision = first.store.readMemory(first.activity, local).revisionId;
+    db.prepare('UPDATE search_documents SET revision_id=? WHERE record_id=?').run(revision, remote);
+    blocked('index-lag');
+    db.prepare('UPDATE search_documents SET record_id=?,unit_id=? WHERE record_id=?').run(randomUUID(), randomUUID(), remote);
+    blocked('index-lag');
+  } finally { db.close(); }
 });
 
 test('cross-project discovery charges empty queries to a durable per-grant query limit', () => {

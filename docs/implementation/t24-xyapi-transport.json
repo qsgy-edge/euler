@@ -1,0 +1,21 @@
+{
+  "provider": "xyapi",
+  "model": "deepseek-v4.1-flash-1017",
+  "baseUrl": "https://vip.xyapi.club/v1",
+  "authNamespace": "t24-xyapi-synthetic",
+  "credentialEnv": "EULER_XYAPI_KEY",
+  "authorization": "synthetic-test-only",
+  "contextWindow": 1048576,
+  "maxTokens": 128000,
+  "budget": {
+    "version": "probe-budget@1",
+    "contextLimit": 12288,
+    "outputReserve": 128,
+    "safetyMargin": 256,
+    "maxModelAttempts": 1,
+    "maxToolCalls": 1,
+    "maxTotalTokens": 12288,
+    "wallClockMs": 30000,
+    "toolTimeoutMs": 2000
+  }
+}

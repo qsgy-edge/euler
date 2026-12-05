@@ -21,7 +21,7 @@ const session = new ProbeSession(probe.store, probe.activity, { version: API_VER
     checkpoint('received');
     return record;
   } } });
-emit('ready', { runId: session.runId, activityId: probe.activity.id, storage: probe.store.diagnostics(), adapterVersion: API_VERSION });
+emit('ready', { runId: session.runId, activityId: probe.activity.id, storage: probe.store.diagnostics(), adapterVersion: probe.transport.kind });
 let phase: string | null = null;
 const prepare = DatabaseSync.prototype.prepare;
 const exec = DatabaseSync.prototype.exec;

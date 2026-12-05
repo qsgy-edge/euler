@@ -97,9 +97,9 @@ for (const scenario of ['missing', 'invalid', 'rate-limit', 'interrupted', 'bloc
       const run = new AgentRun(probe.store, probe.activity, { binding: bindingOf(sandbox), source: probe.archive, encode: transport.encode.bind(transport) },
         { provider: model.provider, model: model.id, route: model.baseUrl, authNamespace: 'synthetic-test' }, budget);
       run.receive(sandbox.fixture.eventId, sandbox.fixture.text);
-      await pumpAgent(run, { stream: (request, signal, send) => transport.stream(request, signal, payload => {
+      await pumpAgent(run, { stream: (request, signal, send) => transport.stream(request, signal, (payload, adapterVersion) => {
         if (scenario === 'blocked') throw new Error('denied');
-        return send(payload);
+        return send(payload, adapterVersion);
       }, observation => observations.push(observation)), async execute() { throw new Error('no-tools'); } });
       assert.equal(received, scenario === 'blocked' ? 0 : 1);
       assert.equal(transport.count, received);
@@ -111,6 +111,12 @@ for (const scenario of ['missing', 'invalid', 'rate-limit', 'interrupted', 'bloc
       assert.equal(observation.attemptId, ledger.attempts[0]!.attemptId);
       assert.equal(observation.outcome, scenario === 'interrupted' ? 'unknown' : 'received');
       assert.equal(ledger.attempts[0]!.outcome, scenario === 'interrupted' ? 'unknown-sent' : 'received');
+      if (scenario === 'interrupted') {
+        const attempt = ledger.attempts[0]!;
+        assert.throws(() => probe.store.reconcileRequestAttempt(probe.activity, attempt.attemptId), /reconciliation-reader-unavailable/);
+        assert.deepEqual(probe.store.requestStatus(probe.activity, run.runId), ledger);
+        assert.equal(attempt.adapterVersion, 'session-http@1');
+      }
       assert.equal(observation.ttftMs, 'unsupported');
       assert.equal(observation.tokens.cacheRead, scenario === 'missing' ? 'unsupported' : 'unknown');
       assert.equal(observation.tokens.output, scenario === 'missing' ? 'unsupported' : 'unknown');

@@ -41,6 +41,18 @@ node apps/cli/src/main.ts session --sandbox $store --session '<new sessionId>' -
 
 `session-create --sandbox` reuses the store's owner/host and generates a new session/branch identity. Use `--session` to reopen that session. The default session remains the one created with the store. `session-ready.binding` identifies the original archive; `session-ready.project` reports its confirmed project. Pre-binding source ACKs retain their original null project.
 
+## Activate an owner policy
+
+From another terminal, use the store root and owner UUID returned by `session-create`. The input is a nonempty UTF-8 regular file, at most 16 KiB.
+
+```powershell
+node apps/cli/src/main.ts policy-activate --sandbox $store --owner $owner --file 'D:/synthetic/policy.txt'
+```
+
+The `policy-activated` receipt identifies the store, owner, version and SHA-256, without echoing the body. All foreground Agent sessions in this store use the version, including already-open sessions; other stores and background job prompts are unchanged. Core's built-in rules and permission checks remain in force. Editing or deleting the file does not publish anything. To replace the policy (including reverting to an earlier text), run the same command with the desired bytes. Repeating the current bytes keeps the current version and epochs.
+
+Activation needs no transport configuration. If it interrupts a prepared request, the stale packet is not sent. Use the existing explicit `/resume` procedure below to continue an interrupted run; there is no automatic resend. Restoring an older data snapshot retains later policy activations. After recovery, pass `--session <fresh-session-id>` to publish from the new session.
+
 ## Pending captures after project confirmation
 
 An unbound session can accept `记住偏好：回答使用合成示例。`. It remains a session-local, unverified candidate until `/bind` confirms the project. The same record then gains a project-scoped revision and a `resolve-scope` event; the old revision, original source ACK and archive bytes remain unchanged. Deterministic owner preference/decision verification can finish without a model route. An already captured agreement to an assistant memory proposal continues from its frozen proposal/raw-owner-source pair; the owner does not need to agree again. Successful activation produces the usual durable Info and becomes available to `/memory` and later requests.
@@ -149,7 +161,7 @@ The successor receives its own authorized budget, while the predecessor's attemp
 
 ## Storage and validation
 
-Disposable schema **30** stores immutable `session_project_bindings` and task-bound capture resolution evidence in SQLite. `intent_tasks` retains the existing opaque task ID separately from erasable intent content; source stamps and binding/job membership use typed foreign keys. `capture_scope_sources` indexes the exact authorized source edges. Source append ordinals are stable across purge and SQLite maintenance; cooperative resolution fetches at most 16 jobs plus one continuation probe. `session_scopes` resolves the current project without rewriting `sessions`, historical source ACKs, intents or request ownership. Each new archive event records the project at append time. The exact source relation authorizes the resolved memory and its verification, without granting unrelated session history to another project session. Existing demo identities and command entry points remain supported. Older disposable schemas must be rebuilt; the separate forward-migration test copy uses version 31.
+Disposable schema **32** stores immutable `session_project_bindings` and task-bound capture resolution evidence in SQLite. `intent_tasks` retains the existing opaque task ID separately from erasable intent content; source stamps and binding/job membership use typed foreign keys. `capture_scope_sources` indexes the exact authorized source edges. Source append ordinals are stable across purge and SQLite maintenance; cooperative resolution fetches at most 16 jobs plus one continuation probe. `session_scopes` resolves the current project without rewriting `sessions`, historical source ACKs, intents or request ownership. Each new archive event records the project at append time. The exact source relation authorizes the resolved memory and its verification, without granting unrelated session history to another project session. Existing demo identities and command entry points remain supported. Older disposable schemas must be rebuilt; the separate forward-migration test copy uses version 33.
 
 Binding confirmations, raw input and presentations use the existing archive and database carriers. The immutable confirmation checksum covers its archived ACK and frozen root descriptor; historical reads do not dereference the project directory. Snapshot integrity checks validate that saved confirmation, while creation and live resource use check the actual root identity. A missing project directory alone does not block backup; registered project-output carriers must still be present for a complete snapshot. Restore retains the existing recovered-stream block; purge uses the same source/Host/backup owners and preserves unrelated project confirmation. No additional content carrier is introduced.
 

@@ -139,7 +139,7 @@ export class HttpModelTransport {
     };
     try {
       for await (const event of this.#receive(request, signal, payload => {
-        attempt = authorizeSend(payload); started = performance.now(); startedAt = new Date().toISOString(); return attempt;
+        attempt = authorizeSend(payload, 'session-http@1'); started = performance.now(); startedAt = new Date().toISOString(); return attempt;
       }, response, () => performance.now() - started)) {
         record('received', event.failure ?? null);
         yield event;
@@ -154,6 +154,9 @@ export class HttpModelTransport {
     const credential = this.#credential();
     check(typeof credential === 'string' && credential.length > 0 && credential.length <= 8192 && !/[\r\n]/.test(credential), 'credential-unavailable');
     const payload = request.payload; // primitive, immutable final bytes
+    const wire = JSON.parse(payload);
+    check(wire?.schema === undefined && Array.isArray(wire?.messages) && wire.messages[0]?.role === 'system'
+      && typeof wire.messages[0].content === 'string', 'http-system-message-required');
     const received = await new Promise<{ body: Buffer; status: number }>((resolve, reject) => {
       try {
         signal.throwIfAborted();

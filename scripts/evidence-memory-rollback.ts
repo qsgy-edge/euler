@@ -10,7 +10,6 @@ import { startCli, sendCommand as send } from '../apps/cli/src/process-driver.ts
 import { bindingOf, createSandboxSession } from '../apps/cli/src/sandbox.ts';
 import { openProbe } from '../apps/cli/src/probe.ts';
 import { rollbackFixture } from '../apps/cli/test/support/memory-rollback.ts';
-import { API_VERSION } from '@euler/core';
 import fixture from '../fixtures/t17-batch-rollback.json' with { type: 'json' };
 
 const repo = fileURLToPath(new URL('../', import.meta.url)), startedAt = new Date().toISOString();
@@ -54,7 +53,7 @@ function validate(root: string, token: string, expected: 'committed' | 'cancelle
   const observations = stdoutPaths.flatMap(path => readFileSync(join(destination, path), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)));
   const db = new DatabaseSync(join(root, 'probe.sqlite'), { readOnly: true });
   try {
-    assert.equal(db.prepare('PRAGMA user_version').get()!.user_version, 31);
+    assert.equal(db.prepare('PRAGMA user_version').get()!.user_version, 32);
     assert.equal(db.prepare('PRAGMA integrity_check').get()!.integrity_check, 'ok');
     assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
     assert.equal(db.prepare('SELECT sqlite_version() AS version').get()!.version, process.versions.sqlite);
@@ -105,7 +104,7 @@ function validate(root: string, token: string, expected: 'committed' | 'cancelle
       assert.equal(Buffer.byteLength(request.payload), assembly.byte_length);
       const payload = JSON.parse(request.payload); assert.deepEqual(payload.operationSummaries, [summary]);
       assert.deepEqual(db.prepare('SELECT DISTINCT adapter_version FROM request_attempts WHERE assembly_id=?').all(String(assembly.assembly_id))
-        .map(row => row.adapter_version), [API_VERSION]);
+        .map(row => row.adapter_version), ['local-counting@1']);
     }
     for (const content of fixture.contents) assert.equal(model.text.includes(content), false);
     for (const [index, row] of changed.entries()) {
@@ -216,7 +215,7 @@ const receipt = { schema: 'batch-rollback-evidence@1', startedAt, endedAt: new D
   implementationTree: execFileSync('git', ['rev-parse', 'HEAD^{tree}'], { cwd: repo, encoding: 'utf8' }).trim(),
   specReferences: ['15:I15-I17', '11:rollback', '14:Two presentation planes/Required terminal states', '12:X-09/X-10/X-11'],
   environment: { platform: platform(), release: release(), arch: arch(), node: process.version, sqlite: process.versions.sqlite },
-  execution: { transport: 'local-counting', providerVersion: 'not-applicable', model: 'none', modelVersion: 'not-applicable', adapterVersion: API_VERSION },
+  execution: { transport: 'local-counting', providerVersion: 'not-applicable', model: 'none', modelVersion: 'not-applicable', adapterVersion: 'local-counting@1' },
   heldOut: { applicability: 'not-used-by-this-synthetic-fixture' },
   controlledEffects: ['disposable-sqlite', 'synthetic-session-jsonl', 'synthetic-owner-info-jsonl', 'local-counting-receiver', 'cli-stdout-stderr'],
   fixtureDigest: digest(readFileSync(join(repo, 'fixtures/t17-batch-rollback.json'))), commands, checks, artifacts,

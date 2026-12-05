@@ -44,13 +44,14 @@ export class CountingTransport {
     this.#readReceiver();
     return ack;
   }
-  query(attempt: RequestAttempt): RequestReconciliation {
-    check([API_VERSION, 'capture-counting@1'].includes(attempt.adapterVersion), 'reconciliation-reader-unavailable');
+  query(attempt: RequestAttempt, legacyCounting = false): RequestReconciliation {
+    check([this.kind, API_VERSION, 'capture-counting@1'].includes(attempt.adapterVersion), 'reconciliation-reader-unavailable');
     const { bytes, records } = this.#readReceiver();
     check(records.every(record => record.attemptId !== null), 'receiver-unbound-observation');
     const hits = records.filter(record => record.attemptId === attempt.attemptId);
     check(hits.length <= 1 && hits.every(record => record.runId === attempt.runId
       && record.payloadHash === attempt.payloadHash && record.byteLength === attempt.byteLength), 'receiver-evidence-gap');
+    check(attempt.adapterVersion !== API_VERSION || legacyCounting || hits.length === 1, 'reconciliation-reader-unavailable');
     return { attemptId: attempt.attemptId, runId: attempt.runId, payloadHash: attempt.payloadHash,
       byteLength: attempt.byteLength, outcome: hits.length ? 'received' : 'not-received', receiptHash: sha256(bytes) };
   }
@@ -78,7 +79,7 @@ export function openProbe(sandbox: Sandbox, budget: ProbeBudget = DEFAULT_BUDGET
   let binding = selectedBinding ?? bindingOf(sandbox);
   let activity: Activity;
   const transport = new CountingTransport(sandbox);
-  const queryRequest = (attempt: RequestAttempt) => transport.query(attempt);
+  const queryRequest = (attempt: RequestAttempt, legacyCounting: boolean) => transport.query(attempt, legacyCounting);
   let sourceReader: { key: string; archive: CliArchive } | undefined;
   // Core invokes this reader inside its admission transaction; direct Host reads use the gated archive below.
   const readSource = (input: SourceAck): ReturnType<CliArchive['read']> => {
