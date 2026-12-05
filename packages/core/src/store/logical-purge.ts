@@ -126,7 +126,7 @@ export interface PurgePresentation {
 }
 export interface PurgePlan {
   manifest: PurgeManifest; selected: Map<string, Row[]>; detachBatches: Row[]; tokens: Set<string>; qualifiedSources: Map<string, SourceAck[]>; digest: string;
-  policyCopyMarkers: string[];
+  policyCopyMarkers: string[]; policySources: Map<string, SourceAck[]>;
 }
 
 function resolveQualifiedSource(value: unknown, sources: SourceAck[]): SourceAck | undefined {
@@ -217,6 +217,27 @@ function sourceValues(value: unknown, qualifiedSources: Map<string, SourceAck[]>
   return [...result];
 }
 
+// Keep typed source identities intact when checking text embedded in policies.
+// In particular a locator can contain an unrelated record UUID as its event ID.
+function policyTextValues(body: string, knownSources: Map<string, SourceAck[]>): string[] {
+  const texts: string[] = [], pending: unknown[] = [body];
+  while (pending.length) {
+    const value = pending.pop();
+    if (typeof value === 'string') {
+      if (/^\s*[\[{"]/u.test(value)) {
+        try { pending.push(JSON.parse(value)); continue; } catch { /* Ordinary policy text. */ }
+      }
+      texts.push(value);
+    } else if (value && typeof value === 'object') {
+      const ack = value as Partial<SourceAck>;
+      if (ack.schema === 'cli-source-ack@1' && typeof ack.eventId === 'string'
+        && (knownSources.get(ack.eventId) ?? []).some(source => JSON.stringify(ack) === JSON.stringify(source))) continue;
+      for (const [key, child] of Object.entries(value)) { texts.push(key); pending.push(child); }
+    }
+  }
+  return texts;
+}
+
 // A policy is independently published. Only a whole, identifiable memory copy can
 // enter the approved deletion manifest; a shared phrase is not ownership evidence.
 function isTargetPolicyCopy(body: string, revisions: Row[], snapshots: Set<string>): boolean {
@@ -227,7 +248,11 @@ function isTargetPolicyCopy(body: string, revisions: Row[], snapshots: Set<strin
   // Reject ambiguous encodings (notably duplicate keys discarded by JSON.parse).
   const compact = body.replace(/"(?:\\.|[^"\\])*"|\s+/gu, token => token.startsWith('"') ? token : '');
   if (compact !== JSON.stringify(copy)) return false;
-  if (copy.schema === 'memory-record@1' && snapshots.has(JSON.stringify(copy))) return true;
+  if (copy.schema === 'memory-record@1') {
+    const { hash, ...record } = copy;
+    const bytes = JSON.stringify(record);
+    return snapshots.has(bytes) && (hash === undefined || hash === sha256(bytes));
+  }
   return Object.keys(copy).every(key => ['recordId', 'content', 'revisionId', 'contentHash'].includes(key))
     && revisions.some(r => r.record_id === copy.recordId && r.content === copy.content && (copy.revisionId === undefined || copy.revisionId === r.revision_id)
       && (copy.contentHash === undefined || copy.contentHash === r.content_hash));
@@ -264,6 +289,14 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     const sources = allSources.get(entry.source.eventId) ?? [];
     sources.push(entry.source); allSources.set(entry.source.eventId, sources);
   }
+  // Identical archive bodies can belong to independent runs. Their full ACKs
+  // remain distinct; never use that common digest to extend deletion authority.
+  const seenContent = new Set<string>(), sharedContent = new Set<string>();
+  for (const sources of allSources.values()) for (const source of sources) {
+    if (seenContent.has(source.contentHash)) sharedContent.add(source.contentHash);
+    seenContent.add(source.contentHash);
+  }
+  const addReference = (value: string) => { if (!sharedContent.has(value)) tokens.add(value); };
   const qualifiedSources = new Map([...allSources].filter(([, sources]) => sources.length > 1));
   for (const task of db.prepare('SELECT task_id FROM intent_tasks').all()) if (allSources.has(String(task.task_id)))
     qualifiedSources.set(String(task.task_id), allSources.get(String(task.task_id))!);
@@ -276,6 +309,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
       qualifiedSources.set(row[column] as string, allSources.get(row[column] as string)!);
   }
   const policies = rows.get('owner_policies')!;
+  const policyTexts = new Map(policies.map(row => [row, policyTextValues(String(row.body), allSources)]));
   const activePolicy = policies.at(-1); // version is the INTEGER PRIMARY KEY; rows are in rowid order.
   let policyCopyMarkers: string[] = [];
   const selectedRows = new Set<string>(), selectedEntries = new Set<string>();
@@ -314,7 +348,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
         // identities and actual data references to determine the deletion scope.
         if ((PURGE_DATABASE_INVENTORY.ledger as readonly string[]).includes(table)
           && ['policy_hash', 'intent_hash', 'payload_hash'].includes(column)) continue;
-        if (typeof value === 'string' && (column.endsWith('_hash') || column === 'hash' || column === 'digest')) tokens.add(value);
+        if (typeof value === 'string' && (column.endsWith('_hash') || column === 'hash' || column === 'digest')) addReference(value);
       }
       // Follow original material owned by the removed memory, and output material
       // produced by affected jobs/runs. A derived artifact does not own its other inputs.
@@ -328,26 +362,28 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
         else if (row.kind === 'agent/event@v1' && ['response', 'tool-result', 'file-prepared', 'file-approved', 'file-reconciled'].includes(payload.event?.kind))
           sources = payload.event;
       }
-      for (const value of sourceValues(sources, qualifiedSources)) tokens.add(value);
+      for (const value of sourceValues(sources, qualifiedSources)) addReference(value);
     }
     for (const [ci, carrier] of carriers.entries()) for (const [ei, entry] of carrier.entries.entries()) {
       const key = `${ci}/${ei}`;
       if (selectedEntries.has(key) || !entryValues[ci]![ei]!.some(value => tokens.has(value))) continue;
       selectedEntries.add(key); changed = true;
       if (!entry.source || !qualifiedSources.has(entry.id)) tokens.add(entry.id);
-      tokens.add(entry.hash);
+      addReference(entry.hash);
       const ruleLine = carrier.role === 'project-output' && ruleLines.get(entry.id);
       if (ruleLine) tokens.add('published-rule:' + ruleLine);
-      if (entry.source) for (const value of sourceValues(entry.source, qualifiedSources)) tokens.add(value);
+      if (entry.source) for (const value of sourceValues(entry.source, qualifiedSources)) addReference(value);
     }
     // Resolve independent policy ownership against the whole closure (including
     // conflict members). An approved historical version can itself lead to old packets.
     if (changed || !activePolicy) continue;
     const revisions = selected.get('memory_revisions') ?? [];
-    policyCopyMarkers = [...new Set(revisions.flatMap(row => [String(row.record_id), String(row.content)]).filter(Boolean))];
+    const sourceTexts = carriers.flatMap((carrier, ci) => carrier.entries.flatMap((e, ei) =>
+      e.source && e.content && selectedEntries.has(`${ci}/${ei}`) ? [e.content] : []));
+    policyCopyMarkers = [...new Set([...revisions.flatMap(row => [String(row.record_id), String(row.content)]), ...sourceTexts].filter(Boolean))];
     const matches = policies.filter(row => !selectedRows.has(`owner_policies/${row._rowid}`)
-      && (tokens.has(String(row.content_hash)) || rowValues.get(row)!.some(value => tokens.has(value)
-        || policyCopyMarkers.some(marker => value.includes(marker)))));
+      && (tokens.has(String(row.content_hash)) || rowValues.get(row)!.some(value => tokens.has(value))
+        || policyTexts.get(row)!.some(value => policyCopyMarkers.some(marker => value.includes(marker)))));
     check(!matches.includes(activePolicy), 'purge-active-owner-policy-replacement-required:' + activePolicy.version);
     const snapshots = new Set<string>();
     for (const event of selected.get('memory_events') ?? []) for (const snapshot of [event.before_snapshot, event.after_snapshot])
@@ -356,7 +392,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
       if (!isTargetPolicyCopy(String(row.body), revisions, snapshots)) continue;
       selectedRows.add(`owner_policies/${row._rowid}`);
       (selected.get('owner_policies') ?? selected.set('owner_policies', []).get('owner_policies')!).push(row);
-      tokens.add(String(row.content_hash));
+      addReference(String(row.content_hash));
       changed = true;
     }
     if (!changed && matches.length) throw new Error('purge-owner-policy-ownership-unresolved:' + matches[0]!.version);
@@ -370,6 +406,17 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
       && (purgeValues([row.sources, row.used_memories, row.intent_event_id], qualifiedSources).some(value => tokens.has(value))
         || typeof row.context === 'string' && erasedPolicyHashes.has(JSON.parse(row.context)?.policyContentHash)))
       erasedInputDigests.add(row.payload_hash);
+  }
+  // A proven request dependency is also a reverse reference when it appears in
+  // a policy. Keep these digests out of general run selection (identical inputs).
+  if (activePolicy && erasedInputDigests.size) {
+    policyCopyMarkers.push(...erasedInputDigests);
+    for (const row of [...policies].reverse()) {
+      if (selectedRows.has(`owner_policies/${row._rowid}`)) continue;
+      const hasDigest = policyTexts.get(row)!.some(value => [...erasedInputDigests].some(hash => value.includes(hash)));
+      check(!hasDigest, (row === activePolicy ? 'purge-active-owner-policy-replacement-required:'
+        : 'purge-owner-policy-ownership-unresolved:') + row.version);
+    }
   }
   for (const [ci, carrier] of carriers.entries()) {
     if (carrier.role !== 'receiver') continue;
@@ -413,11 +460,11 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     })) } : {}),
     residuals: ['Copies explicitly exported outside the registered local carriers, including remote repositories and external backups.'],
     consequences: ['The listed database contents and references will be irreversibly removed.',
-      ...(erasedPolicyHashes.size ? ['The listed historical owner policy versions will be deleted in full; the active policy and policy input files will not be changed.'] : []),
+      ...(erasedPolicyHashes.size ? ['The listed historical owner policy versions will be deleted in full; the active policy will not change. An input file is only affected if it is independently listed as a controlled carrier.'] : []),
       'Source, Host carriers, backups and SQLite physical cleanup remain incomplete until their owners finish cleanup.',
       'Normal runtime admission, recovery, derivation and model dispatch remain closed while cleanup is incomplete.'],
   };
-  return { manifest, selected, detachBatches, tokens, qualifiedSources, policyCopyMarkers, digest: sha256(JSON.stringify(manifest)) };
+  return { manifest, selected, detachBatches, tokens, qualifiedSources, policyCopyMarkers, policySources: allSources, digest: sha256(JSON.stringify(manifest)) };
 }
 
 function safeOwnerReceipt(row: Row): boolean {
@@ -502,7 +549,7 @@ export function applyLogicalPurge(db: DatabaseSync, plan: PurgePlan): void {
       if (table === 'memory_events' && row.record_id === null) continue;
       const values = purgeValues(row, plan.qualifiedSources);
       check(!values.some(value => plan.tokens.has(value)), 'purge-database-postcondition-failed');
-      if (table === 'owner_policies') check(!purgeValues(row.body, plan.qualifiedSources)
+      if (table === 'owner_policies') check(!policyTextValues(String(row.body), plan.policySources)
         .some(value => plan.policyCopyMarkers.some(marker => value.includes(marker))), 'purge-database-postcondition-failed');
     }
   }
