@@ -4,7 +4,7 @@ Issue：[#25](https://github.com/qsgy-edge/euler/issues/25)。综合证据核对
 
 ## 结论
 
-**Gate：BLOCKED。B1/B2 已闭合，B3–B5 仍阻塞；初始 schema 未冻结。**
+**Gate：BLOCKED。B1/B2 已闭合，B4 的 Windows 独立检索项通过。B3、B5 仍阻塞，组合候选受影响的三平台 portable CI 另行对账；初始 schema 未冻结。**
 
 普通 CLI 输入、显式项目绑定及待定候选自动续办已由 [#54 / PR #56](https://github.com/qsgy-edge/euler/pull/56)、[#55 / PR #58](https://github.com/qsgy-edge/euler/pull/58) 交付，并在合并基线上通过受影响组合复验。共享 Core 三平台回归、Windows 实际 CLI/文件操作、候选验证、恢复与清理证据符合下述限定场景。真实 provider 与部分独立证据尚未齐备。
 
@@ -119,7 +119,7 @@ B1/B2 的完整回归采用与 `a23c0a2` 同 tree 的三平台 CI，本机对变
 | 能力 / X-card | 实际机制与运行证据 | 独立核验与结论 |
 |---|---|---|
 | 身份、CAS、事务、intent / X-01 | Core Store、T01/T02/T04 三平台；`session-create` / `session` / `/bind` | 实际 owner/session 身份、后绑定与重开已证实；不从 cwd/Git root 推断项目 |
-| 检索与任务级发现 / X-02 | scoped FTS/CJK、资格重验、累计 grant；context-authority/HTTP | 开发回归覆盖授权、撤销、目标环境和跨会话拒读；当前 Windows 独立复验 2 通过、25 缺证，原首测仍为 3 失败、24 缺证，见 B4 |
+| 检索与任务级发现 / X-02 | scoped FTS/CJK、资格重验、累计 grant；context-authority/HTTP | Windows 新批的七组冻结判据分别通过，包括任务单独结束、严格单字配对及真实双 lane；旧集 `475fc45` 原判仍为 2 通过、25 缺证。见 [B4](#b4--windows-独立检索项通过) |
 | search/proposal 投影 / X-03 | outbox、CAS、dirty/rebuild 与 CI projection tests | 已启用 search 子集通过；scope overview 未启用。#37 吞吐优化不单独阻塞本 gate |
 | 输入、完整 ReAct、来源、窗口 / X-04 | 普通 stdin、AgentRun/Orchestrator、archive、GuidanceSession/Historian | 输入原字节先 durable、同会话工具/记忆/换窗、取消/unknown 与重启通过；真实模型质量见 B3 |
 | scope、注入、guidance / X-05 通用 | Core 门禁、固定 schema、task-bound 确认、guidance 授权区分；PR #61 项目规则发布 | 常驻 guidance 下可合法续办，活跃前台请求阻断续办。G1 验证绑定与未绑定的规则加载差异，B4 独立核对 27 个首包无自主记忆装配。项目可用性、目标状态和绑定响应的部分观察见 B4。MCP/Pi deferred |
@@ -636,9 +636,13 @@ G4 用冻结中文样例完成三次普通 CLI loopback，核对检索、精确�
 
 普通记忆按需检索，持续约束由明确发布的项目规则提供。后续按 [R1–R8](../architecture/memory-retrieval-policy-proposal.md) 和 [验收清单](t24-retrieval-acceptance-plan.md) 分别核对触发、实际返回、冻结送达及答案使用。
 
-### B4 — Windows 独立复验已执行，独立验收仍缺证
+### B4 — Windows 独立检索项通过
 
-**归属 #10 / X-02。** 同一封存集在 Windows 执行三轮。首测 `bce497a` 为 3 失败、24 缺证，`49f8702` 为 0 失败、27 缺证，`475fc45` 为 2 通过、0 失败、25 缺证。各轮原判分别保留。macOS/Linux 未运行该独立集。历史 T10 集证据另列。[完整 X-02 对账](t24-retrieval-acceptance-plan.md#完整-x-02-缺口对账)含公开收据的逐判据计数与 v2 保管者覆盖索引。默认局部、仅模型自报被拒、撤销和换任务后旧句柄被拒已有独立观察。只结束任务的旧两条断言仍缺独立证据；公开 Store 预检已观察同一游标及来源引用在结束后被拒，查询恢复为局部。另有公开双 lane 排序、去重、弱相关、候选边界及同检查点的单字回退 Store 收据。公开配对的 5 个单字 gold 均命中，8 个非单字查询的结果和续页一致；独立严格配对、CLI 送达与默认回退是否采纳仍按完整 X-02 单列。[剩余独立批次验收表](t24-retrieval-acceptance-plan.md#x-02-剩余独立批次验收表)列出分母和前置。D 的普通 CLI 预检已对账 8 个回环请求：合格旧工具结果实际保留，遗忘后下一包省略原结果、仍携带合格本地历史；未自动装配新激活记录。R/W 再对账 15 包和 8 次检索，确认双 lane、去重、两条资格过滤、三个弱相关空页及真实续页的实际送达。同一 Windows tree 的公开 I/S/D/R/W/P/E 已取证：25 包回环，E 首次夹具停点与修订后通过分别保留。另在产品代码未变的 `f1c1a41` 用 6 包回环核对 P：255／256 命中均送达可续页的实际结果，257 只送达 `candidate-limit` 状态。独立批仍未封存或启用。
+**归属 #10 / X-02。** Windows `d8d27d1` 的新盲测批 `t24-b4-x02-independent-dec05` 已完成：七组判据的 **22 类冻结分母**分别核对，均无失败、无缺证。封存、绑定后只向指定评测者释放一次；6 个观察进程完成，33 个回环请求、16 次新工具交付与原件对账，零外部模型请求、零重试。保管者独立复核 301 份首次原件，另存的受限副本树摘要相同。见[逐判据结果、判读边界与收据](t24-retrieval-acceptance-plan.md#windows-新批独立首测结果)。
+
+这批验证了硬资格、排序、弱近邻、历史结果的实际送达、同检查点单字慢路径、同一任务结束后的旧句柄拒绝，以及 255／256／257 候选边界。单字配对只在 Store 执行，默认 FTS 路由未改。真实模型选择与答案归 B3；本批未运行其他原生宿主或同 tree 的三平台 CI。
+
+旧 27 案的三轮判定分别保留：`bce497a` 为 3 失败、24 缺证，`49f8702` 为 27 缺证，`475fc45` 为 2 通过、25 缺证。以下定向批次也各保留首次结果，不合并通过率，不回填旧案。
 
 #### B4 定向独立首测（8 案）
 
@@ -650,7 +654,7 @@ G4 用冻结中文样例完成三次普通 CLI loopback，核对检索、精确�
 | **1 失败** | 部分覆盖阶段的实际 `memory.search` 显示 `ready / truncated:true / canonical-evidence-gap`，并保留健康项目结果、隔离未授权项目，随后恢复。冻结判定要求 `truncated:false`，因此首测保留失败。产品在 `projectGaps.size > 0` 时显式置 `truncated:true`（`probe-store.ts:5277–5285`），与[既有部分覆盖契约](t10-memory-retrieval.md#partial-cross-project-memory-coverage)和同版公开预检一致；本项没有证实产品回归。 |
 | **3 缺证** | 目标的冻结输入形状超出 `agent/platform/component`，停在 CLI 前；游标案例指定的单行页无法通过冻结的普通 CLI 工具入口取得，未实际签发游标；绑定、原授权不扩张和旧引用拒绝已见，所需资源操作在进入路由前被拒，缺资源实际路由证据。 |
 
-本机公开元数据：`artifacts/t24-b4-targeted-v1/public/`，评测与保管素材不进入实现会话。`verdict.json` SHA-256 `87a60cc95c534a289f560a3314c759aa31747daf54d2fcd72af99a80554e1763`；`artifacts/t24-b4-targeted-public/verify-public-chain.py` 复算封存、绑定、释放、首测及判定收据链。旧 `4b175dcc` 的 **2 通过、0 失败、25 缺证** 保持原判，新批不回填旧案。B4 未放行。
+本机公开元数据：`artifacts/t24-b4-targeted-v1/public/`，评测与保管素材不进入实现会话。`verdict.json` SHA-256 `87a60cc95c534a289f560a3314c759aa31747daf54d2fcd72af99a80554e1763`；`artifacts/t24-b4-targeted-public/verify-public-chain.py` 复算封存、绑定、释放、首测及判定收据链。旧 `4b175dcc` 的 **2 通过、0 失败、25 缺证** 保持原判；此定向批单独不足以放行 B4。
 
 **文件路由的公开合成对照。** Windows `b6f9fe7` 的普通 CLI 绑定 B，任务级记忆检索授权仍只有 A。模型第一份 `file_read` 计划触发 `file-guidance-refresh-required`，未启动文件读取；在刷新 guidance 的下一包提出新调用后，Windows Host 从 B 读取 A/B 同名文件中的 B 版本，文件身份、正文和字节数进入工具收据。另一个仅存在于 A 的同名相对路径在 B 返回 `file-target-missing`，未启动读取。A 的文件正文未进入任何报文；没有写操作。`artifacts/t24-b4-public-operation-scope/binding-f6497431/` 保留 16 份回环实收请求，收据 SHA-256 `ec22fe0dc7015e891abd743ba1d402511f3bd723f88109736fa274e0d9235755`。文件路由路径需要一次 guidance 刷新及完整交付时的 **3 次模型尝试、2 个工具调用**预算；此公开对照不改独立批次的缺证。
 
@@ -670,7 +674,7 @@ G4 用冻结中文样例完成三次普通 CLI loopback，核对检索、精确�
 
 保管边界：封存时 loader 的准确字节未单独保留；保管者确认两份可复核 loader 对全部封存输入解析一致，实际首测 launcher 和 loader 的绑定摘要均可复算。315 份私有原件（含受限收据）仍在受限临时目录，未复制到无法验证等效访问控制的长期位置；`retention.json` SHA-256 `e6567dd8e0106a4abc6fc1a3d98b4ce7f97919f953dd1fa1872c68d3632c2bd0`。
 
-这五项补充现行约定下的独立行为证据；不回填旧案、不改变 `4b175dcc` 或 8 案首测判定。该批不覆盖完整 X-02 工作负载、首测历史缺口、其他宿主或真实模型质量。B4 仍未放行。
+这五项补充现行约定下的独立行为证据；不回填旧案、不改变 `4b175dcc` 或 8 案首测判定。该批不覆盖完整 X-02 工作负载、首测历史缺口、其他宿主或真实模型质量。
 
 #### 历史 T10 集：版本可对齐，保管记录缺证
 
@@ -928,6 +932,6 @@ PR #61 最终 head `c3a6993`（tree `dea7613`）的 database restore 单用例�
 
 ## 放行条件与支持范围
 
-B1/B2 的实施及受影响组合证据已闭合。放行还需闭合上列 B3–B5 的证据缺口，并保留历史判定。初始 `migrations/001-initial.sql`、schema version、DDL SHA-256 和实现 commit 在通过后冻结，此后只做 forward migration。
+B1/B2 的实施及受影响组合证据已闭合。B4 的 Windows 独立批已判定；放行还需闭合 B3、B5，并核对最终组合候选受影响的三平台 portable CI。历史判定保留。初始 `migrations/001-initial.sql`、schema version、DDL SHA-256 和实现 commit 在通过后冻结，此后只做 forward migration。
 
 有效结论为共享 Core 三平台 CI、Windows 合成普通 CLI、候选续办与本文列出的组合路径通过；首次完整 capability 仍 blocked。该结论不授权 MC 重建、真实数据迁移、owner 切换或 T27 canary。
