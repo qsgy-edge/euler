@@ -36,14 +36,14 @@ if (process.argv[2] === 'packet') {
   const probe = openProbe(openSandbox(process.argv[3]!), undefined, undefined, undefined, undefined, true);
   try {
     const content = `A synthetic policy purge fact ${randomUUID()}`;
-    const original = `Raw synthetic source material ${randomUUID()}`;
+    const original = JSON.stringify({ observation: `Raw synthetic source material ${randomUUID()}` });
     const source = probe.archive.append(randomUUID(), original);
     const { record } = probe.store.captureMemory(probe.activity, source, content, {
       type: 'fact', scope: { kind: 'session', id: probe.binding.sessionId, resolved: false }, appliesTo: [],
     });
     console.log(JSON.stringify({ recordId: record.recordId, content, original, record }));
   } finally { probe.close(); }
-} else for (const kind of ['attributed', 'public-snapshot', 'ambiguous', 'source-only', 'request-hash'] as const) {
+} else for (const kind of ['attributed', 'public-snapshot', 'ambiguous', 'source-only', 'non-roundtrip', 'request-hash'] as const) {
   test(`privacy purge preserves owner policy authority for an ${kind} copy`, async () => {
     const sandbox = createSessionSandbox(randomUUID(), randomUUID());
     const directory = mkdtempSync(join(tmpdir(), 'euler-policy-input-'));
@@ -63,13 +63,15 @@ if (process.argv[2] === 'packet') {
         const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'), { readOnly: true });
         try { return db.prepare(sql).all(); } finally { db.close(); }
       };
-      const copy = kind === 'ambiguous' ? 'Independent rule.\n' + target.content
+      const copy = kind === 'non-roundtrip' ? `{"rule":${JSON.stringify(target.content)},"rule":"Independent rule."}`
+        : kind === 'ambiguous' ? 'Independent rule.\n' + target.content
         : kind === 'source-only' ? JSON.stringify({ quote: target.original, rule: 'Independent rule.' })
         : kind === 'public-snapshot' ? JSON.stringify(target.record) : JSON.stringify({ recordId: target.recordId, content: target.content });
       activate('unrelated', 'Preserve this independent historical rule.');
       const affected = activate('affected', copy);
       const packet = () => run([fileURLToPath(import.meta.url), 'packet', sandbox.root]);
-      const before = kind === 'ambiguous' || kind === 'source-only' ? null : packet();
+      const ambiguous = ['ambiguous', 'source-only', 'non-roundtrip'].includes(kind);
+      const before = ambiguous ? null : packet();
       if (before) assert.ok(before.payload.includes(target.recordId));
       const first = purge();
       assert.equal((await first.waitFor('purge-rejected')).reason, 'purge-active-owner-policy-replacement-required:2');
@@ -86,7 +88,7 @@ if (process.argv[2] === 'packet') {
         assert.equal(rows('SELECT count(*) AS n FROM owner_policies')[0]!.n, 3);
         return;
       }
-      if (kind === 'ambiguous' || kind === 'source-only') {
+      if (ambiguous) {
         assert.equal((await second.waitFor('purge-rejected')).reason, 'purge-owner-policy-ownership-unresolved:2');
         assert.equal((await second.exit).code, 0);
         assert.equal(rows('SELECT count(*) AS n FROM memory_records')[0]!.n, 1);

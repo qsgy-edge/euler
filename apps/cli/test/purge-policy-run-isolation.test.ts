@@ -61,7 +61,10 @@ function seedRuns(root: string) {
   const a = openProbe(sandbox, budget, undefined, undefined, undefined, true);
   try {
     const target = targetMemory(a);
-    const affected = policyRun(a, JSON.stringify({ recordId: target.recordId, content: target.content }), 'Check the A schedule.');
+    const policyTextA = JSON.stringify({ recordId: target.recordId, content: target.content });
+    a.archive.append(randomUUID(), policyTextA);
+    a.archive.append(randomUUID(), policyTextA);
+    const affected = policyRun(a, policyTextA, 'Check the A schedule.');
     assert.notEqual(affected.ledger.assemblies[0]!.payloadHash, independent.ledger.assemblies[0]!.payloadHash);
     assert.notEqual(affected.source.binding.sessionId, independent.source.binding.sessionId);
     assert.notEqual(affected.source.eventId, independent.source.eventId);
@@ -80,11 +83,15 @@ function seedAck(root: string) {
   createSandboxSession(sandbox, binding);
   const b = openProbe(sandbox, budget, undefined, binding, undefined, true);
   try {
+    const mirror = b.archive.append(target.source.eventId, 'A synthetic observation for removal.');
+    assert.equal(mirror.hash, target.source.hash);
+    assert.notEqual(mirror.locator, target.source.locator);
+    const retained = capture(b, mirror, 'Independent fact supported by a separately archived observation.');
     const text = 'Independent observation with its own complete source identity.';
     const source = b.archive.append(target.recordId, text);
-    const policyText = JSON.stringify({ evidence: source });
+    const policyText = JSON.stringify({ evidence: Object.fromEntries(Object.entries(source).reverse()) });
     const policy = b.store.activatePolicy(b.activity, binding.ownerId, policyText);
-    return { target, text, source, policyText, policy };
+    return { target, text, source, policyText, policy, retained };
   } finally { b.close(); }
 }
 
@@ -158,7 +165,7 @@ if (process.argv[2] === 'seed') {
   test('a complete independent policy source ACK may use the target record UUID as its eventId', async () => {
     const sandbox = createSessionSandbox(randomUUID(), randomUUID());
     try {
-      const { target, text, source, policy, policyText } = seed(sandbox.root, 'ack');
+      const { target, text, source, policy, policyText, retained } = seed(sandbox.root, 'ack');
       assert.equal(source.eventId, target.recordId);
       await approvedPurge(sandbox.root, target.recordId, manifest => {
         assert.deepEqual(manifest.records.map(r => r.recordId), [target.recordId]);
@@ -169,6 +176,7 @@ if (process.argv[2] === 'seed') {
       try {
         b.store.auditStore(b.activity);
         assert.equal(b.archive.read(source).text, text);
+        assert.deepEqual(b.store.readMemory(b.activity, retained.recordId), retained);
         assert.deepEqual(b.store.activePolicy(b.activity), { ...policy, text: policyText });
       } finally { b.close(); }
     } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
