@@ -7704,8 +7704,17 @@ export class ProbeStore {
         const outputs = resources.outputs.filter(output => output.path === carrier.file.path && output.started && output.state !== 'no_effect');
         check(Boolean(outputs.length) === (carrier.role === 'project-output'), 'purge-project-owner-mismatch');
         if (carrier.role === 'project-output') {
-          check(outputs.length === carrier.entries.length && outputs.every(o => carrier.entries.some(e => e.id === o.callId
-            && (!o.ruleHash || e.hash === o.ruleHash && JSON.stringify(e.value) === JSON.stringify({ publicationId: o.callId, ruleHash: o.ruleHash, memoryRefs: o.memoryRefs ?? [] })))), 'purge-project-output-evidence-gap');
+          const remaining = new Set(carrier.entries);
+          for (const output of outputs) {
+            const content = bytes.toString('utf8');
+            const expected = output.ruleHash ? { publicationId: output.callId, ruleHash: output.ruleHash, memoryRefs: output.memoryRefs ?? [] }
+              : { ...output, content };
+            const entry = [...remaining].find(e => e.id === output.callId && e.hash === (output.ruleHash ?? carrier.hash)
+              && e.content === (output.ruleHash ? undefined : content) && JSON.stringify(e.value) === JSON.stringify(expected));
+            check(entry, 'purge-project-output-evidence-gap');
+            remaining.delete(entry);
+          }
+          check(!remaining.size, 'purge-project-output-evidence-gap');
           for (const output of outputs.filter(o => o.ruleHash)) {
             const hits = [];
             for (let start = 0; start < bytes.length;) {

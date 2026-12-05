@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { AgentRun, DEFAULT_BUDGET, GuidanceSession } from '@euler/core';
+import { AgentRun, CaptureRun, DEFAULT_BUDGET, GuidanceSession } from '@euler/core';
 import type { ModelReply, PurgeManifest, SourceAck } from '@euler/core';
 import { openProbe } from '../src/probe.ts';
 import { cliEntry, sendCommand, startCli } from '../src/process-driver.ts';
@@ -156,6 +156,76 @@ function seedToolResult(root: string) {
   } finally { a.close(); }
 }
 
+function seedNoClaimCapture(root: string) {
+  const probe = openProbe(openSandbox(root), budget, undefined, undefined, undefined, true);
+  try {
+    const input = probe.archive.append(randomUUID(), '记住：本次临时盘点已完成。', 'user');
+    const queued = probe.store.queueOwnerCapture(probe.activity, input);
+    const lease = probe.store.claimCaptureJob(probe.activity, queued.jobId, budget, 30000);
+    assert.ok(lease);
+    const routes = [{ ...route, capability: 'standard' as const }];
+    const run = new CaptureRun(probe.store, lease, probe.archive, { proposer: routes, verifier: routes }, undefined, 'capture-counting@1');
+    const request = run.nextModel()!, attempt = run.startModel(request, request.payload);
+    assert.ok(run.maySend(attempt.attemptId, request.payload));
+    probe.transport.send(request.payload, attempt);
+    const noClaim: ModelReply = { text: 'null', calls: [], stop: 'end' };
+    run.finishModel(attempt.attemptId, noClaim);
+    const job = run.status();
+    assert.equal(job.stage, 'complete');
+    assert.equal(job.reason, 'no-reusable-claim');
+    assert.equal(job.record, null);
+    const output = probe.archive.lookup(attempt.attemptId)!;
+    assert.deepEqual(JSON.parse(probe.archive.read(output).text), noClaim);
+    const archive = probe.archive.events(), ledger = probe.store.requestStatus(lease.activity, run.runId);
+    // A later inventory has no outstanding items. Its empty list also occurs in the ordinary reply schema.
+    const inventory = probe.archive.append(randomUUID(), JSON.stringify([]));
+    const target = capture(probe, inventory, 'The synthetic inventory has no outstanding items.');
+    return { target, job, input, output, archive, ledger };
+  } finally { probe.close(); }
+}
+
+function seedForegroundRetrieval(root: string, name: 'source.search' | 'source.expand') {
+  const sandbox = openSandbox(root), bindingB = { ...bindingOf(sandbox), sessionId: randomUUID(), branchId: randomUUID() };
+  createSandboxSession(sandbox, bindingB);
+  const retrieve = (probe: Probe, source: SourceAck, query: string) => {
+    const run = new AgentRun(probe.store, probe.activity, { binding: probe.binding, source: probe.archive }, route, budget);
+    run.receive(randomUUID(), 'Check the archived inventory note.');
+    const request = run.nextModel()!, attempt = run.startModel(request, request.payload);
+    assert.ok(run.maySend(attempt.attemptId, request.payload));
+    probe.transport.send(request.payload, attempt);
+    const id = 'inventory-note', args = name === 'source.search' ? { query, scope: 'session' } : { eventId: source.eventId, offset: 0, limit: 4096 };
+    run.finishModel(attempt.attemptId, { text: '', calls: [{ id, name, arguments: args }], stop: 'tools' });
+    assert.ok(run.startTool(id));
+    const result = run.coreToolResult(id)!;
+    assert.equal(result.outcome, 'success', result.modelResult);
+    run.finishTool(id, result.modelResult, result.outcome);
+    const output = run.status().tools[0]!.result!.source;
+    const envelope = JSON.parse(probe.archive.read(output).text);
+    assert.deepEqual(envelope, { callId: id, ...result });
+    const body = JSON.parse(envelope.modelResult);
+    if (name === 'source.search') assert.deepEqual(body.results.find((hit: { ref: SourceAck }) => hit.ref.eventId === source.eventId)?.ref, source);
+    else assert.deepEqual(body.ref, source);
+    run.cancel(); // The tool result is durable, but was never sent back to the model.
+    const ledger = probe.store.requestStatus(probe.activity, run.runId);
+    assert.equal(ledger.assemblies.length, 1);
+    assert.ok(!ledger.assemblies[0]!.sources.some(ref => ref.eventId === source.eventId));
+    return { output, runId: run.runId, ledger };
+  };
+  const b = openProbe(sandbox, budget, undefined, bindingB, undefined, true);
+  const independent = (() => {
+    try {
+      const source = b.archive.append(randomUUID(), 'Quartz inventory was checked.');
+      return { ...retrieve(b, source, 'Quartz'), archive: b.archive.events() };
+    } finally { b.close(); }
+  })();
+  const a = openProbe(sandbox, budget, undefined, undefined, undefined, true);
+  try {
+    const source = a.archive.append(randomUUID(), 'Cobalt inventory was checked.');
+    const target = capture(a, source, 'The synthetic stock count is complete.');
+    return { target, affected: retrieve(a, source, 'Cobalt'), independent };
+  } finally { a.close(); }
+}
+
 function seedPartialExcerpts(root: string) {
   const sandbox = openSandbox(root), binding = bindingOf(sandbox);
   const bindingB = { ...binding, sessionId: randomUUID(), branchId: randomUUID() };
@@ -241,7 +311,9 @@ function seedGuidance(root: string) {
   } finally { probe.close(); }
 }
 
-const seeds = { runs: seedRuns, 'candidate-reference': seedCandidateReference,
+const seeds = { runs: seedRuns, 'candidate-reference': seedCandidateReference, 'no-claim': seedNoClaimCapture,
+  'source.search': (root: string) => seedForegroundRetrieval(root, 'source.search'),
+  'source.expand': (root: string) => seedForegroundRetrieval(root, 'source.expand'),
   'nested-source-object': seedNestedSourceObject, 'tool-result': seedToolResult,
   'record-reference': (root: string) => seedCandidateReference(root, 'record'), ack: seedAck, guidance: seedGuidance,
   'assembly-reference': (root: string) => seedCandidateReference(root, 'assembly'),
@@ -423,6 +495,54 @@ if (process.argv[2] === 'seed') {
       try {
         assert.deepEqual(b.store.readMemory(b.activity, independent.record.recordId), independent.record);
         assert.equal(b.archive.read(independent.record.source).text, independent.original);
+        assert.deepEqual(b.store.requestStatus(b.activity, independent.runId), independent.ledger);
+      } finally { b.close(); }
+    } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
+  });
+
+  test('an earlier no-claim capture survives purge of a later empty inventory', async () => {
+    const sandbox = createSandbox();
+    try {
+      const { target, job, input, output, archive, ledger } = seed(sandbox.root, 'no-claim');
+      await approvedPurge(sandbox.root, target.recordId, manifest => {
+        assert.deepEqual(manifest.records.map(r => r.recordId), [target.recordId]);
+        const entries = manifest.carriers.filter(c => c.role === 'source').flatMap(c => c.entries);
+        assert.ok(entries.some(e => e.id === target.source.eventId && e.hash === target.source.hash));
+        for (const ref of [input, output]) assert.equal(entries.some(e => e.id === ref.eventId), false);
+        // This capture was the only request run in the sandbox.
+        assert.equal(manifest.database.some(item => item.table === 'request_runs'), false);
+        assert.equal(manifest.carriers.some(c => c.role === 'receiver'), false);
+      });
+      const probe = openProbe(sandbox, budget, undefined, undefined, undefined, true);
+      try {
+        probe.store.auditStore(probe.activity);
+        assert.throws(() => probe.store.readMemory(probe.activity, target.recordId));
+        assert.deepEqual(probe.archive.events(), archive);
+        assert.deepEqual(probe.store.reconcileCaptureJob(probe.activity, job.jobId), ledger);
+        assert.deepEqual(probe.store.readCaptureJob(probe.activity, job.jobId), job);
+        assert.equal(probe.transport.query(ledger.attempts[0]!).outcome, 'received');
+      } finally { probe.close(); }
+    } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
+  });
+
+  for (const name of ['source.search', 'source.expand'] as const) test(`purge includes a final foreground ${name} result for the target source`, async () => {
+    const sandbox = createSandbox();
+    try {
+      const { target, affected, independent } = seed(sandbox.root, name);
+      await approvedPurge(sandbox.root, target.recordId, manifest => {
+        const entries = manifest.carriers.filter(c => c.role === 'source').flatMap(c => c.entries);
+        for (const ref of [target.source, affected.output]) assert.ok(entries.some(e => e.id === ref.eventId && e.hash === ref.hash), `missing ${ref.locator}`);
+        assert.equal(entries.some(e => e.id === independent.output.eventId), false);
+      });
+      const a = openProbe(sandbox, budget, undefined, undefined, undefined, true);
+      try {
+        a.store.auditStore(a.activity);
+        assert.throws(() => a.store.readMemory(a.activity, target.recordId));
+        for (const ref of [target.source, affected.output]) assert.equal(a.archive.lookup(ref.eventId), null);
+      } finally { a.close(); }
+      const b = openProbe(sandbox, budget, undefined, independent.output.binding, undefined, true);
+      try {
+        assert.deepEqual(b.archive.events(), independent.archive);
         assert.deepEqual(b.store.requestStatus(b.activity, independent.runId), independent.ledger);
       } finally { b.close(); }
     } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
