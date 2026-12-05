@@ -223,8 +223,23 @@ function compactPolicyJson(body: string): string {
   return body.replace(/"(?:\\.|[^"\\])*"|\s+/gu, token => token.startsWith('"') ? token : '');
 }
 
-function policyTextValues(body: string, knownSources: Map<string, SourceAck[]>) {
+function policyIdentity(owner: unknown, store: unknown, version: unknown, hash: unknown): string | undefined {
+  if (typeof owner === 'string' && typeof store === 'string' && Number.isSafeInteger(version) && typeof hash === 'string')
+    return JSON.stringify([owner, store, version, hash]);
+  return undefined;
+}
+
+function exactSource(value: unknown, knownSources: Map<string, SourceAck[]>) {
+  if (!value || typeof value !== 'object') return undefined;
+  const ack = value as Partial<SourceAck>;
+  if (ack.schema !== 'cli-source-ack@1' || typeof ack.eventId !== 'string' || Object.keys(ack).length !== 8
+    || !ack.binding || Object.keys(ack.binding).length !== 5) return undefined;
+  return resolveQualifiedSource(ack, knownSources.get(ack.eventId) ?? []);
+}
+
+function policyTextValues(body: unknown, knownSources: Map<string, SourceAck[]>, omitQualifiedContent = false) {
   const texts: string[] = [], literals = new Set<string>(), seenStrings = new Set<string>(), pending: unknown[] = [body];
+  const policyRefs = new Set<string>(), payloadRefs = new Set<string>();
   while (pending.length) {
     const value = pending.pop();
     if (typeof value === 'string') {
@@ -244,14 +259,21 @@ function policyTextValues(body: string, knownSources: Map<string, SourceAck[]>) 
       }
       texts.push(value);
     } else if (value && typeof value === 'object') {
-      const ack = value as Partial<SourceAck>;
-      if (ack.schema === 'cli-source-ack@1' && typeof ack.eventId === 'string'
-        && Object.keys(ack).length === 8 && ack.binding && Object.keys(ack.binding).length === 5
-        && resolveQualifiedSource(ack, knownSources.get(ack.eventId) ?? [])) continue;
-      for (const [key, child] of Object.entries(value)) { texts.push(key); literals.add(key); pending.push(child); }
+      if (exactSource(value, knownSources)) continue;
+      const obj = value as Record<string, unknown>;
+      const identity = policyIdentity(obj.ownerId, obj.storeId, obj.version, obj.contentHash);
+      if (identity) policyRefs.add(identity);
+      if (typeof obj.payloadHash === 'string') payloadRefs.add(obj.payloadHash);
+      if (typeof obj.payload_hash === 'string') payloadRefs.add(obj.payload_hash);
+      const source = omitQualifiedContent ? exactSource(obj.source, knownSources) : undefined;
+      for (const [key, child] of Object.entries(value)) {
+        texts.push(key); literals.add(key);
+        if (key === 'content' && source && typeof child === 'string' && sha256(child) === source.contentHash) continue;
+        pending.push(child);
+      }
     }
   }
-  return { texts, literals: [...literals] };
+  return { texts, literals: [...literals], policyRefs, payloadRefs };
 }
 
 function policyContainsCopy(values: ReturnType<typeof policyTextValues>, ids: string[], markers: string[]) {
@@ -334,7 +356,15 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
   const policyTexts = new Map(policies.map(row => [row, policyTextValues(String(row.body), allSources)]));
   const activePolicy = policies.at(-1); // version is the INTEGER PRIMARY KEY; rows are in rowid order.
   let policyCopyMarkers: string[] = [], policyRecordIds: string[] = [];
-  const historicalPolicies = new Map<number, string>();
+  const historicalPolicies = new Map<number, string>(), removedPolicyRefs = new Set<string>();
+  const erasedInputDigests = new Set<string>(), provenInputs = new Set<Row>(), selectedLocators = new Set<string>();
+  const assembliesByDigest = new Map<string, Row[]>();
+  for (const row of rows.get('request_assemblies')!) if (typeof row.payload_hash === 'string') {
+    const list = assembliesByDigest.get(row.payload_hash) ?? [];
+    list.push(row); assembliesByDigest.set(row.payload_hash, list);
+  }
+  const entryRefs = carriers.map(carrier => carrier.entries.map(entry => policyTextValues(entry.content ?? entry.value, allSources)));
+  const intersects = (left: Set<string>, right: Set<string>) => [...left].some(value => right.has(value));
   const selectedRows = new Set<string>(), selectedEntries = new Set<string>();
   const rowValues = new Map<Row, string[]>();
   for (const [table, tableRows] of rows) for (const row of tableRows) {
@@ -395,8 +425,16 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     }
     for (const [ci, carrier] of carriers.entries()) for (const [ei, entry] of carrier.entries.entries()) {
       const key = `${ci}/${ei}`;
-      if (selectedEntries.has(key) || !entryValues[ci]![ei]!.some(value => tokens.has(value))) continue;
+      if (selectedEntries.has(key)) continue;
+      const refs = entryRefs[ci]![ei]!;
+      // Named receiver records follow their own run/attempt. Other controlled
+      // carriers may explicitly refer to a request without being its receiver.
+      const receiver = carrier.role === 'receiver' ? (entry.value as { record: { attemptId: string | null; runId: string | null } }).record : null;
+      const byRequest = (!receiver || receiver.attemptId === null && receiver.runId === null) && intersects(refs.payloadRefs, erasedInputDigests);
+      if (!entryValues[ci]![ei]!.some(value => tokens.has(value)) && !intersects(refs.policyRefs, removedPolicyRefs) && !byRequest) continue;
       selectedEntries.add(key); changed = true;
+      if (entry.source) selectedLocators.add(entry.source.locator);
+      if (receiver && receiver.attemptId === null && receiver.runId === null) continue;
       if (!entry.source || !qualifiedSources.has(entry.id)) tokens.add(entry.id);
       addReference(entry.hash);
       const ruleLine = carrier.role === 'project-output' && ruleLines.get(entry.id);
@@ -405,14 +443,39 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     }
     // Resolve independent policy ownership against the whole closure (including
     // conflict members). An approved historical version can itself lead to old packets.
+    if (changed) continue;
+    // Release a shared digest only when every archive identity bearing it is
+    // independently in the closure. Until then it confers no deletion right.
+    if (sharedDigests.size) {
+      const owned = new Set<string>(), retained = new Set<string>();
+      for (const group of allSources.values()) for (const ack of group) {
+        const set = selectedLocators.has(ack.locator) ? owned : retained;
+        set.add(ack.contentHash); set.add(ack.hash);
+      }
+      for (const digest of sharedDigests) if (!tokens.has(digest) && owned.has(digest) && !retained.has(digest)) {
+        tokens.add(digest); changed = true;
+      }
+    }
+    for (const row of selected.get('request_assemblies') ?? []) {
+      if (typeof row.payload_hash !== 'string' || provenInputs.has(row)) continue;
+      const context = typeof row.context === 'string' ? JSON.parse(row.context) : null;
+      const policyUsed = historicalPolicies.has(context?.policyVersion) && historicalPolicies.get(context.policyVersion) === context.policyContentHash;
+      const sourceUsed = purgeValues([row.sources, row.used_memories, row.intent_event_id], qualifiedSources).some(value => tokens.has(value));
+      if (policyUsed || sourceUsed) {
+        provenInputs.add(row);
+        if (assembliesByDigest.get(row.payload_hash)!.every(assembly => provenInputs.has(assembly))) erasedInputDigests.add(row.payload_hash);
+        changed = true;
+      }
+    }
     if (changed || !activePolicy) continue;
     const revisions = selected.get('memory_revisions') ?? [];
     const sourceTexts = carriers.flatMap((carrier, ci) => carrier.entries.flatMap((e, ei) =>
       e.source && e.content && selectedEntries.has(`${ci}/${ei}`) ? [e.content] : []));
-    policyCopyMarkers = [...new Set([...revisions.map(row => String(row.content)), ...sourceTexts].filter(Boolean))];
+    policyCopyMarkers = [...new Set([...revisions.map(row => String(row.content)), ...sourceTexts, ...erasedInputDigests].filter(Boolean))];
     policyRecordIds = [...new Set(revisions.map(row => String(row.record_id)))];
     const matches = policies.filter(row => !selectedRows.has(`owner_policies/${row._rowid}`)
       && (tokens.has(String(row.content_hash)) || rowValues.get(row)!.some(value => tokens.has(value))
+        || intersects(policyTexts.get(row)!.policyRefs, removedPolicyRefs)
         || policyContainsCopy(policyTexts.get(row)!, policyRecordIds, policyCopyMarkers)));
     check(!matches.includes(activePolicy), 'purge-active-owner-policy-replacement-required:' + activePolicy.version);
     const snapshots = new Set<string>();
@@ -423,40 +486,37 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
       selectedRows.add(`owner_policies/${row._rowid}`);
       (selected.get('owner_policies') ?? selected.set('owner_policies', []).get('owner_policies')!).push(row);
       historicalPolicies.set(Number(row.version), String(row.content_hash));
+      removedPolicyRefs.add(policyIdentity(row.owner_id, row.store_id, row.version, row.content_hash)!);
       addReference(String(row.content_hash));
       changed = true;
     }
     if (!changed && matches.length) throw new Error('purge-owner-policy-ownership-unresolved:' + matches[0]!.version);
   }
-  // Counting receipts can omit attempt and run identities. Match those
-  // receipts only when the frozen request actually depended on erased input.
-  const erasedInputDigests = new Set<string>();
-  const erasedPolicyHashes = new Set((selected.get('owner_policies') ?? []).map(row => row.content_hash));
-  for (const row of selected.get('request_assemblies') ?? []) {
-    if (typeof row.payload_hash === 'string'
-      && (purgeValues([row.sources, row.used_memories, row.intent_event_id], qualifiedSources).some(value => tokens.has(value))
-        || typeof row.context === 'string' && erasedPolicyHashes.has(JSON.parse(row.context)?.policyContentHash)))
-      erasedInputDigests.add(row.payload_hash);
-  }
-  // A proven request dependency is also a reverse reference when it appears in
-  // a policy. Keep these digests out of general run selection (identical inputs).
-  if (activePolicy && erasedInputDigests.size) {
-    policyCopyMarkers.push(...erasedInputDigests);
-    for (const row of [...policies].reverse()) {
-      if (selectedRows.has(`owner_policies/${row._rowid}`)) continue;
-      const hasDigest = policyContainsCopy(policyTexts.get(row)!, [], [...erasedInputDigests]);
-      check(!hasDigest, (row === activePolicy ? 'purge-active-owner-policy-replacement-required:'
-        : 'purge-owner-policy-ownership-unresolved:') + row.version);
+  // A complete independent source can retain its own bytes. A separate partial
+  // copy referencing a digest shared by selected and retained sources cannot be
+  // assigned to either: stop before approval rather than erase or overlook it.
+  const mixedRequests = new Set([...provenInputs].map(row => String(row.payload_hash)).filter(hash => !erasedInputDigests.has(hash)));
+  if (mixedRequests.size) {
+    for (const [ci, carrier] of carriers.entries()) for (const [ei, entry] of carrier.entries.entries()) {
+      if (selectedEntries.has(`${ci}/${ei}`)) continue;
+      const receiver = carrier.role === 'receiver' ? (entry.value as { record: { attemptId: string | null; runId: string | null } }).record : null;
+      if (!receiver || receiver.attemptId === null && receiver.runId === null)
+        check(!intersects(entryRefs[ci]![ei]!.payloadRefs, mixedRequests), 'purge-unqualified-request-reference');
     }
+    for (const row of policies) if (!selectedRows.has(`owner_policies/${row._rowid}`))
+      check(!intersects(policyTexts.get(row)!.payloadRefs, mixedRequests), 'purge-unqualified-request-reference');
   }
-  for (const [ci, carrier] of carriers.entries()) {
-    if (carrier.role !== 'receiver') continue;
-    for (const [ei, entry] of carrier.entries.entries()) {
-      const record = (entry.value as { record?: { attemptId: string | null; runId: string | null; payloadHash: string } }).record;
-      if (record?.attemptId === null && record.runId === null && erasedInputDigests.has(record.payloadHash))
-        selectedEntries.add(`${ci}/${ei}`);
-    }
+  const mixedDigests = new Set<string>();
+  for (const group of allSources.values()) for (const ack of group) if (selectedLocators.has(ack.locator)) {
+    for (const hash of [ack.hash, ack.contentHash]) if (sharedDigests.has(hash) && !tokens.has(hash)) mixedDigests.add(hash);
   }
+  if (mixedDigests.size) for (const [ci, carrier] of carriers.entries()) for (const [ei, entry] of carrier.entries.entries()) {
+    if (selectedEntries.has(`${ci}/${ei}`)) continue;
+    const refs = policyTextValues(entry.content ?? entry.value, allSources, true);
+    check(!refs.literals.some(text => mixedDigests.has(text) || (!(entry.source && text === entry.content) && mixedDigests.has(sha256(text)))),
+      'purge-unqualified-source-reference');
+  }
+  const erasedPolicyHashes = new Set(historicalPolicies.values());
   const removedSources = new Set(carriers.flatMap((carrier, ci) => carrier.entries
     .filter((entry, ei) => entry.source && selectedEntries.has(`${ci}/${ei}`)).map(entry => entry.source!.eventId)));
   for (const [table, tableRows] of rows) for (const row of tableRows) if (!selectedRows.has(`${table}/${row._rowid}`))

@@ -6,10 +6,10 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { AgentRun, DEFAULT_BUDGET } from '@euler/core';
+import { AgentRun, DEFAULT_BUDGET, GuidanceSession } from '@euler/core';
 import type { ModelReply, PurgeManifest, SourceAck } from '@euler/core';
 import { openProbe } from '../src/probe.ts';
-import { sendCommand, startCli } from '../src/process-driver.ts';
+import { cliEntry, sendCommand, startCli } from '../src/process-driver.ts';
 import { bindingOf, createSandboxSession, createSessionSandbox, openSandbox } from '../src/sandbox.ts';
 
 const budget = { ...DEFAULT_BUDGET, contextLimit: 24000, maxTotalTokens: 96000 };
@@ -25,6 +25,14 @@ function capture(probe: Probe, source: SourceAck, content: string) {
 function targetMemory(probe: Probe) {
   const source = probe.archive.append(randomUUID(), 'A synthetic observation for removal.');
   return capture(probe, source, `Synthetic target fact ${randomUUID()}.`);
+}
+
+function archivedPolicyCopy(probe: Probe, target: ReturnType<typeof targetMemory>) {
+  const text = JSON.stringify({ recordId: target.recordId, content: target.content });
+  // Two ordinary archive entries share these bytes. A digest alone is not a policy identity.
+  probe.archive.append(randomUUID(), text);
+  probe.archive.append(randomUUID(), text);
+  return text;
 }
 
 function policyRun(probe: Probe, policyText: string, prompt: string) {
@@ -53,26 +61,26 @@ function seedRuns(root: string) {
   const independent = (() => {
     try {
       const run = policyRun(b, policyTextB, 'Check the B inventory.');
+      const payloadReference = b.archive.append(randomUUID(), JSON.stringify({ payloadHash: run.ledger.assemblies[0]!.payloadHash }));
       const candidate = capture(b, run.ledger.assemblies[0]!.sources[0]!, 'Independent B inventory decision.');
       const record = b.store.verifyMemory(b.activity, candidate.recordId, candidate, 'pass', [run.source]).record;
-      return { ...run, record, archive: b.archive.events() };
+      return { ...run, payloadReference, record, archive: b.archive.events() };
     } finally { b.close(); }
   })();
   const a = openProbe(sandbox, budget, undefined, undefined, undefined, true);
   try {
     const target = targetMemory(a);
-    const policyTextA = JSON.stringify({ recordId: target.recordId, content: target.content });
-    a.archive.append(randomUUID(), policyTextA);
-    a.archive.append(randomUUID(), policyTextA);
+    const policyTextA = archivedPolicyCopy(a, target);
     const affected = policyRun(a, policyTextA, 'Check the A schedule.');
     assert.notEqual(affected.ledger.assemblies[0]!.payloadHash, independent.ledger.assemblies[0]!.payloadHash);
     assert.notEqual(affected.source.binding.sessionId, independent.source.binding.sessionId);
     assert.notEqual(affected.source.eventId, independent.source.eventId);
     assert.equal(affected.original, independent.original);
     assert.equal(affected.source.contentHash, independent.source.contentHash);
+    const payloadReference = a.archive.append(randomUUID(), JSON.stringify({ payloadHash: affected.ledger.assemblies[0]!.payloadHash }));
     const cleanText = 'Apply the clean replacement instruction.';
     const clean = a.store.activatePolicy(a.activity, a.binding.ownerId, cleanText);
-    return { target, affected, independent, clean, cleanText, policyTextB };
+    return { target, affected, independent, clean, cleanText, policyTextB, payloadReference };
   } finally { a.close(); }
 }
 
@@ -87,17 +95,53 @@ function seedAck(root: string) {
     assert.equal(mirror.hash, target.source.hash);
     assert.notEqual(mirror.locator, target.source.locator);
     const retained = capture(b, mirror, 'Independent fact supported by a separately archived observation.');
+    const mirrorCopy = b.archive.append(randomUUID(), JSON.stringify({ nested: { source: mirror, content: b.archive.read(mirror).text } }));
     const text = 'Independent observation with its own complete source identity.';
     const source = b.archive.append(target.recordId, text);
     const policyText = JSON.stringify({ evidence: Object.fromEntries(Object.entries(source).reverse()) });
     const policy = b.store.activatePolicy(b.activity, binding.ownerId, policyText);
-    return { target, text, source, policyText, policy, retained };
+    return { target, text, source, policyText, policy, retained, mirrorCopy };
   } finally { b.close(); }
 }
 
-function seed(root: string, kind: 'runs'): ReturnType<typeof seedRuns>;
-function seed(root: string, kind: 'ack'): ReturnType<typeof seedAck>;
-function seed(root: string, kind: 'runs' | 'ack') {
+function seedPolicyReference(root: string, historical: boolean) {
+  const probe = openProbe(openSandbox(root), budget, undefined, undefined, undefined, true);
+  try {
+    const activate = (text: string) => probe.store.activatePolicy(probe.activity, probe.binding.ownerId, text);
+    const target = targetMemory(probe), policy = activate(archivedPolicyCopy(probe, target));
+    const text = JSON.stringify({ rule: 'Review the independent synthetic schedule.', ownerPolicy: policy });
+    const reference = activate(text);
+    const active = historical ? { ...activate('Use the current schedule.'), text: 'Use the current schedule.' } : { ...reference, text };
+    return { target, reference, active };
+  } finally { probe.close(); }
+}
+
+function seedGuidance(root: string) {
+  const probe = openProbe(openSandbox(root), budget, undefined, undefined, undefined, true);
+  try {
+    const target = targetMemory(probe);
+    const policy = probe.store.activatePolicy(probe.activity, probe.binding.ownerId, archivedPolicyCopy(probe, target));
+    const session = new GuidanceSession(probe.store, probe.activity, probe.archive,
+      { dataRoot: probe.activity.root, projects: [], sources: [], sharedSkills: null });
+    const text = 'Review the synthetic schedule.', input = probe.archive.append(randomUUID(), text);
+    probe.store.transitionIntent(probe.activity, null, input, { status: 'active', step: 'review' }, text);
+    const assembly = session.prepare([]);
+    assert.equal(assembly.status, 'ready');
+    assert.deepEqual(assembly.snapshot.ownerPolicy, policy);
+    const ledger = probe.store.requestStatus(probe.activity, session.runId);
+    const source = ledger.assemblies.find(a => a.assemblyId === assembly.assemblyId)!.sources[1]!;
+    assert.deepEqual(JSON.parse(probe.archive.read(source).text).ownerPolicy, policy);
+    const cleanText = 'Use the current schedule.';
+    const clean = probe.store.activatePolicy(probe.activity, probe.binding.ownerId, cleanText);
+    return { target, policy, source, clean, cleanText };
+  } finally { probe.close(); }
+}
+
+const seeds = { runs: seedRuns, ack: seedAck, guidance: seedGuidance,
+  'active-reference': (root: string) => seedPolicyReference(root, false),
+  'historical-reference': (root: string) => seedPolicyReference(root, true) };
+
+function seed<K extends keyof typeof seeds>(root: string, kind: K): ReturnType<(typeof seeds)[K]> {
   const result = spawnSync(process.execPath, [fileURLToPath(import.meta.url), 'seed', root, kind],
     { encoding: 'utf8', windowsHide: true, timeout: 30000 });
   assert.equal(result.status, 0, result.stdout + result.stderr);
@@ -123,19 +167,21 @@ async function approvedPurge(root: string, recordId: string, inspect: (manifest:
 
 if (process.argv[2] === 'seed') {
   const root = process.argv[3]!, kind = process.argv[4];
-  assert.ok(kind === 'runs' || kind === 'ack');
-  console.log(JSON.stringify(kind === 'runs' ? seedRuns(root) : seedAck(root)));
+  assert.ok(kind && Object.hasOwn(seeds, kind));
+  console.log(JSON.stringify(seeds[kind as keyof typeof seeds](root)));
 } else {
   test('purging historical policy A preserves an independent policy B run with an identical reply', async () => {
     const sandbox = createSessionSandbox(randomUUID(), randomUUID());
     try {
-      const { target, affected, independent, clean, cleanText, policyTextB } = seed(sandbox.root, 'runs');
+      const { target, affected, independent, clean, cleanText, policyTextB, payloadReference } = seed(sandbox.root, 'runs');
       await approvedPurge(sandbox.root, target.recordId, manifest => {
         assert.deepEqual(manifest.records.map(r => r.recordId), [target.recordId]);
         assert.deepEqual(manifest.ownerPolicyVersions, [affected.policy]);
         const sources = manifest.carriers.filter(c => c.role === 'source').flatMap(c => c.entries.map(e => e.id));
         assert.ok(sources.includes(target.source.eventId));
         assert.ok(sources.includes(affected.source.eventId));
+        assert.ok(sources.includes(payloadReference.eventId), 'include the source referencing the affected request payload');
+        assert.equal(sources.includes(independent.payloadReference.eventId), false);
         assert.equal(sources.includes(independent.source.eventId), false);
       });
       const a = openProbe(sandbox, budget, undefined, undefined, undefined, true);
@@ -145,6 +191,7 @@ if (process.argv[2] === 'seed') {
         const events = a.archive.events().map(e => e.ack.eventId);
         assert.equal(events.includes(target.source.eventId), false);
         assert.equal(events.includes(affected.source.eventId), false);
+        assert.equal(events.includes(payloadReference.eventId), false);
         assert.deepEqual(a.store.activePolicy(a.activity), { ...clean, text: cleanText });
       } finally { a.close(); }
       const b = openProbe(sandbox, budget, undefined, independent.source.binding, undefined, true);
@@ -162,10 +209,58 @@ if (process.argv[2] === 'seed') {
     } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
   });
 
+  for (const kind of ['active-reference', 'historical-reference'] as const) {
+    test(`purge rejects an independently published ${kind} to the affected policy`, () => {
+      const sandbox = createSessionSandbox(randomUUID(), randomUUID());
+      try {
+        const { target, reference, active } = seed(sandbox.root, kind);
+        const reason = kind === 'active-reference' ? 'purge-active-owner-policy-replacement-required' : 'purge-owner-policy-ownership-unresolved';
+        const checkRejected = () => {
+          const result = spawnSync(process.execPath, [cliEntry, 'purge', '--sandbox', sandbox.root, '--record', target.recordId],
+            { input: '', encoding: 'utf8', windowsHide: true, timeout: 30000 });
+          assert.equal(result.status, 0, result.stderr);
+          const observations = result.stdout.trim().split(/\r?\n/u).map(line => JSON.parse(line));
+          assert.equal(observations.some(item => item.event === 'purge-preview'), false, 'must reject before asking for approval');
+          const rejected = observations.find(item => item.event === 'purge-rejected');
+          assert.equal(rejected?.reason, `${reason}:${reference.version}`);
+          assert.equal(rejected.cleanup, 'not-started');
+        };
+        checkRejected();
+        // A fresh preview must still encounter the same independent historical publication.
+        if (kind === 'historical-reference') checkRejected();
+        const probe = openProbe(sandbox, budget, undefined, undefined, undefined, true);
+        try {
+          assert.deepEqual(probe.store.readMemory(probe.activity, target.recordId), target);
+          assert.deepEqual(probe.store.activePolicy(probe.activity), active);
+        } finally { probe.close(); }
+      } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
+    });
+  }
+
+  test('approved purge removes the guidance snapshot referencing a historical owner policy', async () => {
+    const sandbox = createSessionSandbox(randomUUID(), randomUUID());
+    try {
+      const { target, policy, source, clean, cleanText } = seed(sandbox.root, 'guidance');
+      await approvedPurge(sandbox.root, target.recordId, manifest => {
+        assert.deepEqual(manifest.records.map(r => r.recordId), [target.recordId]);
+        assert.deepEqual(manifest.ownerPolicyVersions, [policy]);
+        assert.ok(manifest.carriers.some(c => c.role === 'source' && c.entries.some(e => e.id === source.eventId && e.hash === source.hash)),
+          'include the guidance snapshot source in the manifest before approval');
+      });
+      const probe = openProbe(sandbox, budget, undefined, undefined, undefined, true);
+      try {
+        probe.store.auditStore(probe.activity);
+        assert.equal(probe.archive.events().some(e => e.ack.eventId === source.eventId), false);
+        assert.throws(() => probe.store.readMemory(probe.activity, target.recordId));
+        assert.deepEqual(probe.store.activePolicy(probe.activity), { ...clean, text: cleanText });
+      } finally { probe.close(); }
+    } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
+  });
+
   test('a complete independent policy source ACK may use the target record UUID as its eventId', async () => {
     const sandbox = createSessionSandbox(randomUUID(), randomUUID());
     try {
-      const { target, text, source, policy, policyText, retained } = seed(sandbox.root, 'ack');
+      const { target, text, source, policy, policyText, retained, mirrorCopy } = seed(sandbox.root, 'ack');
       assert.equal(source.eventId, target.recordId);
       await approvedPurge(sandbox.root, target.recordId, manifest => {
         assert.deepEqual(manifest.records.map(r => r.recordId), [target.recordId]);
@@ -177,6 +272,9 @@ if (process.argv[2] === 'seed') {
         b.store.auditStore(b.activity);
         assert.equal(b.archive.read(source).text, text);
         assert.deepEqual(b.store.readMemory(b.activity, retained.recordId), retained);
+        const { nested } = JSON.parse(b.archive.read(mirrorCopy).text);
+        assert.deepEqual(nested.source, retained.source);
+        assert.equal(nested.content, b.archive.read(retained.source).text);
         assert.deepEqual(b.store.activePolicy(b.activity), { ...policy, text: policyText });
       } finally { b.close(); }
     } finally { rmSync(sandbox.root, { recursive: true, force: true }); }

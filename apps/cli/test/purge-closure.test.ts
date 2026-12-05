@@ -63,7 +63,7 @@ test(`purge checks unrelated ${fault} integrity before ${phase}`, () => {
   } finally { store.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
 });
 
-for (const scenario of ['ambiguous-column', 'ambiguous-ack', 'ambiguous-kind']) test(`purge rejects incomplete ambiguous source identity (${scenario})`, () => {
+for (const scenario of ['ambiguous-column', 'ambiguous-ack', 'ambiguous-kind', 'mixed-equal-sources']) test(`purge rejects incomplete ambiguous source identity (${scenario})`, () => {
   const { sandbox, fixture, store, coordinator } = setup(scenario);
   try {
     assert.throws(() => store.previewPurge(coordinator, fixture.recordId, readPurgeCarriers(sandbox, store, coordinator)),
@@ -73,7 +73,7 @@ for (const scenario of ['ambiguous-column', 'ambiguous-ack', 'ambiguous-kind']) 
   } finally { store.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
 });
 
-for (const scenario of ['separate', 'shared', 'operations', 'rollback', 'discovery', 'historian', 'identity', 'bracket-text']) test(`purge closure follows keys, values and cyclic source references without deleting the independent memory (${scenario})`, () => {
+for (const scenario of ['separate', 'shared', 'operations', 'rollback', 'discovery', 'historian', 'identity', 'bracket-text', 'owned-equal-sources']) test(`purge closure follows keys, values and cyclic source references without deleting the independent memory (${scenario})`, () => {
   const { sandbox, fixture, store, coordinator } = setup(scenario);
   try {
     const preview = store.previewPurge(coordinator, fixture.recordId, readPurgeCarriers(sandbox, store, coordinator));

@@ -10,7 +10,7 @@ import { readPurgeCarriers } from '../src/purge.ts';
 import { createSandbox } from '../src/sandbox.ts';
 import { WindowsFileRoot } from '../src/windows-files.ts';
 
-function setup(writers = 1, decision = 'approved') {
+function seed(writers: number, decision: string, sourceCopy: 'text' | 'qualified') {
   const sandbox = createSandbox(), root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-purge-output-')));
   const worker = (file: string, args: string[]) => {
     const child = spawnSync(process.execPath, [file, sandbox.root, ...args], { encoding: 'utf8' });
@@ -18,15 +18,22 @@ function setup(writers = 1, decision = 'approved') {
     return JSON.parse(child.stdout.trim().split('\n').at(-1)!);
   };
   for (let i = 0; i < writers; i++) worker('apps/cli/test/support/backup-file-worker.ts', [root, decision]);
-  const fixture = worker('apps/cli/test/support/purge-worker.ts', ['project-output']);
+  const fixture = worker('apps/cli/test/support/purge-worker.ts', ['project-output', sourceCopy]);
   const store = openMaintenanceStore(sandbox), coordinator = randomUUID();
   store.beginMaintenance(coordinator); assert.equal(store.acquireMaintenance(coordinator).acquired, true);
   const carriers = readPurgeCarriers(sandbox, store, coordinator);
-  const preview = store.previewPurge(coordinator, fixture.recordId, carriers);
-  store.acknowledgePurgePresentation(coordinator, preview.token, preview.digest);
-  const commit = () => store.commitPurge(coordinator, store.receivePurgeInput(coordinator, preview.phrase), preview.token, carriers);
-  return { sandbox, root, store, coordinator, carriers, preview, commit,
+  return { sandbox, root, store, coordinator, carriers, fixture,
     close: () => { store.close(); rmSync(sandbox.root, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); } };
+}
+
+function setup(writers = 1, decision = 'approved') {
+  const f = seed(writers, decision, 'qualified');
+  try {
+    const preview = f.store.previewPurge(f.coordinator, f.fixture.recordId, f.carriers);
+    f.store.acknowledgePurgePresentation(f.coordinator, preview.token, preview.digest);
+    const commit = () => f.store.commitPurge(f.coordinator, f.store.receivePurgeInput(f.coordinator, preview.phrase), preview.token, f.carriers);
+    return { ...f, preview, commit };
+  } catch (error) { f.close(); throw error; }
 }
 
 test('the approved project file retains every writer dependency, then its resource owner removes the actual file', {
@@ -47,6 +54,20 @@ test('the approved project file retains every writer dependency, then its resour
     assert.equal(existsSync(selected.file.path), false);
     assert.equal(f.store.cleanupPurgeOutputs(f.coordinator, owner).output.status, 'complete');
     assert.equal(f.store.fence().state, 'cleaning');
+  } finally { f.close(); }
+});
+
+test('two writers with identical authorization text and an unqualified archive copy stop before deletion', {
+  skip: process.platform !== 'win32',
+}, () => {
+  const f = seed(2, 'approved', 'text');
+  try {
+    const before = f.carriers.map(c => ({ path: c.file.path, bytes: readFileSync(c.file.path) }));
+    assert.throws(() => f.store.previewPurge(f.coordinator, f.fixture.recordId, f.carriers), /purge-unqualified-source-reference/);
+    assert.equal(f.store.purgeStatus(f.coordinator), null);
+    for (const file of before) assert.deepEqual(readFileSync(file.path), file.bytes);
+    assert.equal(f.store.cancelPurge(f.coordinator).status, 'cancelled');
+    assert.equal(f.store.fence().state, 'open');
   } finally { f.close(); }
 });
 
