@@ -50,7 +50,9 @@ function policyRun(probe: Probe, policyText: string, prompt: string) {
   assert.equal(ledger.assemblies[0]!.context?.policyContentHash, policy.contentHash);
   assert.equal(ledger.assemblies[0]!.context?.policyVersion, policy.version);
   assert.deepEqual(ledger.assemblies[0]!.usedMemories, []);
-  return { policy, runId: run.runId, source, original, ledger };
+  const packet = probe.archive.append(randomUUID(), request.payload);
+  assert.equal(packet.contentHash, request.payloadHash);
+  return { policy, runId: run.runId, source, original, ledger, packet };
 }
 
 function seedRuns(root: string) {
@@ -84,6 +86,19 @@ function seedRuns(root: string) {
   } finally { a.close(); }
 }
 
+function seedCandidateReference(root: string) {
+  const { target, affected } = seedRuns(root);
+  const a = openProbe(openSandbox(root), budget, undefined, undefined, undefined, true);
+  try {
+    const note = 'File the synthetic request receipt.';
+    const source = a.archive.append(randomUUID(), note);
+    const payloadHash = affected.ledger.assemblies[0]!.payloadHash;
+    const candidate = capture(a, source, JSON.stringify({ note, citation: { payloadHash } }));
+    assert.ok(!a.archive.events().some(entry => entry.text === candidate.content));
+    return { target, candidate, note };
+  } finally { a.close(); }
+}
+
 function seedAck(root: string) {
   const sandbox = openSandbox(root), a = openProbe(sandbox, budget, undefined, undefined, undefined, true);
   const target = (() => { try { return targetMemory(a); } finally { a.close(); } })();
@@ -96,11 +111,17 @@ function seedAck(root: string) {
     assert.notEqual(mirror.locator, target.source.locator);
     const retained = capture(b, mirror, 'Independent fact supported by a separately archived observation.');
     const mirrorCopy = b.archive.append(randomUUID(), JSON.stringify({ nested: { source: mirror, content: b.archive.read(mirror).text } }));
+    const excerpt = b.store.expandSource(b.activity, { ref: mirror, offset: 0, limit: 4096 });
+    assert.equal(excerpt.text, b.archive.read(mirror).text);
+    assert.deepEqual(excerpt.ref, mirror);
+    const excerptCopy = b.archive.append(randomUUID(), JSON.stringify(excerpt));
     const text = 'Independent observation with its own complete source identity.';
-    const source = b.archive.append(target.recordId, text);
+    const source = b.archive.append(target.recordId, text, 'user');
+    const intent = b.store.transitionIntent(b.activity, null, source, { status: 'active', step: 'review' }, text);
+    assert.deepEqual(intent.goalInput, source);
     const policyText = JSON.stringify({ evidence: Object.fromEntries(Object.entries(source).reverse()) });
     const policy = b.store.activatePolicy(b.activity, binding.ownerId, policyText);
-    return { target, text, source, policyText, policy, retained, mirrorCopy };
+    return { target, text, source, policyText, policy, retained, mirrorCopy, excerpt, excerptCopy, intent };
   } finally { b.close(); }
 }
 
@@ -137,7 +158,7 @@ function seedGuidance(root: string) {
   } finally { probe.close(); }
 }
 
-const seeds = { runs: seedRuns, ack: seedAck, guidance: seedGuidance,
+const seeds = { runs: seedRuns, 'candidate-reference': seedCandidateReference, ack: seedAck, guidance: seedGuidance,
   'active-reference': (root: string) => seedPolicyReference(root, false),
   'historical-reference': (root: string) => seedPolicyReference(root, true) };
 
@@ -165,6 +186,17 @@ async function approvedPurge(root: string, recordId: string, inspect: (manifest:
   }
 }
 
+function assertPurgeRejected(root: string, recordId: string, reason: string) {
+  const result = spawnSync(process.execPath, [cliEntry, 'purge', '--sandbox', root, '--record', recordId],
+    { input: '', encoding: 'utf8', windowsHide: true, timeout: 30000 });
+  assert.equal(result.status, 0, result.stderr);
+  const observations = result.stdout.trim().split(/\r?\n/u).map(line => JSON.parse(line));
+  assert.equal(observations.some(item => item.event === 'purge-preview'), false, 'must reject before asking for approval');
+  const rejected = observations.find(item => item.event === 'purge-rejected');
+  assert.equal(rejected?.reason, reason);
+  assert.equal(rejected.cleanup, 'not-started');
+}
+
 if (process.argv[2] === 'seed') {
   const root = process.argv[3]!, kind = process.argv[4];
   assert.ok(kind && Object.hasOwn(seeds, kind));
@@ -180,6 +212,8 @@ if (process.argv[2] === 'seed') {
         const sources = manifest.carriers.filter(c => c.role === 'source').flatMap(c => c.entries.map(e => e.id));
         assert.ok(sources.includes(target.source.eventId));
         assert.ok(sources.includes(affected.source.eventId));
+        assert.ok(sources.includes(affected.packet.eventId), 'include the archived request packet');
+        assert.equal(sources.includes(independent.packet.eventId), false);
         assert.ok(sources.includes(payloadReference.eventId), 'include the source referencing the affected request payload');
         assert.equal(sources.includes(independent.payloadReference.eventId), false);
         assert.equal(sources.includes(independent.source.eventId), false);
@@ -192,6 +226,7 @@ if (process.argv[2] === 'seed') {
         assert.equal(events.includes(target.source.eventId), false);
         assert.equal(events.includes(affected.source.eventId), false);
         assert.equal(events.includes(payloadReference.eventId), false);
+        assert.equal(events.includes(affected.packet.eventId), false);
         assert.deepEqual(a.store.activePolicy(a.activity), { ...clean, text: cleanText });
       } finally { a.close(); }
       const b = openProbe(sandbox, budget, undefined, independent.source.binding, undefined, true);
@@ -209,22 +244,28 @@ if (process.argv[2] === 'seed') {
     } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
   });
 
+  test('purge rejects a candidate referencing the affected request when its source is independent', () => {
+    const sandbox = createSessionSandbox(randomUUID(), randomUUID());
+    try {
+      const { target, candidate, note } = seed(sandbox.root, 'candidate-reference');
+      assertPurgeRejected(sandbox.root, target.recordId, 'purge-request-reference-ownership-unresolved');
+      const a = openProbe(sandbox, budget, undefined, undefined, undefined, true);
+      try {
+        a.store.auditStore(a.activity);
+        assert.deepEqual(a.store.readMemory(a.activity, target.recordId), target);
+        assert.deepEqual(a.store.readMemory(a.activity, candidate.recordId), candidate);
+        assert.equal(a.archive.read(candidate.source).text, note);
+      } finally { a.close(); }
+    } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
+  });
+
   for (const kind of ['active-reference', 'historical-reference'] as const) {
     test(`purge rejects an independently published ${kind} to the affected policy`, () => {
       const sandbox = createSessionSandbox(randomUUID(), randomUUID());
       try {
         const { target, reference, active } = seed(sandbox.root, kind);
         const reason = kind === 'active-reference' ? 'purge-active-owner-policy-replacement-required' : 'purge-owner-policy-ownership-unresolved';
-        const checkRejected = () => {
-          const result = spawnSync(process.execPath, [cliEntry, 'purge', '--sandbox', sandbox.root, '--record', target.recordId],
-            { input: '', encoding: 'utf8', windowsHide: true, timeout: 30000 });
-          assert.equal(result.status, 0, result.stderr);
-          const observations = result.stdout.trim().split(/\r?\n/u).map(line => JSON.parse(line));
-          assert.equal(observations.some(item => item.event === 'purge-preview'), false, 'must reject before asking for approval');
-          const rejected = observations.find(item => item.event === 'purge-rejected');
-          assert.equal(rejected?.reason, `${reason}:${reference.version}`);
-          assert.equal(rejected.cleanup, 'not-started');
-        };
+        const checkRejected = () => assertPurgeRejected(sandbox.root, target.recordId, `${reason}:${reference.version}`);
         checkRejected();
         // A fresh preview must still encounter the same independent historical publication.
         if (kind === 'historical-reference') checkRejected();
@@ -260,17 +301,22 @@ if (process.argv[2] === 'seed') {
   test('a complete independent policy source ACK may use the target record UUID as its eventId', async () => {
     const sandbox = createSessionSandbox(randomUUID(), randomUUID());
     try {
-      const { target, text, source, policy, policyText, retained, mirrorCopy } = seed(sandbox.root, 'ack');
+      const { target, text, source, policy, policyText, retained, mirrorCopy, excerpt, excerptCopy, intent } = seed(sandbox.root, 'ack');
       assert.equal(source.eventId, target.recordId);
       await approvedPurge(sandbox.root, target.recordId, manifest => {
         assert.deepEqual(manifest.records.map(r => r.recordId), [target.recordId]);
         assert.deepEqual(manifest.ownerPolicyVersions ?? [], []);
-        assert.ok(!manifest.carriers.some(c => c.role === 'source' && c.entries.some(e => e.id === source.eventId)));
+        const selected = manifest.carriers.filter(c => c.role === 'source').flatMap(c => c.entries.map(e => e.id));
+        assert.equal(selected.includes(source.eventId), false);
+        assert.equal(selected.includes(excerptCopy.eventId), false);
       });
       const b = openProbe(sandbox, budget, undefined, source.binding, undefined, true);
       try {
         b.store.auditStore(b.activity);
         assert.equal(b.archive.read(source).text, text);
+        assert.deepEqual(b.store.recoverIntent(b.activity), intent);
+        assert.deepEqual(JSON.parse(b.archive.read(excerptCopy).text), excerpt);
+        assert.deepEqual(b.store.expandSource(b.activity, { ref: retained.source, offset: 0, limit: 4096 }), excerpt);
         assert.deepEqual(b.store.readMemory(b.activity, retained.recordId), retained);
         const { nested } = JSON.parse(b.archive.read(mirrorCopy).text);
         assert.deepEqual(nested.source, retained.source);

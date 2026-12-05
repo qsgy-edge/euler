@@ -35,7 +35,7 @@ if (process.argv[2] === 'packet') {
 } else if (process.argv[2] === 'seed') {
   const probe = openProbe(openSandbox(process.argv[3]!), undefined, undefined, undefined, undefined, true);
   try {
-    const content = `A synthetic policy purge fact ${randomUUID()}`;
+    const content = process.argv[4] === 'json-boundary' ? '":"' : `A synthetic policy purge fact ${randomUUID()}`;
     const original = JSON.stringify({ observation: `Raw synthetic source material ${randomUUID()}` });
     const source = probe.archive.append(randomUUID(), original);
     const { record } = probe.store.captureMemory(probe.activity, source, content, {
@@ -43,13 +43,13 @@ if (process.argv[2] === 'packet') {
     });
     console.log(JSON.stringify({ recordId: record.recordId, content, original, record }));
   } finally { probe.close(); }
-} else for (const kind of ['attributed', 'public-snapshot', 'ambiguous', 'source-only', 'non-roundtrip', 'request-hash'] as const) {
+} else for (const kind of ['attributed', 'public-snapshot', 'ambiguous', 'source-only', 'non-roundtrip', 'request-hash', 'json-boundary'] as const) {
   test(`privacy purge preserves owner policy authority for an ${kind} copy`, async () => {
     const sandbox = createSessionSandbox(randomUUID(), randomUUID());
     const directory = mkdtempSync(join(tmpdir(), 'euler-policy-input-'));
     const processes: ReturnType<typeof startCli>[] = [];
     try {
-      const target = run([fileURLToPath(import.meta.url), 'seed', sandbox.root]);
+      const target = run([fileURLToPath(import.meta.url), 'seed', sandbox.root, kind]);
       const activate = (name: string, text: string) => {
         const file = join(directory, name);
         writeFileSync(file, text);
@@ -67,7 +67,7 @@ if (process.argv[2] === 'packet') {
         : kind === 'ambiguous' ? 'Independent rule.\n' + target.content
         : kind === 'source-only' ? JSON.stringify({ quote: target.original, rule: 'Independent rule.' })
         : kind === 'public-snapshot' ? JSON.stringify(target.record) : JSON.stringify({ recordId: target.recordId, content: target.content });
-      activate('unrelated', 'Preserve this independent historical rule.');
+      activate('unrelated', kind === 'json-boundary' ? JSON.stringify({ mode: 'strict' }) : 'Preserve this independent historical rule.');
       const affected = activate('affected', copy);
       const packet = () => run([fileURLToPath(import.meta.url), 'packet', sandbox.root]);
       const ambiguous = ['ambiguous', 'source-only', 'non-roundtrip'].includes(kind);
@@ -109,7 +109,8 @@ if (process.argv[2] === 'packet') {
       assert.deepEqual(rows('SELECT run_id FROM request_runs WHERE redacted=1').map(r => r.run_id), [before.runId]);
       const after = packet();
       assert.ok(after.payload.includes('Keep the clean replacement active.'));
-      assert.ok(!after.payload.includes(target.recordId) && !after.payload.includes(target.content));
+      assert.ok(!after.payload.includes(target.recordId));
+      if (kind !== 'json-boundary') assert.ok(!after.payload.includes(target.content));
     } finally {
       for (const p of processes) { if (p.child.exitCode === null && p.child.signalCode === null) p.child.kill(); await p.exit; }
       rmSync(sandbox.root, { recursive: true, force: true });

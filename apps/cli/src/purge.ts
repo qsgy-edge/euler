@@ -141,12 +141,15 @@ export async function runPurge(sandbox: Sandbox, recordId?: string, scenario = '
           { ...committed, outcome: 'known-committed', error: (error as Error).message });
         else {
           const reason = (error as Error).message;
-          if (/^purge-(active-owner-policy-replacement-required|owner-policy-ownership-unresolved):\d+$/u.test(reason)) {
+          const policyConflict = /^purge-(active-owner-policy-replacement-required|owner-policy-ownership-unresolved):\d+$/u.test(reason);
+          if (policyConflict || reason === 'purge-request-reference-ownership-unresolved') {
             const cancelled = store.cancelPurge(coordinator);
             check(cancelled.status === 'cancelled', 'purge-already-committed');
-            await emit('purge-rejected', { reason, cleanup: 'not-started', next: reason.startsWith('purge-active-')
+            let next = 'An independent object cites the request. Its ownership could not be established; nothing was deleted.';
+            if (policyConflict) next = reason.startsWith('purge-active-')
               ? 'Activate a clean owner policy with policy-activate, then start a new purge.'
-              : 'This historical policy cannot be attributed to the target. No version was deleted.' });
+              : 'This historical policy cannot be attributed to the target. No version was deleted.';
+            await emit('purge-rejected', { reason, cleanup: 'not-started', next });
             lines.close(); return;
           }
           if (reason !== 'exact-live-purge-phrase-required') {
