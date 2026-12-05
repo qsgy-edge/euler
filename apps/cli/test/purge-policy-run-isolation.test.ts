@@ -86,16 +86,45 @@ function seedRuns(root: string) {
   } finally { a.close(); }
 }
 
-function seedCandidateReference(root: string) {
+function seedCandidateReference(root: string, kind: 'payload' | 'assembly' | 'packet' | 'record' = 'payload') {
   const { target, affected } = seedRuns(root);
   const a = openProbe(openSandbox(root), budget, undefined, undefined, undefined, true);
   try {
     const note = 'File the synthetic request receipt.';
-    const source = a.archive.append(randomUUID(), note);
-    const payloadHash = affected.ledger.assemblies[0]!.payloadHash;
-    const candidate = capture(a, source, JSON.stringify({ note, citation: { payloadHash } }));
+    const source = kind === 'packet' ? affected.packet : a.archive.append(randomUUID(), note);
+    const { assemblyId, payloadHash } = affected.ledger.assemblies[0]!;
+    let citation: { recordId: string } | { assemblyId: string } | { payloadHash: string } = { payloadHash };
+    if (kind === 'assembly') citation = { assemblyId };
+    if (kind === 'record') citation = { recordId: target.recordId };
+    const candidate = capture(a, source, JSON.stringify({ note, citation }));
     assert.ok(!a.archive.events().some(entry => entry.text === candidate.content));
-    return { target, candidate, note };
+    return { target, candidate, note, archive: a.archive.events(), runId: affected.runId, ledger: affected.ledger, policy: affected.policy };
+  } finally { a.close(); }
+}
+
+function seedPartialExcerpts(root: string) {
+  const sandbox = openSandbox(root), binding = bindingOf(sandbox);
+  const bindingB = { ...binding, sessionId: randomUUID(), branchId: randomUUID() };
+  createSandboxSession(sandbox, bindingB);
+  const content = `Synthetic inventory status ${randomUUID()}`;
+  const archiveExcerpt = (probe: Probe, prefix: string) => {
+    const raw = `${prefix}${content}. End of inventory.`;
+    const ref = probe.archive.append(randomUUID(), raw);
+    const range = { ref, offset: prefix.length, limit: content.length };
+    const excerpt = probe.store.expandSource(probe.activity, range);
+    assert.equal(excerpt.text, content);
+    assert.equal(excerpt.truncated, true);
+    assert.deepEqual(excerpt.ref, ref);
+    const copy = probe.archive.append(randomUUID(), JSON.stringify(excerpt));
+    return { range, raw, excerpt, copy };
+  };
+  const b = openProbe(sandbox, budget, undefined, bindingB, undefined, true);
+  const independent = (() => { try { return archiveExcerpt(b, 'B inventory: '); } finally { b.close(); } })();
+  const a = openProbe(sandbox, budget, undefined, binding, undefined, true);
+  try {
+    const affected = archiveExcerpt(a, 'From inventory A: ');
+    const target = capture(a, affected.range.ref, content);
+    return { target, affected, independent };
   } finally { a.close(); }
 }
 
@@ -158,7 +187,10 @@ function seedGuidance(root: string) {
   } finally { probe.close(); }
 }
 
-const seeds = { runs: seedRuns, 'candidate-reference': seedCandidateReference, ack: seedAck, guidance: seedGuidance,
+const seeds = { runs: seedRuns, 'candidate-reference': seedCandidateReference,
+  'record-reference': (root: string) => seedCandidateReference(root, 'record'), ack: seedAck, guidance: seedGuidance,
+  'assembly-reference': (root: string) => seedCandidateReference(root, 'assembly'),
+  'packet-reference': (root: string) => seedCandidateReference(root, 'packet'), 'partial-excerpts': seedPartialExcerpts,
   'active-reference': (root: string) => seedPolicyReference(root, false),
   'historical-reference': (root: string) => seedPolicyReference(root, true) };
 
@@ -256,6 +288,69 @@ if (process.argv[2] === 'seed') {
         assert.deepEqual(a.store.readMemory(a.activity, candidate.recordId), candidate);
         assert.equal(a.archive.read(candidate.source).text, note);
       } finally { a.close(); }
+    } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
+  });
+
+  for (const [kind, reason] of [['assembly-reference', 'purge-request-reference-ownership-unresolved'],
+    ['record-reference', 'purge-memory-source-ownership-unresolved']] as const) test(`${kind} cannot authorize erasing an independent source`, () => {
+    const sandbox = createSessionSandbox(randomUUID(), randomUUID());
+    try {
+      const { target, candidate, archive, runId, ledger } = seed(sandbox.root, kind);
+      assertPurgeRejected(sandbox.root, target.recordId, reason);
+      const a = openProbe(sandbox, budget, undefined, undefined, undefined, true);
+      try {
+        a.store.auditStore(a.activity);
+        assert.deepEqual(a.store.readMemory(a.activity, target.recordId), target);
+        assert.deepEqual(a.store.readMemory(a.activity, candidate.recordId), candidate);
+        assert.deepEqual(a.archive.events(), archive);
+        assert.deepEqual(a.store.requestStatus(a.activity, runId), ledger);
+      } finally { a.close(); }
+    } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
+  });
+
+  test('a candidate sourced from the affected request packet is previewed and purged with it', async () => {
+    const sandbox = createSessionSandbox(randomUUID(), randomUUID());
+    try {
+      const { target, candidate, policy } = seed(sandbox.root, 'packet-reference');
+      await approvedPurge(sandbox.root, target.recordId, manifest => {
+        assert.deepEqual(manifest.records.map(r => r.recordId).sort(), [target.recordId, candidate.recordId].sort());
+        assert.deepEqual(manifest.ownerPolicyVersions, [policy]);
+        assert.ok(manifest.carriers.some(c => c.role === 'source' && c.entries.some(e => e.id === candidate.source.eventId && e.hash === candidate.source.hash)));
+      });
+      const a = openProbe(sandbox, budget, undefined, undefined, undefined, true);
+      try {
+        a.store.auditStore(a.activity);
+        for (const record of [target, candidate]) {
+          assert.throws(() => a.store.readMemory(a.activity, record.recordId));
+          assert.equal(a.archive.events().some(e => e.ack.eventId === record.source.eventId), false);
+        }
+      } finally { a.close(); }
+    } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
+  });
+
+  test('matching partial expandSource text is removed only for the affected source and range', async () => {
+    const sandbox = createSessionSandbox(randomUUID(), randomUUID());
+    try {
+      const { target, affected, independent } = seed(sandbox.root, 'partial-excerpts');
+      await approvedPurge(sandbox.root, target.recordId, manifest => {
+        const entries = manifest.carriers.filter(c => c.role === 'source').flatMap(c => c.entries);
+        for (const ack of [affected.range.ref, affected.copy]) assert.ok(entries.some(e => e.id === ack.eventId && e.hash === ack.hash));
+        for (const ack of [independent.range.ref, independent.copy]) assert.equal(entries.some(e => e.id === ack.eventId), false);
+      });
+      const a = openProbe(sandbox, budget, undefined, undefined, undefined, true);
+      try {
+        a.store.auditStore(a.activity);
+        const ids = a.archive.events().map(e => e.ack.eventId);
+        assert.equal(ids.includes(affected.copy.eventId), false);
+        assert.equal(ids.includes(affected.range.ref.eventId), false);
+        assert.throws(() => a.store.readMemory(a.activity, target.recordId));
+      } finally { a.close(); }
+      const b = openProbe(sandbox, budget, undefined, independent.range.ref.binding, undefined, true);
+      try {
+        assert.equal(b.archive.read(independent.range.ref).text, independent.raw);
+        assert.deepEqual(b.store.expandSource(b.activity, independent.range), independent.excerpt);
+        assert.equal(b.archive.read(independent.copy).text, JSON.stringify(independent.excerpt));
+      } finally { b.close(); }
     } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
   });
 

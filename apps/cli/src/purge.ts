@@ -142,10 +142,10 @@ export async function runPurge(sandbox: Sandbox, recordId?: string, scenario = '
         else {
           const reason = (error as Error).message;
           const policyConflict = /^purge-(active-owner-policy-replacement-required|owner-policy-ownership-unresolved):\d+$/u.test(reason);
-          if (policyConflict || reason === 'purge-request-reference-ownership-unresolved') {
+          if (policyConflict || reason === 'purge-request-reference-ownership-unresolved' || reason === 'purge-memory-source-ownership-unresolved') {
             const cancelled = store.cancelPurge(coordinator);
             check(cancelled.status === 'cancelled', 'purge-already-committed');
-            let next = 'An independent object cites the request. Its ownership could not be established; nothing was deleted.';
+            let next = 'The reference does not establish ownership of its source. Nothing was deleted.';
             if (policyConflict) next = reason.startsWith('purge-active-')
               ? 'Activate a clean owner policy with policy-activate, then start a new purge.'
               : 'This historical policy cannot be attributed to the target. No version was deleted.';

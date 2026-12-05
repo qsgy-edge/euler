@@ -126,7 +126,7 @@ export interface PurgePresentation {
 }
 export interface PurgePlan {
   manifest: PurgeManifest; selected: Map<string, Row[]>; detachBatches: Row[]; tokens: Set<string>; qualifiedSources: Map<string, SourceAck[]>; digest: string;
-  policyCopyMarkers: string[]; policyRecordIds: string[]; policySources: Map<string, SourceAck[]>; requestDigests: Set<string>;
+  policyCopyMarkers: string[]; policyRecordIds: string[]; evidence: ArchiveEvidence; affectedRequests: RequestReferences;
 }
 
 function resolveQualifiedSource(value: unknown, sources: SourceAck[]): SourceAck | undefined {
@@ -152,6 +152,33 @@ function resolveQualifiedSource(value: unknown, sources: SourceAck[]): SourceAck
 
 /** Structured equality, including object keys and nested serialized payloads. */
 export function purgeValues(value: unknown, qualifiedSources = new Map<string, SourceAck[]>()): string[] {
+  return dependencyValues(value, qualifiedSources);
+}
+
+interface ArchiveEvidence { sources: Map<string, SourceAck[]>; bodies: Map<string, string> }
+
+// A verified projection points to one source. Its projected bytes and digest
+// do not identify other owners, even if they match a different revision exactly.
+function projectionFields(obj: Record<string, unknown>, evidence: ArchiveEvidence) {
+  const fields = new Set<string>(), locators = new Set<string>();
+  const source = exactSource(obj.source, evidence.sources);
+  if (source && typeof obj.content === 'string' && sha256(obj.content) === source.contentHash) {
+    locators.add(source.locator); fields.add('source'); fields.add('content');
+  }
+  const ref = exactSource(obj.ref, evidence.sources);
+  const raw = ref && evidence.bodies.get(ref.locator);
+  if (ref && typeof raw === 'string' && typeof obj.offset === 'number' && typeof obj.end === 'number' && typeof obj.text === 'string') {
+    const points = Array.from(raw);
+    if (Number.isSafeInteger(obj.offset) && Number.isSafeInteger(obj.end) && obj.offset >= 0 && obj.end >= obj.offset
+      && obj.end <= points.length && obj.total === points.length && obj.truncated === (obj.offset > 0 || obj.end < points.length)
+      && obj.text === points.slice(obj.offset, obj.end).join('') && obj.excerptHash === sha256(obj.text)) {
+      locators.add(ref.locator); fields.add('ref'); fields.add('text'); fields.add('excerptHash');
+    }
+  }
+  return { fields, locators };
+}
+
+function dependencyValues(value: unknown, qualifiedSources: Map<string, SourceAck[]>, evidence?: ArchiveEvidence): string[] {
   const values = new Set<string>(), seen = new Set<object>(), pending: unknown[] = [value];
   while (pending.length) {
     const next = pending.pop();
@@ -174,6 +201,8 @@ export function purgeValues(value: unknown, qualifiedSources = new Map<string, S
     } else if (next && typeof next === 'object' && !seen.has(next)) {
       seen.add(next);
       const objectValue = next as Record<string, unknown>;
+      const projection = evidence && projectionFields(objectValue, evidence);
+      for (const locator of projection?.locators ?? []) values.add(locator);
       const rulesText = objectValue.kind === 'agents' && objectValue.scope && typeof objectValue.text === 'string' ? objectValue.text
         : objectValue.kind === 'file-presentation' && typeof objectValue.path === 'string' && /(?:^|[\\/])agents\.md$/iu.test(objectValue.path) ? objectValue.content
         : (objectValue.name === 'file.write' || objectValue.name === 'file_write') && typeof objectValue.arguments === 'object'
@@ -181,6 +210,7 @@ export function purgeValues(value: unknown, qualifiedSources = new Map<string, S
           ? (objectValue.arguments as Record<string, unknown>).content : null;
       if (typeof rulesText === 'string') for (const line of rulesText.split(/\r?\n/u)) if (line.trim()) values.add('published-rule:' + sha256(line));
       for (const [key, child] of Object.entries(next)) {
+        if (projection?.fields.has(key)) continue;
         const object = next as Record<string, unknown>, sources = typeof child === 'string' ? qualifiedSources.get(child) : undefined;
         const intentKey = key === 'input_event_id' || key === 'goal_input_event_id';
         const source = !sources ? undefined : intentKey && typeof object.snapshot === 'string'
@@ -240,9 +270,9 @@ function exactSource(value: unknown, knownSources: Map<string, SourceAck[]>) {
   return resolveQualifiedSource(ack, knownSources.get(ack.eventId) ?? []);
 }
 
-function policyTextValues(body: unknown, knownSources: Map<string, SourceAck[]>, sourceBodies?: Map<string, string>) {
+function copyReferences(body: unknown, knownSources: Map<string, SourceAck[]>, evidence?: ArchiveEvidence, collectSubtrees = false) {
   const texts: string[] = [], literals = new Set<string>(), seenStrings = new Set<string>(), pending: unknown[] = [body];
-  const policyRefs = new Set<string>(), payloadRefs = new Set<string>();
+  const policyRefs = new Set<string>(), payloadRefs = new Set<string>(), assemblyRefs = new Set<string>(), subtrees = new Set<string>();
   while (pending.length) {
     const value = pending.pop();
     if (typeof value === 'string') {
@@ -267,31 +297,32 @@ function policyTextValues(body: unknown, knownSources: Map<string, SourceAck[]>,
       if (identity) policyRefs.add(identity);
       if (typeof obj.payloadHash === 'string') payloadRefs.add(obj.payloadHash);
       if (typeof obj.payload_hash === 'string') payloadRefs.add(obj.payload_hash);
-      const source = sourceBodies && exactSource(obj.source, knownSources);
-      const ref = sourceBodies && exactSource(obj.ref, knownSources);
-      const raw = ref && sourceBodies!.get(ref.locator);
-      let verifiedExcerpt = false;
-      if (typeof raw === 'string' && typeof obj.offset === 'number' && typeof obj.end === 'number' && typeof obj.text === 'string') {
-        const points = Array.from(raw);
-        verifiedExcerpt = Number.isSafeInteger(obj.offset) && Number.isSafeInteger(obj.end) && obj.offset >= 0
-          && obj.end >= obj.offset && obj.end <= points.length && obj.total === points.length
-          && obj.truncated === (obj.offset > 0 || obj.end < points.length) && obj.text === points.slice(obj.offset, obj.end).join('')
-          && obj.excerptHash === sha256(obj.text);
-      }
+      if (typeof obj.assemblyId === 'string') assemblyRefs.add(obj.assemblyId);
+      if (typeof obj.assembly_id === 'string') assemblyRefs.add(obj.assembly_id);
+      if (collectSubtrees) subtrees.add(canonicalObject(value));
+      const projection = evidence && projectionFields(obj, evidence);
       for (const [key, child] of Object.entries(value)) {
         texts.push(key); literals.add(key);
-        if (verifiedExcerpt && (key === 'text' || key === 'excerptHash')) continue;
-        if (key === 'content' && source && typeof child === 'string' && sha256(child) === source.contentHash) continue;
+        if (projection?.fields.has(key)) continue;
         pending.push(child);
       }
     }
   }
-  return { texts, literals: [...literals], policyRefs, payloadRefs };
+  return { texts, literals: [...literals], policyRefs, payloadRefs, assemblyRefs, subtrees };
 }
 
-function policyContainsCopy(values: ReturnType<typeof policyTextValues>, ids: string[], markers: string[]) {
+function canonicalObject(value: unknown): string {
+  return JSON.stringify(value, (_key, node) => node && typeof node === 'object' && !Array.isArray(node)
+    ? Object.fromEntries(Object.keys(node).sort().map(key => [key, node[key]])) : node);
+}
+
+function policyContainsCopy(values: ReturnType<typeof copyReferences>, ids: string[], markers: string[]) {
   return values.texts.some(value => ids.some(id => value.includes(id)) || markers.some(marker => value.includes(marker)))
-    || values.literals.some(value => markers.includes(value));
+    || values.literals.some(value => markers.includes(value))
+    || markers.some(marker => {
+      if (!/^\s*[\[{]/u.test(marker)) return false;
+      try { return values.subtrees.has(canonicalObject(JSON.parse(marker))); } catch { return false; }
+    });
 }
 
 // A policy is independently published. Only a whole, identifiable memory copy can
@@ -311,6 +342,79 @@ function isTargetPolicyCopy(body: string, revisions: Row[], snapshots: Set<strin
   return Object.keys(copy).every(key => ['recordId', 'content', 'revisionId', 'contentHash'].includes(key))
     && revisions.some(r => r.record_id === copy.recordId && r.content === copy.content && (copy.revisionId === undefined || copy.revisionId === r.revision_id)
       && (copy.contentHash === undefined || copy.contentHash === r.content_hash));
+}
+
+interface RequestReferences { payloadRefs: Set<string>; assemblyRefs: Set<string> }
+
+function intersects(left: Set<string>, right: Set<string>): boolean {
+  for (const value of left) if (right.has(value)) return true;
+  return false;
+}
+
+function citesRequest(refs: RequestReferences, requests: RequestReferences): boolean {
+  return intersects(refs.payloadRefs, requests.payloadRefs) || intersects(refs.assemblyRefs, requests.assemblyRefs);
+}
+
+// Discovery may reach a revision through its citation and then reach the
+// revision's source. That round trip is not independent authority to delete it.
+// Start proof at the requested record and only follow production edges:
+// original source -> memory/policy/request -> actual, unambiguous packet bytes.
+function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected: Map<string, Row[]>,
+  assembliesByDigest: Map<string, Row[]>, evidence: ArchiveEvidence): Set<string> {
+  const revisions = rows.get('memory_revisions')!;
+  const locators = new Set<string>(), recordIds = new Set<SQLInputValue>([recordId]);
+  const attempts = new Map(rows.get('request_attempts')!.map(row => [row.attempt_id, row.assembly_id]));
+  const packets = new Map<string, string[]>();
+  for (const [locator, body] of evidence.bodies) {
+    const hash = sha256(body);
+    if (!assembliesByDigest.has(hash)) continue;
+    const list = packets.get(hash) ?? []; list.push(locator); packets.set(hash, list);
+  }
+  const attributed = (ack: unknown) => {
+    const source = exactSource(ack, evidence.sources);
+    return source !== undefined && locators.has(source.locator);
+  };
+  let size: number;
+  do {
+    size = locators.size + recordIds.size;
+    for (const row of revisions) if (locators.has(String(row.source_locator))) recordIds.add(row.record_id!);
+    const members = rows.get('conflict_members')!;
+    const sets = new Set(members.filter(member => recordIds.has(member.record_id!)).map(member => member.conflict_set_id));
+    for (const member of members) if (sets.has(member.conflict_set_id)) recordIds.add(member.record_id!);
+    const ownedRevisions = revisions.filter(row => recordIds.has(row.record_id!));
+    for (const row of ownedRevisions) locators.add(String(row.source_locator));
+    const revisionIds = new Set(ownedRevisions.map(row => row.revision_id));
+    const snapshots = new Set<string>();
+    for (const row of rows.get('memory_events')!) for (const snapshot of [row.before_snapshot, row.after_snapshot]) {
+      if (typeof snapshot === 'string' && revisionIds.has(JSON.parse(snapshot).revisionId)) snapshots.add(snapshot);
+    }
+    const policies = new Map((selected.get('owner_policies') ?? []).filter(row => isTargetPolicyCopy(String(row.body), ownedRevisions, snapshots))
+      .map(row => [row.version, row.content_hash]));
+    const ownedIntents = new Set(rows.get('intent_events')!.filter(row => {
+      const intent = JSON.parse(String(row.snapshot));
+      return attributed(intent.input) || attributed(intent.goalInput);
+    }).map(row => row.event_id));
+    const producedBy = new Set<SQLInputValue>();
+    for (const [hash, assemblies] of assembliesByDigest) {
+      for (const row of assemblies) {
+        const context = row.context && JSON.parse(String(row.context));
+        const sources: unknown[] = JSON.parse(String(row.sources));
+        const memories: { revisionId: string }[] = JSON.parse(String(row.used_memories));
+        if ((context && policies.has(context.policyVersion) && policies.get(context.policyVersion) === context.policyContentHash)
+          || sources.some(attributed) || memories.some(use => revisionIds.has(use.revisionId)) || ownedIntents.has(row.intent_event_id))
+          producedBy.add(row.assembly_id!);
+      }
+      if (assemblies.every(row => producedBy.has(row.assembly_id!)))
+        for (const locator of packets.get(hash) ?? []) locators.add(locator);
+    }
+    for (const row of rows.get('request_events')!) if (row.kind === 'agent/event@v1' && typeof row.payload === 'string') {
+      const event = JSON.parse(row.payload).event;
+      if (event?.kind !== 'response' || !producedBy.has(attempts.get(event.attemptId)!)) continue;
+      const output = exactSource(event.source, evidence.sources);
+      if (output) locators.add(output.locator);
+    }
+  } while (size !== locators.size + recordIds.size);
+  return locators;
 }
 
 const schemaColumns = new Map<string, Map<string, string>>();
@@ -367,7 +471,8 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
       qualifiedSources.set(row[column] as string, allSources.get(row[column] as string)!);
   }
   const policies = rows.get('owner_policies')!;
-  const policyTexts = new Map(policies.map(row => [row, policyTextValues(String(row.body), allSources)]));
+  const evidence = { sources: allSources, bodies: sourceBodies };
+  const policyTexts = new Map(policies.map(row => [row, copyReferences(String(row.body), allSources, evidence, true)]));
   const activePolicy = policies.at(-1); // version is the INTEGER PRIMARY KEY; rows are in rowid order.
   let policyCopyMarkers: string[] = [], policyRecordIds: string[] = [];
   const historicalPolicies = new Map<number, string>(), removedPolicyRefs = new Set<string>();
@@ -378,11 +483,10 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     list.push(row); assembliesByDigest.set(row.payload_hash, list);
   }
   const entryRefs = carriers.map(carrier => carrier.entries.map(entry => {
-    const refs = policyTextValues(entry.content ?? entry.value, allSources);
+    const refs = copyReferences(entry.content ?? entry.value, allSources, evidence);
     if (entry.content !== undefined) refs.payloadRefs.add(sha256(entry.content));
     return refs;
   }));
-  const intersects = (left: Set<string>, right: Set<string>) => [...left].some(value => right.has(value));
   const selectedRows = new Set<string>(), selectedEntries = new Set<string>();
   const rowValues = new Map<Row, string[]>();
   for (const [table, tableRows] of rows) for (const row of tableRows) {
@@ -392,11 +496,11 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
         || table === 'pending_operations' && column === 'result')) {
       try { JSON.parse(value); } catch { throw new Error('purge-unsupported-structured-copy'); }
     }
-    rowValues.set(row, purgeValues(table === 'owner_policies' ? row.body : row, qualifiedSources));
+    rowValues.set(row, dependencyValues(table === 'owner_policies' ? row.body : row, qualifiedSources, evidence));
   }
   const entryValues = carriers.map(carrier => carrier.entries.map(entry => [
-    ...purgeValues(entry.value, qualifiedSources),
-    ...entry.content === undefined ? [] : purgeValues(entry.content).map(value => sha256(value)),
+    ...dependencyValues(entry.value, qualifiedSources, evidence),
+    ...entry.content === undefined ? [] : dependencyValues(entry.content, qualifiedSources, evidence).map(value => sha256(value)),
   ]));
   let changed = true;
   while (changed) {
@@ -527,16 +631,20 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
   // A surviving SQLite object can reference an erased input without owning
   // that input (e.g. an independent memory citing a request by digest).
   // Do not extend this deletion through the object's independently owned sources.
-  const requestDigests = new Set([...erasedInputDigests, ...mixedRequests]);
-  const targetSources = new Set(rows.get('memory_revisions')!.filter(row => row.record_id === recordId).map(row => row.source_locator));
-  if (requestDigests.size) for (const table of PURGE_DATABASE_INVENTORY.content) {
-    for (const row of rows.get(table)!) {
-      // Exact archived citation bytes can select the citing revision by content
-      // hash. That match alone must not authorize erasing its separate source.
-      if (table === 'memory_revisions' && row.record_id !== recordId && !targetSources.has(row.source_locator))
-        check(!intersects(policyTextValues(row.content, allSources).payloadRefs, requestDigests), 'purge-request-reference-ownership-unresolved');
-      if (selectedRows.has(`${table}/${row._rowid}`)) continue;
-      check(!intersects(policyTextValues(row, allSources).payloadRefs, requestDigests), 'purge-request-reference-ownership-unresolved');
+  const affectedRequests: RequestReferences = { payloadRefs: new Set([...erasedInputDigests, ...mixedRequests]),
+    assemblyRefs: new Set((selected.get('request_assemblies') ?? []).map(row => String(row.assembly_id))) };
+  const secondary = (selected.get('memory_revisions') ?? []).filter(row => row.record_id !== recordId);
+  if (secondary.length) {
+    const authorized = authorizedSources(recordId, rows, selected, assembliesByDigest, evidence);
+    for (const row of secondary) if (!authorized.has(String(row.source_locator))) {
+      const cites = citesRequest(copyReferences(row.content, allSources, evidence), affectedRequests);
+      throw new Error(cites ? 'purge-request-reference-ownership-unresolved' : 'purge-memory-source-ownership-unresolved');
+    }
+  }
+  if (affectedRequests.payloadRefs.size || affectedRequests.assemblyRefs.size) {
+    for (const table of PURGE_DATABASE_INVENTORY.content) for (const row of rows.get(table)!) {
+      if (!selectedRows.has(`${table}/${row._rowid}`))
+        check(!citesRequest(copyReferences(row, allSources, evidence), affectedRequests), 'purge-request-reference-ownership-unresolved');
     }
   }
   const mixedDigests = new Set<string>();
@@ -545,7 +653,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
   }
   if (mixedDigests.size) for (const [ci, carrier] of carriers.entries()) for (const [ei, entry] of carrier.entries.entries()) {
     if (selectedEntries.has(`${ci}/${ei}`)) continue;
-    const refs = policyTextValues(entry.content ?? entry.value, allSources, sourceBodies);
+    const refs = entryRefs[ci]![ei]!;
     check(!refs.literals.some(text => mixedDigests.has(text) || (!(entry.source && text === entry.content) && mixedDigests.has(sha256(text)))),
       'purge-unqualified-source-reference');
   }
@@ -588,7 +696,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
       'Source, Host carriers, backups and SQLite physical cleanup remain incomplete until their owners finish cleanup.',
       'Normal runtime admission, recovery, derivation and model dispatch remain closed while cleanup is incomplete.'],
   };
-  return { manifest, selected, detachBatches, tokens, qualifiedSources, policyCopyMarkers, policyRecordIds, policySources: allSources, requestDigests, digest: sha256(JSON.stringify(manifest)) };
+  return { manifest, selected, detachBatches, tokens, qualifiedSources, policyCopyMarkers, policyRecordIds, evidence, affectedRequests, digest: sha256(JSON.stringify(manifest)) };
 }
 
 function safeOwnerReceipt(row: Row): boolean {
@@ -671,11 +779,11 @@ export function applyLogicalPurge(db: DatabaseSync, plan: PurgePlan): void {
   for (const table of PURGE_DATABASE_INVENTORY.content) {
     for (const row of db.prepare(`SELECT * FROM ${table}`).all()) {
       if (table === 'memory_events' && row.record_id === null) continue;
-      if (plan.requestDigests.size) check(![...policyTextValues(row, plan.policySources).payloadRefs].some(hash => plan.requestDigests.has(hash)),
-        'purge-database-postcondition-failed');
-      const values = purgeValues(row, plan.qualifiedSources);
+      if (plan.affectedRequests.payloadRefs.size || plan.affectedRequests.assemblyRefs.size)
+        check(!citesRequest(copyReferences(row, plan.evidence.sources, plan.evidence), plan.affectedRequests), 'purge-database-postcondition-failed');
+      const values = dependencyValues(row, plan.qualifiedSources, plan.evidence);
       check(!values.some(value => plan.tokens.has(value)), 'purge-database-postcondition-failed');
-      if (table === 'owner_policies') check(!policyContainsCopy(policyTextValues(String(row.body), plan.policySources),
+      if (table === 'owner_policies') check(!policyContainsCopy(copyReferences(String(row.body), plan.evidence.sources, plan.evidence, true),
         plan.policyRecordIds, plan.policyCopyMarkers), 'purge-database-postcondition-failed');
     }
   }
