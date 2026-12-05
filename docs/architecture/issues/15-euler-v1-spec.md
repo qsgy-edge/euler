@@ -294,6 +294,8 @@ Continuation、fence/activity、intent、Info/outbox 的敏感关联全部进清
 
 Owner 确认发布到已绑定项目根 AGENTS.md 的持续规则由项目管理，普通记忆或 forget 不改该文件。隐私 purge 的预览和批准范围只包括能归属于目标记忆的已发布规则；保留同文件的独立规则。规则位置、来源关系或文件身份不能核实时停止，不得以整文件删除代替。
 
+独立发布的 store owner policy 按版本处理：当前版本与目标冲突时，在逻辑提交前拒绝清除，由 owner 显式启用干净替代版本后重新预览；不得自动改写、停用或退回旧版。只将能精确归属于目标的历史版本整版列入 manifest，展示 store、owner、版本、正文摘要及整版删除后果；取得本次批准后才清除受控副本和关联引用。归属不明不删、不签完成，其他版本及未登记为受控载体的发布输入文件不随之删除。
+
 Purge 前已签 owner operation receipt 仅在原本已是不可反查假名 subjectRef/revision、无正文/locator/原 hash 时保留且不改写；否则删整行及对应展示。清除完成后的其他保留物仅 content-free envelope/seq/attempt 状态与不可反查 purge marker，受影响 stream 明示不可完整复算。旧 preview/detail 只能 redacted，外部 remote/备份列为不可控残留；不声称 SSD/文件系统取证级擦除。
 
 清除结果由维护 Host 持久呈现；不为补模型摘要向已退出 session 重投已清除目标。新 runtime 读取 completion/fence 与当前合格来源建立新 window，旧 source 已清除则报缺，必要状态无敏感内容。普通 correction/forget/restore/rollback 的两面投递义务不变，见 14。

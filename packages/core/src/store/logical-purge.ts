@@ -11,10 +11,10 @@ import { parseCorrectionCommand } from '../context/memory-correction.ts';
 
 // Implemented database carriers participating in logical purge.
 export const PURGE_DATABASE_INVENTORY = {
-  control: ['owner_policies', 'intent_tasks', 'schema_meta', 'owner_fences', 'maintenance_residuals', 'owner_activities', 'sessions', 'projects',
+  control: ['intent_tasks', 'schema_meta', 'owner_fences', 'maintenance_residuals', 'owner_activities', 'sessions', 'projects',
     'project_resources', 'workspaces', 'workspace_projects', 'memory_scopes', 'source_projection_health',
     'store_recovery_events', 'store_recovered_owners', 'execution_streams', 'execution_events'],
-  content: ['project_rule_publications', 'session_project_bindings', 'intent_events', 'intent_heads', 'memory_discovery_grants', 'memory_discovery_projects',
+  content: ['owner_policies', 'project_rule_publications', 'session_project_bindings', 'intent_events', 'intent_heads', 'memory_discovery_grants', 'memory_discovery_projects',
     'memory_discovery_targets', 'source_query_receipts', 'memory_records', 'memory_revisions', 'memory_applicability',
     'capture_scope_sources', 'capture_scope_resolutions', 'capture_jobs', 'compartments', 'capture_work', 'provenance_refs', 'memory_heads', 'memory_events',
     'host_presentations', 'presentation_targets', 'pending_operations', 'host_operation_delivery', 'activation_batches',
@@ -59,6 +59,7 @@ export interface PurgeManifest {
   database: { table: string; count: number; rows: { rowid: number; hash: string; action: 'delete' | 'redact-ledger' | 'detach-batch' }[] }[];
   inventory: { tables: string[]; sources: BoundSource[]; carriers: { role: PurgeCarrier['role']; file: BoundFile; hash: string; bytes: number }[] };
   carriers: PurgeCarrierSelection[]; backups: SnapshotCleanupManifest[];
+  ownerPolicyVersions?: { ownerId: string; storeId: string; version: number; contentHash: string }[];
   residuals: string[]; consequences: string[];
 }
 export interface PurgeInput { readonly id: string }
@@ -125,6 +126,7 @@ export interface PurgePresentation {
 }
 export interface PurgePlan {
   manifest: PurgeManifest; selected: Map<string, Row[]>; detachBatches: Row[]; tokens: Set<string>; qualifiedSources: Map<string, SourceAck[]>; digest: string;
+  policyCopyMarkers: string[];
 }
 
 function resolveQualifiedSource(value: unknown, sources: SourceAck[]): SourceAck | undefined {
@@ -215,6 +217,22 @@ function sourceValues(value: unknown, qualifiedSources: Map<string, SourceAck[]>
   return [...result];
 }
 
+// A policy is independently published. Only a whole, identifiable memory copy can
+// enter the approved deletion manifest; a shared phrase is not ownership evidence.
+function isTargetPolicyCopy(body: string, recordId: string, revisions: Row[], snapshots: Set<string>): boolean {
+  let value: unknown;
+  try { value = JSON.parse(body); } catch { return false; }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const copy = value as Record<string, unknown>;
+  // Reject ambiguous encodings (notably duplicate keys discarded by JSON.parse).
+  const compact = body.replace(/"(?:\\.|[^"\\])*"|\s+/gu, token => token.startsWith('"') ? token : '');
+  if (copy.recordId !== recordId || compact !== JSON.stringify(copy)) return false;
+  if (copy.schema === 'memory-record@1' && snapshots.has(JSON.stringify(copy))) return true;
+  return Object.keys(copy).every(key => ['recordId', 'content', 'revisionId', 'contentHash'].includes(key))
+    && revisions.some(r => r.content === copy.content && (copy.revisionId === undefined || copy.revisionId === r.revision_id)
+      && (copy.contentHash === undefined || copy.contentHash === r.content_hash));
+}
+
 const schemaColumns = new Map<string, Map<string, string>>();
 function assertPurgeSchema(db: DatabaseSync, ddl: string, tables: string[]): void {
   let expected = schemaColumns.get(ddl);
@@ -257,6 +275,14 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     for (const row of tableRows) if (typeof row[column] === 'string' && allSources.has(row[column] as string))
       qualifiedSources.set(row[column] as string, allSources.get(row[column] as string)!);
   }
+  const policies = rows.get('owner_policies')!;
+  const activePolicy = policies.at(-1); // version is the INTEGER PRIMARY KEY; rows are in rowid order.
+  const revisions = rows.get('memory_revisions')!.filter(row => row.record_id === recordId);
+  const policyCopyMarkers = [recordId, ...new Set(revisions.map(row => String(row.content)).filter(Boolean))];
+  const snapshots = new Set<string>();
+  for (const event of rows.get('memory_events')!) if (event.record_id === recordId) {
+    for (const snapshot of [event.before_snapshot, event.after_snapshot]) if (typeof snapshot === 'string') snapshots.add(snapshot);
+  }
   const selectedRows = new Set<string>(), selectedEntries = new Set<string>();
   const rowValues = new Map<Row, string[]>();
   for (const [table, tableRows] of rows) for (const row of tableRows) {
@@ -266,7 +292,15 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
         || table === 'pending_operations' && column === 'result')) {
       try { JSON.parse(value); } catch { throw new Error('purge-unsupported-structured-copy'); }
     }
-    rowValues.set(row, purgeValues(row, qualifiedSources));
+    if (table === 'owner_policies') {
+      const body = String(row.body);
+      const values = purgeValues(body, qualifiedSources);
+      // Finding the complete target text inside free text can block completion;
+      // only isTargetPolicyCopy can authorize selecting a historical version.
+      if (values.some(value => policyCopyMarkers.some(marker => value.includes(marker)))) values.push(recordId);
+      values.push(String(row.content_hash));
+      rowValues.set(row, values);
+    } else rowValues.set(row, purgeValues(row, qualifiedSources));
   }
   const entryValues = carriers.map(carrier => carrier.entries.map(entry => [
     ...purgeValues(entry.value, qualifiedSources),
@@ -275,6 +309,8 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
   let changed = true;
   while (changed) {
     changed = false;
+    if (activePolicy && rowValues.get(activePolicy)!.some(v => tokens.has(v)))
+      throw new Error('purge-active-owner-policy-replacement-required:' + activePolicy.version);
     for (const [table, tableRows] of rows) for (const row of tableRows) {
       const key = `${table}/${row._rowid}`;
       const matches = rowValues.get(row)!.filter(value => tokens.has(value));
@@ -284,6 +320,10 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
       // A frozen Info batch is a presentation container, not a dependency of its other memories.
       if (table === 'memory_events' && row.record_id !== null && matches.every(value => value === row.batch_id)) continue;
       if (table === 'memory_events' && row.record_id === null) continue;
+      if (table === 'owner_policies') {
+        check(row !== activePolicy, 'purge-active-owner-policy-replacement-required:' + row.version);
+        check(isTargetPolicyCopy(String(row.body), recordId, revisions, snapshots), 'purge-owner-policy-ownership-unresolved:' + row.version);
+      }
       selectedRows.add(key); (selected.get(table) ?? selected.set(table, []).get(table)!).push(row); changed = true;
       for (const column of identities[table] ?? []) if (typeof row[column] === 'string') tokens.add(row[column] as string);
       for (const [column, value] of Object.entries(row)) {
@@ -322,9 +362,11 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
   // Counting receipts can omit attempt and run identities. Match those
   // receipts only when the frozen request actually depended on erased input.
   const erasedInputDigests = new Set<string>();
+  const erasedPolicyHashes = new Set((selected.get('owner_policies') ?? []).map(row => row.content_hash));
   for (const row of selected.get('request_assemblies') ?? []) {
     if (typeof row.payload_hash === 'string'
-      && purgeValues([row.sources, row.used_memories, row.intent_event_id], qualifiedSources).some(value => tokens.has(value)))
+      && (purgeValues([row.sources, row.used_memories, row.intent_event_id], qualifiedSources).some(value => tokens.has(value))
+        || typeof row.context === 'string' && erasedPolicyHashes.has(JSON.parse(row.context)?.policyContentHash)))
       erasedInputDigests.add(row.payload_hash);
   }
   for (const [ci, carrier] of carriers.entries()) {
@@ -364,12 +406,16 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     schema: 'purge-manifest@1', recordId, records, database,
     inventory: { tables, sources, carriers: carriers.map(({ role, file, hash, bytes }) => ({ role, file, hash, bytes })) },
     carriers: selectedCarriers, backups,
+    ...(erasedPolicyHashes.size ? { ownerPolicyVersions: selected.get('owner_policies')!.map(row => ({
+      ownerId: String(row.owner_id), storeId: String(row.store_id), version: Number(row.version), contentHash: String(row.content_hash),
+    })) } : {}),
     residuals: ['Copies explicitly exported outside the registered local carriers, including remote repositories and external backups.'],
     consequences: ['The listed database contents and references will be irreversibly removed.',
+      ...(erasedPolicyHashes.size ? ['The listed historical owner policy versions will be deleted in full; the active policy and policy input files will not be changed.'] : []),
       'Source, Host carriers, backups and SQLite physical cleanup remain incomplete until their owners finish cleanup.',
       'Normal runtime admission, recovery, derivation and model dispatch remain closed while cleanup is incomplete.'],
   };
-  return { manifest, selected, detachBatches, tokens, qualifiedSources, digest: sha256(JSON.stringify(manifest)) };
+  return { manifest, selected, detachBatches, tokens, qualifiedSources, policyCopyMarkers, digest: sha256(JSON.stringify(manifest)) };
 }
 
 function safeOwnerReceipt(row: Row): boolean {
@@ -452,7 +498,10 @@ export function applyLogicalPurge(db: DatabaseSync, plan: PurgePlan): void {
   for (const table of PURGE_DATABASE_INVENTORY.content) {
     for (const row of db.prepare(`SELECT * FROM ${table}`).all()) {
       if (table === 'memory_events' && row.record_id === null) continue;
-      check(!purgeValues(row, plan.qualifiedSources).some(value => plan.tokens.has(value)), 'purge-database-postcondition-failed');
+      const values = purgeValues(row, plan.qualifiedSources);
+      check(!values.some(value => plan.tokens.has(value)), 'purge-database-postcondition-failed');
+      if (table === 'owner_policies') check(!purgeValues(row.body, plan.qualifiedSources)
+        .some(value => plan.policyCopyMarkers.some(marker => value.includes(marker))), 'purge-database-postcondition-failed');
     }
   }
 }
