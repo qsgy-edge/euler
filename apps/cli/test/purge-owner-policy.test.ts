@@ -36,7 +36,9 @@ if (process.argv[2] === 'packet') {
   const probe = openProbe(openSandbox(process.argv[3]!), undefined, undefined, undefined, undefined, true);
   try {
     const content = process.argv[4] === 'json-boundary' ? '":"' : `A synthetic policy purge fact ${randomUUID()}`;
-    const original = JSON.stringify({ observation: `Raw synthetic source material ${randomUUID()}` });
+    const observation = JSON.stringify(`Raw synthetic source material ${randomUUID()}`);
+    const original = process.argv[4] === 'overwritten-source-object'
+      ? `{"observation":"First count","observation":${observation}}` : `{"observation":${observation}}`;
     const source = probe.archive.append(randomUUID(), original);
     const { record } = probe.store.captureMemory(probe.activity, source, content, {
       type: 'fact', scope: { kind: 'session', id: probe.binding.sessionId, resolved: false }, appliesTo: [],

@@ -8,6 +8,7 @@ import type { ControlledFile } from '../context/file-contract.ts';
 import type { SnapshotCleanupManifest } from './snapshots.ts';
 import { parseAnalysisArtifact } from '../context/analysis-artifacts.ts';
 import { parseCorrectionCommand } from '../context/memory-correction.ts';
+import { inspectPurgeJson, type PurgeJsonNode } from './purge-json.ts';
 
 // Implemented database carriers participating in logical purge.
 export const PURGE_DATABASE_INVENTORY = {
@@ -188,7 +189,15 @@ function dependencyValues(value: unknown, qualifiedSources: Map<string, SourceAc
       if (/^\s*[\[{"]/u.test(next)) {
         try {
           const parsed = JSON.parse(next); pending.push(parsed);
-          if (compactPolicyJson(next) !== JSON.stringify(parsed)) pending.push(...overwrittenMembers(next));
+          if (parsed && typeof parsed === 'object' && compactPolicyJson(next) !== JSON.stringify(parsed)) {
+            const nodes = [inspectPurgeJson(next)];
+            while (nodes.length) {
+              const node = nodes.pop()!;
+              if (!node.uniqueKeys) for (const [key, child] of node.members!) {
+                pending.push(key, child.value); nodes.push(child);
+              }
+            }
+          }
         } catch { /* Free text may start with a bracket; canonical JSON columns are checked by the planner. */ }
       } else {
         const rule = /^设为项目规则[：:]([^\r\n]+)$/u.exec(next)?.[1]?.trim();
@@ -258,33 +267,6 @@ function compactPolicyJson(body: string): string {
   return body.replace(/"(?:\\.|[^"\\])*"|\s+/gu, token => token.startsWith('"') ? token : '');
 }
 
-// JSON.parse keeps the last member of a repeated name. For valid input retain
-// earlier members as complete one-member objects, including their original key.
-function overwrittenMembers(json: string): string[] {
-  const result: string[] = [];
-  const stack: { start: number; members?: Map<string, string> }[] = [];
-  for (const token of json.matchAll(/"(?:\\.|[^"\\])*"|[\[\]{},]/gu)) {
-    const char = token[0];
-    if (char === '{' || char === '[') {
-      stack.push({ start: token.index + 1, ...(char === '{' ? { members: new Map() } : {}) });
-    } else if (char === ',' || char === ']' || char === '}') {
-      const frame = stack.at(-1)!;
-      if (frame.members) {
-        const member = json.slice(frame.start, token.index).trim();
-        if (member) {
-          const key = JSON.parse(/^"(?:\\.|[^"\\])*"/u.exec(member)![0]) as string;
-          const previous = frame.members.get(key);
-          if (previous !== undefined) result.push('{' + previous + '}');
-          frame.members.set(key, member);
-        }
-      }
-      if (char === ',') frame.start = token.index + 1;
-      else stack.pop();
-    }
-  }
-  return result;
-}
-
 function policyIdentity(owner: unknown, store: unknown, version: unknown, hash: unknown): string | undefined {
   if (typeof owner === 'string' && typeof store === 'string' && Number.isSafeInteger(version) && typeof hash === 'string')
     return JSON.stringify([owner, store, version, hash]);
@@ -300,54 +282,51 @@ function exactSource(value: unknown, knownSources: Map<string, SourceAck[]>) {
 }
 
 function copyReferences(body: unknown, knownSources: Map<string, SourceAck[]>, evidence?: ArchiveEvidence, collectSubtrees = false) {
-  const texts: string[] = [], literals = new Set<string>(), seenStrings = new Set<string>(), pending: unknown[] = [body];
+  type Part = { value: unknown; node?: PurgeJsonNode };
+  const texts: string[] = [], literals = new Set<string>(), seenStrings = new Set<string>(), pending: Part[] = [{ value: body }];
   const policyRefs = new Set<string>(), payloadRefs = new Set<string>(), assemblyRefs = new Set<string>(), subtrees = new Set<string>();
   while (pending.length) {
-    const value = pending.pop();
+    const { value, node } = pending.pop()!;
     if (typeof value === 'string') {
       if (seenStrings.has(value)) continue;
       seenStrings.add(value); literals.add(value);
       if (/^\s*[\[{"]/u.test(value)) {
         try {
           const parsed: unknown = JSON.parse(value);
-          if (compactPolicyJson(value) !== JSON.stringify(parsed)) pending.push(...overwrittenMembers(value));
-          pending.push(parsed); continue;
+          if (parsed && typeof parsed === 'object' && (collectSubtrees || compactPolicyJson(value) !== JSON.stringify(parsed))) {
+            const root = inspectPurgeJson(value); pending.push({ value: root.value, node: root });
+          } else pending.push({ value: parsed });
+          continue;
         } catch { /* Ordinary policy text. */ }
       }
       texts.push(value);
     } else if (value && typeof value === 'object') {
-      if (exactSource(value, knownSources)) continue;
+      const unambiguous = node?.uniqueKeys !== false;
+      if (unambiguous && exactSource(value, knownSources)) continue;
       const obj = value as Record<string, unknown>;
       const identity = policyIdentity(obj.ownerId, obj.storeId, obj.version, obj.contentHash);
       if (identity) policyRefs.add(identity);
-      if (typeof obj.payloadHash === 'string') payloadRefs.add(obj.payloadHash);
-      if (typeof obj.payload_hash === 'string') payloadRefs.add(obj.payload_hash);
-      if (typeof obj.assemblyId === 'string') assemblyRefs.add(obj.assemblyId);
-      if (typeof obj.assembly_id === 'string') assemblyRefs.add(obj.assembly_id);
-      if (collectSubtrees) subtrees.add(objectFingerprint(value));
-      const projection = evidence && projectionFields(obj, evidence);
-      for (const [key, child] of Object.entries(value)) {
+      if (node && collectSubtrees) subtrees.add(node.shape);
+      const projection = unambiguous && evidence ? projectionFields(obj, evidence) : undefined;
+      const visit = (key: string, child: Part) => {
+        if (typeof child.value === 'string') {
+          if (key === 'payloadHash' || key === 'payload_hash') payloadRefs.add(child.value);
+          if (key === 'assemblyId' || key === 'assembly_id') assemblyRefs.add(child.value);
+        }
         texts.push(key); literals.add(key);
-        if (projection?.fields.has(key)) continue;
-        pending.push(child);
-      }
+        if (!projection?.fields.has(key)) pending.push(child);
+      };
+      if (node?.members) for (const [key, child] of node.members) visit(key, { value: child.value, node: child });
+      else for (const [key, child] of Object.entries(value)) visit(key, { value: child });
     }
   }
   return { texts, literals: [...literals], policyRefs, payloadRefs, assemblyRefs, subtrees };
 }
 
-function objectFingerprint(value: unknown): string {
-  return sha256(JSON.stringify(value, (_key, node) => node && typeof node === 'object' && !Array.isArray(node)
-    ? Object.fromEntries(Object.keys(node).sort().map(key => [key, node[key]])) : node));
-}
-
 function structuredBody(body: string): string | undefined {
   if (!/^\s*[\[{]/u.test(body)) return undefined;
-  let value: unknown;
-  try { value = JSON.parse(body); } catch { return undefined; }
-  // Lossy decoding is not an identity for the original body.
-  if (compactPolicyJson(body) !== JSON.stringify(value) && overwrittenMembers(body).length) return undefined;
-  return objectFingerprint(value);
+  try { JSON.parse(body); } catch { return undefined; }
+  return inspectPurgeJson(body).shape;
 }
 
 function policyContainsCopy(values: ReturnType<typeof copyReferences>, ids: string[], markers: string[]) {
@@ -528,6 +507,15 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     const list = assembliesByDigest.get(row.payload_hash) ?? [];
     list.push(row); assembliesByDigest.set(row.payload_hash, list);
   }
+  // An archived response/tool result has its own producer. Its payload's
+  // incidental subtrees are not evidence that another source produced it.
+  const producers = new Map<string, string>();
+  for (const row of rows.get('request_events')!) if (row.kind === 'agent/event@v1' && typeof row.payload === 'string') {
+    const event = JSON.parse(row.payload).event;
+    const source = event?.kind === 'response' ? event.source : event?.kind === 'tool-result' ? event.result.source : undefined;
+    const ack = exactSource(source, allSources);
+    if (ack) producers.set(ack.locator, String(row.run_id));
+  }
   const sourceShapes = new Map<string, Set<string>>(), shapeByLocator = new Map<string, string>();
   for (const [locator, body] of sourceBodies) {
     const shape = structuredBody(body);
@@ -607,8 +595,11 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
       // carriers may explicitly refer to a request without being its receiver.
       const receiver = carrier.role === 'receiver' ? (entry.value as { record: { attemptId: string | null; runId: string | null } }).record : null;
       const byRequest = (!receiver || receiver.attemptId === null && receiver.runId === null) && intersects(refs.payloadRefs, erasedInputDigests);
+      const producer = entry.source && producers.get(entry.source.locator);
+      if (producer && !tokens.has(entry.source!.locator)) continue;
+      const structuralCopy = !producer && intersects(refs.subtrees, ownedShapes);
       if (!entryValues[ci]![ei]!.some(value => tokens.has(value)) && !intersects(refs.policyRefs, removedPolicyRefs)
-        && !intersects(refs.subtrees, ownedShapes) && !byRequest) continue;
+        && !structuralCopy && !byRequest) continue;
       selectedEntries.add(key); changed = true;
       if (entry.source) selectedLocators.add(entry.source.locator);
       if (receiver && receiver.attemptId === null && receiver.runId === null) continue;
@@ -697,8 +688,34 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
   const affectedRequests: RequestReferences = { payloadRefs: new Set([...erasedInputDigests, ...mixedRequests]),
     assemblyRefs: new Set((selected.get('request_assemblies') ?? []).map(row => String(row.assembly_id))) };
   const secondary = (selected.get('memory_revisions') ?? []).filter(row => row.record_id !== recordId);
-  if (secondary.length) {
+  const removedRuns = new Set((selected.get('request_runs') ?? []).map(row => String(row.run_id)));
+  const runsWithOutputs = new Set([...producers.values()].filter(run => removedRuns.has(run)));
+  if (secondary.length || runsWithOutputs.size) {
     const authorized = authorizedSources(recordId, rows, selected, assembliesByDigest, evidence);
+    const ownedRuns = new Set<string>();
+    for (const locator of authorized) {
+      const run = producers.get(locator);
+      if (run) ownedRuns.add(run);
+    }
+    for (const row of rows.get('request_events')!) if (row.kind === 'agent/event@v1' && typeof row.payload === 'string') {
+      const event = JSON.parse(row.payload).event;
+      const grantSource = event?.kind === 'opened' && exactSource(event.files?.source, allSources);
+      if (grantSource && authorized.has(grantSource.locator)) ownedRuns.add(String(row.run_id));
+    }
+    // One physical output is bound to all of its registered writers. Their
+    // ledger dependency on that file does not authorize other memory sources.
+    const writerGroups = carriers.filter(carrier => carrier.role === 'project-output').map(carrier =>
+      carrier.entries.flatMap(entry => {
+        const writer = (entry.value as Partial<ControlledFile>).runId;
+        return typeof writer === 'string' ? [writer] : [];
+      }));
+    let count: number;
+    do {
+      count = ownedRuns.size;
+      for (const writers of writerGroups) if (writers.some(run => ownedRuns.has(run)))
+        for (const run of writers) ownedRuns.add(run);
+    } while (count !== ownedRuns.size);
+    check([...runsWithOutputs].every(run => ownedRuns.has(run)), 'purge-request-reference-ownership-unresolved');
     for (const row of secondary) if (!authorized.has(String(row.source_locator))) {
       const cites = citesRequest(copyReferences(row.content, allSources, evidence), affectedRequests);
       throw new Error(cites ? 'purge-request-reference-ownership-unresolved' : 'purge-memory-source-ownership-unresolved');
@@ -722,6 +739,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
   }
   if (unresolvedShapes.size) for (const [ci, carrier] of carriers.entries()) for (const [ei, entry] of carrier.entries.entries()) {
     if (selectedEntries.has(`${ci}/${ei}`)) continue;
+    if (entry.source && producers.has(entry.source.locator)) continue;
     const own = entry.source && shapeByLocator.get(entry.source.locator);
     for (const shape of entryRefs[ci]![ei]!.subtrees)
       check(shape === own || !unresolvedShapes.has(shape), 'purge-unqualified-source-reference');

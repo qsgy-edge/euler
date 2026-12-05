@@ -44,6 +44,8 @@ An affected run is selected through its own identities or actual dependencies on
 
 A counting receiver entry without attempt and run identities can be selected by the exact payload digest of a frozen request that used erased input. This match selects the receiver entry alone.
 
+A structured copy is compared against actual JSON subtrees. Repeated member names and the original number tokens are preserved. An archived response or tool result has a known producer: matching a value inside it does not transfer ownership of the run. A tool result is traced to its declaring response by run, call ID and argument digest. A file capability can independently bind a run to the target, and a shared registered output accounts for its writers without claiming their other memory sources.
+
 ## Durable phases and final gate
 
 1. **Logical commit.** The original database transaction removes the closure, appends the immutable logical receipt, persists the approved cleanup continuation and changes the fence to `cleaning`. No external owner deletes before this transaction commits.

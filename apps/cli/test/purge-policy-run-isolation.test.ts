@@ -105,11 +105,12 @@ function seedCandidateReference(root: string, kind: 'payload' | 'assembly' | 'pa
 function seedNestedSourceObject(root: string) {
   const probe = openProbe(openSandbox(root), budget, undefined, undefined, undefined, true);
   try {
-    const observation = { topic: 'inventory', note: `Synthetic stock count ${randomUUID()}` };
-    const source = probe.archive.append(randomUUID(), JSON.stringify(observation));
+    const note = JSON.stringify(`Synthetic stock count ${randomUUID()}`);
+    const observation = `{"note":${note},"serial":12345678901234567891}`;
+    const source = probe.archive.append(randomUUID(), observation);
     const target = capture(probe, source, 'File the synthetic stock count.');
-    const copy = probe.archive.append(randomUUID(), JSON.stringify({ observation }, null, 2));
-    const independentText = JSON.stringify({ observation: { ...observation, note: 'Count not yet available.' } }, null, 2);
+    const copy = probe.archive.append(randomUUID(), `{"observation": { "serial":12345678901234567891,"note":${note} }}`);
+    const independentText = `{"observation":{"serial":12345678901234567892,"note":${note}}}`;
     const independent = probe.archive.append(randomUUID(), independentText);
     return { target, copy, independent, independentText };
   } finally { probe.close(); }
@@ -124,7 +125,7 @@ function seedToolResult(root: string) {
     const request = run.nextModel()!, attempt = run.startModel(request, request.payload);
     assert.equal(run.maySend(attempt.attemptId, request.payload), true);
     probe.transport.send(request.payload, attempt);
-    const id = randomUUID(), text = `Inventory ${label} checked.`;
+    const id = 'inventory-check', text = `Inventory ${label} checked.`;
     run.finishModel(attempt.attemptId, { text: '', calls: [{ id, name: 'controlled.echo', arguments: { text } }], stop: 'tools' });
     assert.ok(run.startTool(id));
     run.finishTool(id, text);
@@ -144,7 +145,9 @@ function seedToolResult(root: string) {
   const independent = (() => { try { return toolRun(b, 'B'); } finally { b.close(); } })();
   const a = openProbe(sandbox, budget, undefined, undefined, undefined, true);
   try {
-    const target = targetMemory(a);
+    // B's tool argument was independently produced before A's source existed.
+    const original = a.archive.append(randomUUID(), JSON.stringify({ text: 'Inventory B checked.' }, null, 2));
+    const target = capture(a, original, 'Synthetic target inventory fact.');
     const policy = a.store.activatePolicy(a.activity, a.binding.ownerId, archivedPolicyCopy(a, target));
     const affected = toolRun(a, 'A');
     assert.equal(affected.ledger.assemblies[0]!.context?.policyContentHash, policy.contentHash);
