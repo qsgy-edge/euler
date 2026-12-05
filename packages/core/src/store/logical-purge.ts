@@ -219,17 +219,17 @@ function sourceValues(value: unknown, qualifiedSources: Map<string, SourceAck[]>
 
 // A policy is independently published. Only a whole, identifiable memory copy can
 // enter the approved deletion manifest; a shared phrase is not ownership evidence.
-function isTargetPolicyCopy(body: string, recordId: string, revisions: Row[], snapshots: Set<string>): boolean {
+function isTargetPolicyCopy(body: string, revisions: Row[], snapshots: Set<string>): boolean {
   let value: unknown;
   try { value = JSON.parse(body); } catch { return false; }
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const copy = value as Record<string, unknown>;
   // Reject ambiguous encodings (notably duplicate keys discarded by JSON.parse).
   const compact = body.replace(/"(?:\\.|[^"\\])*"|\s+/gu, token => token.startsWith('"') ? token : '');
-  if (copy.recordId !== recordId || compact !== JSON.stringify(copy)) return false;
+  if (compact !== JSON.stringify(copy)) return false;
   if (copy.schema === 'memory-record@1' && snapshots.has(JSON.stringify(copy))) return true;
   return Object.keys(copy).every(key => ['recordId', 'content', 'revisionId', 'contentHash'].includes(key))
-    && revisions.some(r => r.content === copy.content && (copy.revisionId === undefined || copy.revisionId === r.revision_id)
+    && revisions.some(r => r.record_id === copy.recordId && r.content === copy.content && (copy.revisionId === undefined || copy.revisionId === r.revision_id)
       && (copy.contentHash === undefined || copy.contentHash === r.content_hash));
 }
 
@@ -277,12 +277,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
   }
   const policies = rows.get('owner_policies')!;
   const activePolicy = policies.at(-1); // version is the INTEGER PRIMARY KEY; rows are in rowid order.
-  const revisions = rows.get('memory_revisions')!.filter(row => row.record_id === recordId);
-  const policyCopyMarkers = [recordId, ...new Set(revisions.map(row => String(row.content)).filter(Boolean))];
-  const snapshots = new Set<string>();
-  for (const event of rows.get('memory_events')!) if (event.record_id === recordId) {
-    for (const snapshot of [event.before_snapshot, event.after_snapshot]) if (typeof snapshot === 'string') snapshots.add(snapshot);
-  }
+  let policyCopyMarkers: string[] = [];
   const selectedRows = new Set<string>(), selectedEntries = new Set<string>();
   const rowValues = new Map<Row, string[]>();
   for (const [table, tableRows] of rows) for (const row of tableRows) {
@@ -292,15 +287,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
         || table === 'pending_operations' && column === 'result')) {
       try { JSON.parse(value); } catch { throw new Error('purge-unsupported-structured-copy'); }
     }
-    if (table === 'owner_policies') {
-      const body = String(row.body);
-      const values = purgeValues(body, qualifiedSources);
-      // Finding the complete target text inside free text can block completion;
-      // only isTargetPolicyCopy can authorize selecting a historical version.
-      if (values.some(value => policyCopyMarkers.some(marker => value.includes(marker)))) values.push(recordId);
-      values.push(String(row.content_hash));
-      rowValues.set(row, values);
-    } else rowValues.set(row, purgeValues(row, qualifiedSources));
+    rowValues.set(row, purgeValues(table === 'owner_policies' ? row.body : row, qualifiedSources));
   }
   const entryValues = carriers.map(carrier => carrier.entries.map(entry => [
     ...purgeValues(entry.value, qualifiedSources),
@@ -309,9 +296,8 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
   let changed = true;
   while (changed) {
     changed = false;
-    if (activePolicy && rowValues.get(activePolicy)!.some(v => tokens.has(v)))
-      throw new Error('purge-active-owner-policy-replacement-required:' + activePolicy.version);
     for (const [table, tableRows] of rows) for (const row of tableRows) {
+      if (table === 'owner_policies') continue;
       const key = `${table}/${row._rowid}`;
       const matches = rowValues.get(row)!.filter(value => tokens.has(value));
       const removedAuthority = table === 'capture_scope_resolutions'
@@ -320,10 +306,6 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
       // A frozen Info batch is a presentation container, not a dependency of its other memories.
       if (table === 'memory_events' && row.record_id !== null && matches.every(value => value === row.batch_id)) continue;
       if (table === 'memory_events' && row.record_id === null) continue;
-      if (table === 'owner_policies') {
-        check(row !== activePolicy, 'purge-active-owner-policy-replacement-required:' + row.version);
-        check(isTargetPolicyCopy(String(row.body), recordId, revisions, snapshots), 'purge-owner-policy-ownership-unresolved:' + row.version);
-      }
       selectedRows.add(key); (selected.get(table) ?? selected.set(table, []).get(table)!).push(row); changed = true;
       for (const column of identities[table] ?? []) if (typeof row[column] === 'string') tokens.add(row[column] as string);
       for (const [column, value] of Object.entries(row)) {
@@ -358,6 +340,26 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
       if (ruleLine) tokens.add('published-rule:' + ruleLine);
       if (entry.source) for (const value of sourceValues(entry.source, qualifiedSources)) tokens.add(value);
     }
+    // Resolve independent policy ownership against the whole closure (including
+    // conflict members). An approved historical version can itself lead to old packets.
+    if (changed || !activePolicy) continue;
+    const revisions = selected.get('memory_revisions') ?? [];
+    policyCopyMarkers = [...new Set(revisions.flatMap(row => [String(row.record_id), String(row.content)]).filter(Boolean))];
+    const matches = policies.filter(row => !selectedRows.has(`owner_policies/${row._rowid}`)
+      && (tokens.has(String(row.content_hash)) || rowValues.get(row)!.some(value => tokens.has(value)
+        || policyCopyMarkers.some(marker => value.includes(marker)))));
+    check(!matches.includes(activePolicy), 'purge-active-owner-policy-replacement-required:' + activePolicy.version);
+    const snapshots = new Set<string>();
+    for (const event of selected.get('memory_events') ?? []) for (const snapshot of [event.before_snapshot, event.after_snapshot])
+      if (typeof snapshot === 'string') snapshots.add(snapshot);
+    for (const row of matches) {
+      if (!isTargetPolicyCopy(String(row.body), revisions, snapshots)) continue;
+      selectedRows.add(`owner_policies/${row._rowid}`);
+      (selected.get('owner_policies') ?? selected.set('owner_policies', []).get('owner_policies')!).push(row);
+      tokens.add(String(row.content_hash));
+      changed = true;
+    }
+    if (!changed && matches.length) throw new Error('purge-owner-policy-ownership-unresolved:' + matches[0]!.version);
   }
   // Counting receipts can omit attempt and run identities. Match those
   // receipts only when the frozen request actually depended on erased input.

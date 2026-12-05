@@ -24,9 +24,16 @@ try {
   else for (const record of records) store.activateMemory(activity, record.recordId, record);
   let target = store.readMemory(activity, records[0]!.recordId);
   const receipts: unknown[] = [];
-  if (scenario === 'conflict') {
+  if (['conflict', 'policy-conflict', 'policy-conflict-replaced'].includes(scenario)) {
     target = store.conflictMemory(activity, target.recordId, target, records[1]!.recordId,
       store.readMemory(activity, records[1]!.recordId)).left.record;
+    if (scenario.startsWith('policy-conflict')) {
+      const other = records[1]!;
+      const policy = { recordId: other.recordId, content: other.content };
+      store.activatePolicy(activity, sandbox.fixture.ownerId, JSON.stringify(policy));
+      store.activatePolicy(activity, sandbox.fixture.ownerId, scenario === 'policy-conflict'
+        ? 'Independent instruction.\n' + other.content : 'Clean replacement.');
+    }
   }
   if (scenario === 'discovery') {
     const unit = store.publishSourceUnit(activity, approvedSourceUnit(probe, { ref: target.source, projectId: requireProject(sandbox.fixture),

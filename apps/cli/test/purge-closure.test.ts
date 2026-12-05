@@ -133,6 +133,27 @@ test('a conflict relation expands to both dependent records and presents both be
   } finally { store.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
 });
 
+test('an active policy containing the other conflict member blocks the entire purge before approval', () => {
+  const { sandbox, fixture, store, coordinator } = setup('policy-conflict');
+  try {
+    assert.throws(() => store.previewPurge(coordinator, fixture.recordId, readPurgeCarriers(sandbox, store, coordinator)),
+      /purge-active-owner-policy-replacement-required:2/);
+    assert.equal(store.purgeStatus(coordinator), null);
+  } finally { store.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
+});
+
+test('the approved conflict closure can erase a historical policy owned by its second member', () => {
+  const { sandbox, fixture, store, coordinator } = setup('policy-conflict-replaced');
+  try {
+    const carriers = () => readPurgeCarriers(sandbox, store, coordinator);
+    const preview = store.previewPurge(coordinator, fixture.recordId, carriers());
+    assert.deepEqual(new Set(preview.manifest.records.map(r => r.recordId)), new Set([fixture.recordId, fixture.otherId]));
+    assert.deepEqual(preview.manifest.ownerPolicyVersions?.map(p => p.version), [1]);
+    store.acknowledgePurgePresentation(coordinator, preview.token, preview.digest);
+    assert.equal(store.commitPurge(coordinator, store.receivePurgeInput(coordinator, preview.phrase), preview.token, carriers()).status, 'logical-commit');
+  } finally { store.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
+});
+
 test('an approval received before full presentation and a copied input cannot commit', () => {
   const { sandbox, fixture, store, coordinator } = setup('separate');
   try {
