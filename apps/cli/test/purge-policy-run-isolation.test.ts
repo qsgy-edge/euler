@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -245,7 +245,7 @@ function foregroundRetrieval(probe: Probe, call: ToolCall) {
   run.cancel(); // The tool result is durable, but was never sent back to the model.
   const ledger = probe.store.requestStatus(probe.activity, run.runId);
   assert.equal(ledger.assemblies.length, 1);
-  return { modelResult: result.modelResult, output, runId: run.runId, ledger };
+  return { modelResult: result.modelResult, output, declaration: run.status().responses[0]!.source, runId: run.runId, ledger };
 }
 
 function seedForegroundRetrieval(root: string, name: 'source.search' | 'source.expand') {
@@ -271,7 +271,10 @@ function seedForegroundRetrieval(root: string, name: 'source.search' | 'source.e
   try {
     const source = a.archive.append(randomUUID(), 'Cobalt inventory was checked.');
     const target = capture(a, source, 'The synthetic stock count is complete.');
-    return { target, affected: retrieve(a, source, 'Cobalt'), independent };
+    const affected = retrieve(a, source, 'Cobalt');
+    const recovery = a.store.authorizeRequestRun(a.activity, randomUUID(), { relatedRunId: affected.runId, intent: null, budget });
+    assert.equal(a.store.requestStatus(a.activity, recovery.runId).assemblies.length, 0);
+    return { target, affected, recoveryId: recovery.runId, independent };
   } finally { a.close(); }
 }
 
@@ -298,12 +301,13 @@ function seedProposalSearch(root: string) {
   } finally { probe.close(); }
 }
 
-async function seedFileReadback(root: string, projectRoot: string) {
+async function seedFileReadback(root: string, projectRoot: string, queued = false) {
   const probe = openProbe(openSandbox(root), budget, undefined, undefined, undefined, true);
   try {
     const files: FileCapability = { schema: 'file-capability@1', grantId: randomUUID(), binding: probe.binding,
       root: { path: projectRoot, identity: fileIdentity(projectRoot) },
       source: probe.archive.append(randomUUID(), 'Use this disposable project for the synthetic inventory reports.', 'user') };
+    let queuedInput: SourceAck | undefined;
     const operate = async (call: ToolCall, prompt: string) => {
       const run = new AgentRun(probe.store, probe.activity, { binding: probe.binding, source: probe.archive, files }, route,
         { ...budget, maxModelAttempts: 2 });
@@ -315,6 +319,8 @@ async function seedFileReadback(root: string, projectRoot: string) {
         return 'approved';
       }), async *stream(request, _signal, authorizeSend) {
         probe.transport.send(request.payload, authorizeSend(request.payload, probe.transport.kind));
+        if (queued && turns === 1 && call.arguments.path === 'quartz.txt' && call.name === 'file.write')
+          queuedInput = run.receive(randomUUID(), 'Review the independent forecast later.', 'queue');
         yield { kind: 'complete', reply: ++turns === 1 ? { text: '', calls: [call], stop: 'tools' } : reply };
       }, async execute() { throw new Error('unexpected-non-file-tool'); } });
       assert.equal(status.terminal, 'completed');
@@ -328,14 +334,23 @@ async function seedFileReadback(root: string, projectRoot: string) {
     const independentWriter = await write('quartz.txt', otherText);
     const independent = await read('quartz.txt');
     assert.deepEqual(independent.result.file, { ...independentWriter.result.file, text: otherText });
-    const writer = await write('cobalt.txt', text);
-    const reader = await read('cobalt.txt');
+    const nested = join(projectRoot, 'cobalt'); mkdirSync(nested);
+    const path = join('cobalt', 'AGENTS.md');
+    const writer = await write(path, text);
+    const reader = await read(path);
     assert.deepEqual(reader.result.file, { ...writer.result.file, text });
     const archived = JSON.parse(probe.archive.read(reader.result.source).text);
     assert.deepEqual(JSON.parse(archived.modelResult), reader.result.file);
-    assert.equal(readFileSync(join(projectRoot, 'cobalt.txt'), 'utf8'), text);
-    const target = capture(probe, writer.response, 'The cobalt report was prepared.');
-    return { target, readback: reader.result.source, independent, otherText };
+    assert.equal(readFileSync(join(projectRoot, path), 'utf8'), text);
+    const guidance = new GuidanceSession(probe.store, probe.activity, probe.archive,
+      { dataRoot: probe.activity.root, projects: [{ projectId: requireProject(probe.binding), root: files.root }], sources: [], sharedSkills: null });
+    const snapshot = guidance.prepare([{ projectId: requireProject(probe.binding), path: nested }]);
+    assert.ok(snapshot.snapshot.guidance.some(block => block.locator === join(projectRoot, path) && block.text === text));
+    const snapshotSource = probe.store.requestStatus(probe.activity, guidance.runId).assemblies[0]!.sources[1]!;
+    const target = queued ? capture(probe, queuedInput!, 'The forecast review is pending.')
+      : capture(probe, writer.response, 'The cobalt report was prepared.');
+    if (queued) assert.ok(independentWriter.ledger.assemblies.every(a => !a.sources.some(s => s.locator === queuedInput!.locator)));
+    return { target, readback: reader.result.source, snapshotSource, independent, otherText };
   } finally { probe.close(); }
 }
 
@@ -432,6 +447,7 @@ function seedGuidance(root: string) {
 }
 
 const seeds = { runs: seedRuns, 'proposal-search': seedProposalSearch, 'file-readback': seedFileReadback,
+  'unbound-file': (root: string, projectRoot: string) => seedFileReadback(root, projectRoot, true),
   'candidate-reference': seedCandidateReference, 'no-claim': seedNoClaimCapture,
   'source.search': (root: string) => seedForegroundRetrieval(root, 'source.search'),
   'source.expand': (root: string) => seedForegroundRetrieval(root, 'source.expand'),
@@ -442,7 +458,7 @@ const seeds = { runs: seedRuns, 'proposal-search': seedProposalSearch, 'file-rea
   'active-reference': (root: string) => seedPolicyReference(root, false),
   'historical-reference': (root: string) => seedPolicyReference(root, true) };
 
-function seed<K extends keyof typeof seeds>(root: string, kind: K, ...args: K extends 'file-readback' ? [string] : []): Awaited<ReturnType<(typeof seeds)[K]>> {
+function seed<K extends keyof typeof seeds>(root: string, kind: K, ...args: K extends 'file-readback' | 'unbound-file' ? [string] : []): Awaited<ReturnType<(typeof seeds)[K]>> {
   const result = spawnSync(process.execPath, [fileURLToPath(import.meta.url), 'seed', root, kind, ...args],
     { encoding: 'utf8', windowsHide: true, timeout: 30000 });
   assert.equal(result.status, 0, result.stdout + result.stderr);
@@ -480,8 +496,8 @@ function assertPurgeRejected(root: string, recordId: string, reason: string) {
 if (process.argv[2] === 'seed') {
   const root = process.argv[3]!, kind = process.argv[4];
   assert.ok(kind && Object.hasOwn(seeds, kind));
-  console.log(JSON.stringify(kind === 'file-readback' ? await seedFileReadback(root, process.argv[5]!)
-    : seeds[kind as Exclude<keyof typeof seeds, 'file-readback'>](root)));
+  console.log(JSON.stringify(kind === 'file-readback' || kind === 'unbound-file' ? await seeds[kind](root, process.argv[5]!)
+    : seeds[kind as Exclude<keyof typeof seeds, 'file-readback' | 'unbound-file'>](root)));
 } else {
   test('purging historical policy A preserves both the independent identical reply and the assembly-only request', async () => {
     const sandbox = createSessionSandbox(randomUUID(), randomUUID());
@@ -661,10 +677,11 @@ if (process.argv[2] === 'seed') {
   for (const name of ['source.search', 'source.expand'] as const) test(`purge includes a final foreground ${name} result for the target source`, async () => {
     const sandbox = createSandbox();
     try {
-      const { target, affected, independent } = seed(sandbox.root, name);
+      const { target, affected, recoveryId, independent } = seed(sandbox.root, name);
       await approvedPurge(sandbox.root, target.recordId, manifest => {
         const entries = manifest.carriers.filter(c => c.role === 'source').flatMap(c => c.entries);
         for (const ref of [target.source, affected.output]) assert.ok(entries.some(e => e.id === ref.eventId && e.hash === ref.hash), `missing ${ref.locator}`);
+        if (name === 'source.search') assert.ok(!entries.some(e => e.id === affected.declaration.eventId), 'preserve the earlier query, which did not cite the source');
         assert.equal(entries.some(e => e.id === independent.output.eventId), false);
       });
       const a = openProbe(sandbox, budget, undefined, undefined, undefined, true);
@@ -672,7 +689,13 @@ if (process.argv[2] === 'seed') {
         a.store.auditStore(a.activity);
         assert.throws(() => a.store.readMemory(a.activity, target.recordId));
         for (const ref of [target.source, affected.output]) assert.equal(a.archive.lookup(ref.eventId), null);
+        if (name === 'source.search') assert.deepEqual(a.archive.lookup(affected.declaration.eventId), affected.declaration);
       } finally { a.close(); }
+      const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'), { readOnly: true });
+      try {
+        const redacted = db.prepare('SELECT run_id FROM request_runs WHERE redacted=1').all().map(row => row.run_id);
+        assert.deepEqual(new Set(redacted), new Set([affected.runId, recoveryId]));
+      } finally { db.close(); }
       const b = openProbe(sandbox, budget, undefined, independent.output.binding, undefined, true);
       try {
         assert.deepEqual(b.archive.events(), independent.archive);
@@ -705,15 +728,32 @@ if (process.argv[2] === 'seed') {
     } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
   });
 
+  test('a queued input cannot erase an independent file or orphan its writer registration', { skip: process.platform !== 'win32' }, () => {
+    const sandbox = createSandbox(), projectRoot = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-queued-file-')));
+    try {
+      const { target, otherText } = seed(sandbox.root, 'unbound-file', projectRoot);
+      assertPurgeRejected(sandbox.root, target.recordId, 'purge-file-writer-registration-required');
+      assert.equal(readFileSync(join(projectRoot, 'quartz.txt'), 'utf8'), otherText);
+      const probe = openProbe(sandbox, budget, undefined, undefined, undefined, true);
+      try {
+        assert.equal(probe.store.fence().state, 'open');
+        assert.deepEqual(probe.store.readMemory(probe.activity, target.recordId), target);
+        assert.equal(probe.store.maintenanceStatus().controlledFiles.find(f => f.path === join(projectRoot, 'quartz.txt'))?.state, 'recorded');
+      } finally { probe.close(); }
+    } finally {
+      rmSync(sandbox.root, { recursive: true, force: true }); rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
   test('purge of a controlled report includes its later authorized file.read result', { skip: process.platform !== 'win32' }, async () => {
     const sandbox = createSandbox(), projectRoot = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-inventory-')));
     try {
-      const { target, readback, independent, otherText } = seed(sandbox.root, 'file-readback', projectRoot);
-      const removed = join(projectRoot, 'cobalt.txt'), retained = join(projectRoot, 'quartz.txt');
+      const { target, readback, snapshotSource, independent, otherText } = seed(sandbox.root, 'file-readback', projectRoot);
+      const removed = join(projectRoot, 'cobalt', 'AGENTS.md'), retained = join(projectRoot, 'quartz.txt');
       await approvedPurge(sandbox.root, target.recordId, manifest => {
         assert.deepEqual(manifest.carriers.filter(c => c.role === 'project-output').map(c => c.file.path), [removed]);
         const entries = manifest.carriers.filter(c => c.role === 'source').flatMap(c => c.entries);
-        assert.ok(entries.some(e => e.id === readback.eventId && e.hash === readback.hash));
+        for (const ack of [readback, snapshotSource]) assert.ok(entries.some(e => e.id === ack.eventId && e.hash === ack.hash), ack.locator);
         assert.equal(entries.some(e => e.id === independent.result.source.eventId), false);
       });
       const probe = openProbe(sandbox, budget, undefined, undefined, undefined, true);
@@ -721,7 +761,7 @@ if (process.argv[2] === 'seed') {
         probe.store.auditStore(probe.activity);
         assert.throws(() => probe.store.readMemory(probe.activity, target.recordId));
         assert.equal(existsSync(removed), false);
-        assert.equal(probe.archive.lookup(readback.eventId), null);
+        for (const ack of [readback, snapshotSource]) assert.equal(probe.archive.lookup(ack.eventId), null);
         assert.equal(readFileSync(retained, 'utf8'), otherText);
         assert.deepEqual(fileIdentity(retained), independent.result.file!.identity);
         const archived = JSON.parse(probe.archive.read(independent.result.source).text);
