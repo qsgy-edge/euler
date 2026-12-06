@@ -15,7 +15,7 @@ import { inspectPurgeJson, type PurgeJsonNode } from './purge-json.ts';
 export const PURGE_DATABASE_INVENTORY = {
   control: ['intent_tasks', 'schema_meta', 'owner_fences', 'maintenance_residuals', 'owner_activities', 'sessions', 'projects',
     'project_resources', 'workspaces', 'workspace_projects', 'memory_scopes', 'source_projection_health',
-    'store_recovery_events', 'store_recovered_owners', 'execution_streams', 'execution_events'],
+    'store_recovery_events', 'store_recovered_owners', 'execution_streams', 'execution_events', 'controlled_file_writes'],
   content: ['owner_policies', 'project_rule_publications', 'session_project_bindings', 'intent_events', 'intent_heads', 'memory_discovery_grants', 'memory_discovery_projects',
     'memory_discovery_targets', 'source_query_receipts', 'memory_records', 'memory_revisions', 'memory_applicability',
     'capture_scope_sources', 'capture_scope_resolutions', 'capture_jobs', 'compartments', 'capture_work', 'provenance_refs', 'memory_heads', 'memory_events',
@@ -908,7 +908,9 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     }
     for (const [ci, carrier] of carriers.entries()) for (const [ei, entry] of carrier.entries.entries()) {
       const key = `${ci}/${ei}`;
-      if (selectedEntries.has(key)) continue;
+      // An ordinary physical file is selected once, from its own writes, below. Its current
+      // bytes and writer ledger addresses are never authority over other archives or requests.
+      if (selectedEntries.has(key) || carrier.role === 'project-output' && (entry.value as ControlledFile).runId) continue;
       const refs = entryRefs[ci]![ei]!;
       // Named receiver records follow their own run/attempt. Other controlled
       // carriers may explicitly refer to a request without being its receiver.
@@ -923,12 +925,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
       selectedEntries.add(key); changed = true;
       if (entry.source) selectedLocators.add(entry.source.locator);
       if (receiver && receiver.attemptId === null && receiver.runId === null) continue;
-      // A provider call ID is scoped to its run. Ordinary file writers already
-      // have an exact run and presentation source in the verified inventory.
-      if (carrier.role === 'project-output' && (entry.value as Partial<ControlledFile>).runId) {
-        const writer = entry.value as ControlledFile;
-        tokens.add(writer.runId!);
-      } else if (!entry.source || !qualifiedSources.has(entry.id)) tokens.add(entry.id);
+      if (!entry.source || !qualifiedSources.has(entry.id)) tokens.add(entry.id);
       addReference(entry.hash);
       const ruleLine = carrier.role === 'project-output' && ruleLines.get(entry.id);
       if (ruleLine) tokens.add('published-rule:' + ruleLine);
@@ -1022,14 +1019,11 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
       const run = producers.get(locator);
       if (run) ownedRuns.add(run);
     }
-    // Ordinary files are registered in their writer ledger. Redacting it without
-    // a dependency on this particular write would either orphan or erase the file.
-    for (const carrier of carriers) if (carrier.role === 'project-output') {
-      const writers = carrier.entries.map(entry => entry.value as ControlledFile).filter(writer => typeof writer.runId === 'string');
-      if (!writers.some(writer => removedRuns.has(writer.runId!))) continue;
-      check(writers.some(writer => writtenCalls.has(JSON.stringify([writer.runId, writer.callId])) || fileGrantRuns.has(writer.runId!)),
-        'purge-file-writer-registration-required');
-      for (const writer of writers) ownedRuns.add(writer.runId!);
+    // Redaction must not discard the grant check for a surviving local copy of a cross-project source.
+    for (const row of rows.get('request_events')!) if (removedRuns.has(String(row.run_id)) && typeof row.payload === 'string') {
+      const event = JSON.parse(row.payload).event;
+      if (event?.kind === 'source-access') for (const ack of allSources.get(event.sourceEventId) ?? [])
+        if (sameBinding(ack.binding, event.binding)) check(selectedLocators.has(ack.locator), 'purge-source-access-ownership-unresolved');
     }
     let count: number;
     do {
@@ -1064,6 +1058,29 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     const own = entry.source && shapeByLocator.get(entry.source.locator);
     for (const shape of entryRefs[ci]![ei]!.subtrees)
       check(shape === own || !unresolvedShapes.has(shape), 'purge-unqualified-source-reference');
+  }
+  const writes = db.prepare('SELECT rowid AS _rowid,* FROM controlled_file_writes').all();
+  const { writtenCalls, fileGrantRuns, locators } = ownership();
+  for (const [ci, carrier] of carriers.entries()) if (carrier.role === 'project-output') {
+    const ordinary = carrier.entries.map((entry, ei) => ({ writer: entry.value as ControlledFile, ei, entry })).filter(v => v.writer.runId);
+    if (!ordinary.length) continue;
+    const affected = ordinary.filter(({ writer }) => writtenCalls.has(JSON.stringify([writer.runId, writer.callId])) || fileGrantRuns.has(writer.runId!));
+    for (const { writer, ei, entry } of ordinary) {
+      const registration = writes.find(r => r.run_id === writer.runId && r.call_id === writer.callId);
+      check(registration && writer.writeProof, 'purge-file-writer-registration-required');
+      const proof = writer.writeProof;
+      if (affected.length) {
+        // Freeze every writer of the same resource, not every archive that happens to share its bytes.
+        check(affected.some(v => v.writer.writeProof?.hash === carrier.hash && v.writer.writeProof.bytes === carrier.bytes),
+          'purge-file-write-ownership-unresolved');
+        selectedEntries.add(`${ci}/${ei}`);
+        (selected.get('controlled_file_writes') ?? selected.set('controlled_file_writes', []).get('controlled_file_writes')!).push(registration);
+      } else {
+        check(!locators.has(proof.grantLocator) && !locators.has(proof.responseLocator) && !locators.has(writer.source!.locator)
+          && !tokens.has(carrier.hash) && !dependencyValues(entry.content, qualifiedSources, evidence).some(value => tokens.has(value)),
+        'purge-file-write-ownership-unresolved');
+      }
+    }
   }
   const erasedPolicyHashes = new Set(historicalPolicies.values());
   const removedSources = new Set(carriers.flatMap((carrier, ci) => carrier.entries

@@ -142,12 +142,12 @@ export async function runPurge(sandbox: Sandbox, recordId?: string, scenario = '
         else {
           const reason = (error as Error).message;
           const policyConflict = /^purge-(active-owner-policy-replacement-required|owner-policy-ownership-unresolved):\d+$/u.test(reason);
-          const fileConflict = reason === 'purge-file-writer-registration-required' || reason === 'purge-file-read-ownership-unresolved';
-          if (policyConflict || fileConflict || reason === 'purge-request-reference-ownership-unresolved' || reason === 'purge-memory-source-ownership-unresolved') {
+          const fileConflict = ['purge-file-writer-registration-required', 'purge-file-write-ownership-unresolved', 'purge-file-read-ownership-unresolved'].includes(reason);
+          if (policyConflict || fileConflict || reason === 'purge-source-access-ownership-unresolved' || reason === 'purge-request-reference-ownership-unresolved' || reason === 'purge-memory-source-ownership-unresolved') {
             const cancelled = store.cancelPurge(coordinator);
             check(cancelled.status === 'cancelled', 'purge-already-committed');
             let next = 'The reference does not establish ownership of its source. Nothing was deleted.';
-            if (reason === 'purge-file-writer-registration-required') next = 'Redacting the writer ledger would remove the registration for an independent file. Nothing was deleted.';
+            if (reason === 'purge-file-writer-registration-required') next = 'The controlled file has no verified independent registration. Nothing was deleted.';
             if (policyConflict) next = reason.startsWith('purge-active-')
               ? 'Activate a clean owner policy with policy-activate, then start a new purge.'
               : 'This historical policy cannot be attributed to the target. No version was deleted.';

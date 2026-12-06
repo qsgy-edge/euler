@@ -10,14 +10,14 @@ import { readPurgeCarriers } from '../src/purge.ts';
 import { createSandbox } from '../src/sandbox.ts';
 import { WindowsFileRoot } from '../src/windows-files.ts';
 
-function seed(writers: number, decision: string, sourceCopy: 'text' | 'qualified') {
+function seed(writers: number, decision: string, sourceCopy: 'text' | 'qualified', lastContent?: string) {
   const sandbox = createSandbox(), root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-purge-output-')));
   const worker = (file: string, args: string[]) => {
     const child = spawnSync(process.execPath, [file, sandbox.root, ...args], { encoding: 'utf8' });
     assert.equal(child.status, 0, child.stderr);
     return JSON.parse(child.stdout.trim().split('\n').at(-1)!);
   };
-  for (let i = 0; i < writers; i++) worker('apps/cli/test/support/backup-file-worker.ts', [root, decision]);
+  for (let i = 0; i < writers; i++) worker('apps/cli/test/support/backup-file-worker.ts', [root, decision, ...(i === writers - 1 && lastContent ? [lastContent] : [])]);
   const fixture = worker('apps/cli/test/support/purge-worker.ts', ['project-output', sourceCopy]);
   const store = openMaintenanceStore(sandbox), coordinator = randomUUID();
   store.beginMaintenance(coordinator); assert.equal(store.acquireMaintenance(coordinator).acquired, true);
@@ -68,6 +68,17 @@ test('two writers with identical authorization text and an unqualified archive c
     for (const file of before) assert.deepEqual(readFileSync(file.path), file.bytes);
     assert.equal(f.store.cancelPurge(f.coordinator).status, 'cancelled');
     assert.equal(f.store.fence().state, 'open');
+  } finally { f.close(); }
+});
+
+test('an independent overwrite is not attributed to an earlier writer of the same file', { skip: process.platform !== 'win32' }, () => {
+  const replacement = 'Independent replacement bytes.';
+  const f = seed(2, 'approved', 'qualified', replacement);
+  try {
+    assert.throws(() => f.store.previewPurge(f.coordinator, f.fixture.recordId, f.carriers), /purge-file-write-ownership-unresolved/);
+    assert.equal(f.store.purgeStatus(f.coordinator), null);
+    assert.equal(readFileSync(join(f.root, 'result.md'), 'utf8'), replacement);
+    assert.equal(f.store.maintenanceStatus().controlledFiles.filter(file => file.path === join(f.root, 'result.md')).length, 2);
   } finally { f.close(); }
 });
 

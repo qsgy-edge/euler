@@ -11,6 +11,7 @@ import { AgentRun, CaptureRun, DEFAULT_BUDGET, fileIdentity, GuidanceSession, re
 import type { EvolutionProposal, FileCapability, ModelReply, PurgeManifest, SourceAck, SourceSearchPage, ToolCall } from '@euler/core';
 import { pumpAgent } from '../src/agent-pump.ts';
 import { createFileToolHost } from '../src/file-tools.ts';
+import { backupSandbox } from '../src/backup.ts';
 import { saveApprovedProposal } from './support/source-publication.ts';
 import { openProbe } from '../src/probe.ts';
 import { cliEntry, sendCommand, startCli } from '../src/process-driver.ts';
@@ -353,7 +354,7 @@ async function seedFileReadback(root: string, projectRoot: string, queued = fals
     const target = queued ? capture(probe, queuedInput!, 'The forecast review is pending.')
       : capture(probe, writer.response, 'The cobalt report was prepared.');
     if (queued) assert.ok(independentWriter.ledger.assemblies.every(a => !a.sources.some(s => s.locator === queuedInput!.locator)));
-    return { target, readback: reader.result.source, snapshotSource, independent, otherText };
+    return { target, nextRecord: queued ? targetMemory(probe).recordId : null, readback: reader.result.source, snapshotSource, independent, otherText };
   } finally { probe.close(); }
 }
 
@@ -734,18 +735,36 @@ if (process.argv[2] === 'seed') {
     } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
   });
 
-  test('a queued input cannot erase an independent file or orphan its writer registration', { skip: process.platform !== 'win32' }, () => {
+  test('purging a queued input preserves its independent file registration through reopen and backup', { skip: process.platform !== 'win32' }, async () => {
     const sandbox = createSandbox(), projectRoot = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-queued-file-')));
     try {
-      const { target, otherText } = seed(sandbox.root, 'unbound-file', projectRoot);
-      assertPurgeRejected(sandbox.root, target.recordId, 'purge-file-writer-registration-required');
-      assert.equal(readFileSync(join(projectRoot, 'quartz.txt'), 'utf8'), otherText);
+      const { target, otherText, nextRecord } = seed(sandbox.root, 'unbound-file', projectRoot);
+      const path = join(projectRoot, 'quartz.txt'), identity = fileIdentity(path);
+      await approvedPurge(sandbox.root, target.recordId, manifest => {
+        assert.ok(manifest.inventory.carriers.some(c => c.file.path === path));
+        assert.ok(!manifest.carriers.some(c => c.file.path === path));
+      });
+      assert.equal(readFileSync(path, 'utf8'), otherText);
+      await approvedPurge(sandbox.root, nextRecord!, manifest => {
+        assert.ok(manifest.inventory.carriers.some(c => c.file.path === path && c.hash === sha256(otherText)));
+        assert.ok(!manifest.carriers.some(c => c.file.path === path));
+      });
       const probe = openProbe(sandbox, budget, undefined, undefined, undefined, true);
       try {
         assert.equal(probe.store.fence().state, 'open');
-        assert.deepEqual(probe.store.readMemory(probe.activity, target.recordId), target);
-        assert.equal(probe.store.maintenanceStatus().controlledFiles.find(f => f.path === join(projectRoot, 'quartz.txt'))?.state, 'recorded');
+        assert.throws(() => probe.store.readMemory(probe.activity, target.recordId));
+        assert.throws(() => probe.store.readMemory(probe.activity, nextRecord!));
+        const files = probe.store.maintenanceStatus().controlledFiles.filter(f => f.path === path);
+        assert.equal(files.length, 1);
+        assert.deepEqual(files[0]!.identity, identity);
+        assert.equal(files[0]!.writeProof?.hash, sha256(otherText));
+        assert.ok(!JSON.stringify(files[0]).includes(otherText));
+        assert.throws(() => probe.store.requestStatus(probe.activity, files[0]!.runId!), /request-logically-purged/);
       } finally { probe.close(); }
+      const saved = await backupSandbox(sandbox);
+      assert.ok(saved.snapshot?.files.some(file => file.role === 'project-output'
+        && file.source.path === path && file.hash === sha256(otherText)));
+      assert.deepEqual(fileIdentity(path), identity);
     } finally {
       rmSync(sandbox.root, { recursive: true, force: true }); rmSync(projectRoot, { recursive: true, force: true });
     }
