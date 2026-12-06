@@ -143,7 +143,9 @@ export async function runPurge(sandbox: Sandbox, recordId?: string, scenario = '
           const reason = (error as Error).message;
           const policyConflict = /^purge-(active-owner-policy-replacement-required|owner-policy-ownership-unresolved):\d+$/u.test(reason);
           const fileConflict = ['purge-file-writer-registration-required', 'purge-file-write-ownership-unresolved', 'purge-file-read-ownership-unresolved'].includes(reason);
-          if (policyConflict || fileConflict || reason === 'purge-source-access-ownership-unresolved' || reason === 'purge-request-reference-ownership-unresolved' || reason === 'purge-memory-source-ownership-unresolved') {
+          const sourceConflict = ['purge-source-access-ownership-unresolved', 'purge-request-reference-ownership-unresolved',
+            'purge-memory-source-ownership-unresolved', 'purge-resume-input-ownership-unresolved'].includes(reason);
+          if (policyConflict || fileConflict || sourceConflict) {
             const cancelled = store.cancelPurge(coordinator);
             check(cancelled.status === 'cancelled', 'purge-already-committed');
             let next = 'The reference does not establish ownership of its source. Nothing was deleted.';

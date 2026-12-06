@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
+import { sourceEventId } from '@euler/core';
 import type { AgentStatus, ProbeBudget, RequestStatus, SourceAck } from '@euler/core';
 import { AGENT_BUDGET } from '../src/agent-cli.ts';
 import { openProbe } from '../src/probe.ts';
@@ -83,7 +84,7 @@ async function fixture(t: TestContext, respond: (response: ServerResponse, ordin
     const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-t54-recovery-project-'))); roots.push(root);
     writeFileSync(join(root, 'AGENTS.md'), 'T54 bound guidance survives an interrupted run.'); return root;
   }
-  return { launch, request, inspect, bodies, budget, projectRoot };
+  return { launch, request, inspect, bodies, budget, projectRoot, root };
 }
 
 async function closeCli(cli: Cli) {
@@ -239,6 +240,12 @@ test('session restart reports durable unknown runs without sending and explicit 
   assert.equal(JSON.parse(JSON.parse(f.bodies[1]!).messages.at(-1).content).input, newText);
   await closeCli(reopened);
   assert.equal(f.bodies.length, 2);
+  const probe = openProbe(openSandbox(f.root), budget, undefined, undefined, undefined, true);
+  try {
+    const command = probe.archive.lookup(sourceEventId('resume-command', fresh.inputs[0]!.source.eventId));
+    assert.ok(command);
+    assert.deepEqual(JSON.parse(probe.archive.read(command).text.slice(8)), { relatedRunId: runId, acceptDuplicateRisk: true, input: newText });
+  } finally { probe.close(); }
 });
 
 test('session /window after a completed turn schedules a Core window before the next plain input sends', async t => {

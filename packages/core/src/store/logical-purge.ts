@@ -449,6 +449,40 @@ function returnedTargetSource(name: string, modelResult: string, evidence: Archi
   return false;
 }
 
+// The CLI archives the exact recovery command before appending its decoded input.
+// A legacy command with no paired event ID is discovery evidence only.
+function resumeCommandCopies(rows: Map<string, Row[]>, carriers: PurgeCarrier[]) {
+  const runs = new Map(rows.get('request_runs')!.filter(r => r.related_run_id && r.owner_kind === 'session').map(r => [r.run_id, r]));
+  const firstInputs = new Map<string, { parent: string; source: SourceAck }>();
+  for (const r of rows.get('request_events')!) {
+    const run = runs.get(r.run_id);
+    if (!run || r.kind !== 'agent/event@v1' || typeof r.payload !== 'string' || firstInputs.has(String(r.run_id))) continue;
+    const event = JSON.parse(r.payload).event;
+    if (event.kind === 'input' && event.source.binding.sessionId === run.owner_id)
+      firstInputs.set(String(r.run_id), { parent: String(run.related_run_id), source: event.source });
+  }
+  const pairs = new Map<string, string>(), unresolved: [string, string][] = [];
+  for (const carrier of carriers) if (carrier.role === 'source') {
+    const commands = carrier.entries.filter(e => (e.value as { role: string }).role === 'user' && e.content?.startsWith('/resume '));
+    if (!commands.length) continue;
+    const inputs = new Map(carrier.entries.filter(e => e.source && (e.value as { role: string }).role === 'user')
+      .map(e => [sourceEventId('resume-command', e.id), e]));
+    for (const command of commands) {
+      let parsed;
+      try { parsed = JSON.parse(command.content!.slice(8)); } catch { continue; }
+      if (!parsed || typeof parsed.input !== 'string' || typeof parsed.relatedRunId !== 'string' || typeof parsed.acceptDuplicateRisk !== 'boolean') continue;
+      const input = inputs.get(command.id), locator = command.source!.locator;
+      if (input?.source && sameBinding(command.source!.binding, input.source.binding) && input.content === parsed.input) {
+        pairs.set(locator, input.source.locator); pairs.set(input.source.locator, locator);
+      } else for (const { parent, source } of firstInputs.values()) {
+        if (parent === parsed.relatedRunId && sameBinding(command.source!.binding, source.binding) && source.contentHash === sha256(parsed.input))
+          unresolved.push([locator, source.locator]);
+      }
+    }
+  }
+  return { pairs, unresolved };
+}
+
 // A file receipt names a physical file, not a version. Match the read to a
 // completed registered write before its admission, and verify the delivered bytes.
 function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence: ArchiveEvidence,
@@ -530,7 +564,7 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
 function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected: Map<string, Row[]>,
   assembliesByDigest: Map<string, Row[]>, evidence: ArchiveEvidence, ruleLines: ReadonlyMap<string, string>,
   guidance: Map<Row, { source: SourceAck; snapshot: InstructionSnapshot }>, fileReads: ReturnType<typeof fileReadDependencies>,
-  interruptedReplies: ReadonlyMap<string, SQLInputValue>) {
+  interruptedReplies: ReadonlyMap<string, SQLInputValue>, resumePairs: ReadonlyMap<string, string>) {
   const revisions = rows.get('memory_revisions')!;
   const locators = new Set<string>(), recordIds = new Set<SQLInputValue>([recordId]);
   const attempts = new Map(rows.get('request_attempts')!.map(row => [row.attempt_id, row]));
@@ -557,6 +591,7 @@ function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected:
     for (const member of members) if (sets.has(member.conflict_set_id)) recordIds.add(member.record_id!);
     const ownedRevisions = revisions.filter(row => recordIds.has(row.record_id!));
     for (const row of ownedRevisions) locators.add(String(row.source_locator));
+    for (const [source, copy] of resumePairs) if (locators.has(source)) locators.add(copy);
     const revisionIds = new Set(ownedRevisions.map(row => row.revision_id));
     // Context or corroboration is a dependency of this revision. Its producing
     // ledger is affected, but it does not transfer ownership of other memories.
@@ -835,6 +870,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
       'purge-guidance-evidence-gap');
     guidance.set(row, { source, snapshot }); producers.set(source.locator, String(row.run_id));
   }
+  const resume = resumeCommandCopies(rows, carriers);
   const fileReads = fileReadDependencies(rows.get('request_events')!, carriers, evidence,
     new Map([...guidance].map(([row, frozen]) => [row.assembly_id!, frozen])));
   const sourceShapes = new Map<string, Set<string>>(), shapeByLocator = new Map<string, string>();
@@ -883,7 +919,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     ...entry.content === undefined ? [] : dependencyValues(entry.content, qualifiedSources, evidence).map(value => sha256(value)),
   ]));
   let proof: ReturnType<typeof authorizedSources> | undefined;
-  const ownership = () => proof ??= authorizedSources(recordId, rows, selected, assembliesByDigest, evidence, ruleLines, guidance, fileReads, interruptedReplies);
+  const ownership = () => proof ??= authorizedSources(recordId, rows, selected, assembliesByDigest, evidence, ruleLines, guidance, fileReads, interruptedReplies, resume.pairs);
   let changed = true;
   while (changed) {
     changed = false;
@@ -935,7 +971,8 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
       const producedDependency = producer && (ownership().locators.has(entry.source!.locator) || ownership().dependentReceipts.has(entry.source!.locator));
       if (producer && !producedDependency) continue;
       const structuralCopy = !producer && intersects(refs.subtrees, ownedShapes);
-      if (!producedDependency && !entryValues[ci]![ei]!.some(value => tokens.has(value)) && !intersects(refs.policyRefs, removedPolicyRefs)
+      const resumeCopy = entry.source && resume.pairs.has(entry.source.locator) && ownership().locators.has(entry.source.locator);
+      if (!producedDependency && !resumeCopy && !entryValues[ci]![ei]!.some(value => tokens.has(value)) && !intersects(refs.policyRefs, removedPolicyRefs)
         && !structuralCopy && !byRequest) continue;
       selectedEntries.add(key); changed = true;
       if (entry.source) selectedLocators.add(entry.source.locator);
@@ -1006,6 +1043,8 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
   // A complete independent source can retain its own bytes. A separate partial
   // copy referencing a digest shared by selected and retained sources cannot be
   // assigned to either: stop before approval rather than erase or overlook it.
+  for (const [a, b] of [...resume.pairs, ...resume.unresolved])
+    check(selectedLocators.has(a) === selectedLocators.has(b), 'purge-resume-input-ownership-unresolved');
   const mixedRequests = new Set([...provenInputs].map(row => String(row.payload_hash)).filter(hash => !erasedInputDigests.has(hash)));
   if (mixedRequests.size) {
     for (const [ci, carrier] of carriers.entries()) for (const [ei, entry] of carrier.entries.entries()) {

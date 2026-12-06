@@ -3,7 +3,7 @@ import { lstatSync, mkdtempSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { AgentRun, GuidanceSession, check, fileIdentity, sameFile, sha256 } from '@euler/core';
+import { AgentRun, GuidanceSession, check, fileIdentity, sameFile, sha256, sourceEventId } from '@euler/core';
 import type { Binding, FileCapability, FileDecision, MemoryDiscoveryApproval } from '@euler/core';
 import { createFileToolHost } from './file-tools.ts';
 import filesFixture from '../../../fixtures/controlled-files.json' with { type: 'json' };
@@ -280,10 +280,11 @@ export async function runInteractiveSession(sandbox: Sandbox, options: { binding
         check(await corrections.deliver() && owner.deliver(), 'operation-presentation-recovery-required');
         check(live?.epoch === inputEpoch, 'input-cancelled');
         const resume = line.startsWith('/resume ') ? JSON.parse(line.slice(8)) as { relatedRunId: string; acceptDuplicateRisk: boolean; input: string } : null;
+        const eventId = randomUUID();
         if (resume) {
           check(!pumping && Object.keys(resume).sort().join(',') === 'acceptDuplicateRisk,input,relatedRunId'
             && typeof resume.input === 'string' && typeof resume.acceptDuplicateRisk === 'boolean', 'invalid-session-resume');
-          probe.archive.append(randomUUID(), line);
+          probe.archive.append(sourceEventId('resume-command', eventId), line);
           probe.store.requestStatus(probe.activity, resume.relatedRunId);
           await capture.close(); await historian?.close();
           check(live?.epoch === inputEpoch, 'input-cancelled');
@@ -293,7 +294,6 @@ export async function runInteractiveSession(sandbox: Sandbox, options: { binding
         const text = resume?.input ?? control?.[2] ?? line;
         check(resume || control || !line.startsWith('/'), 'unknown-session-command');
         check(text.length > 0, 'invalid-input');
-        const eventId = randomUUID();
         if (!resume && run?.status().terminal === 'completed') run = run.continue(eventId, text, mode === 'queue' ? 'queue' : 'steer');
         else if (!resume && run) run.receive(eventId, text, mode);
         else {

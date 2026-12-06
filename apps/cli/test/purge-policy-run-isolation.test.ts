@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { AgentRun, CaptureRun, DEFAULT_BUDGET, fileIdentity, GuidanceSession, requireProject, sha256 } from '@euler/core';
+import { AgentRun, CaptureRun, DEFAULT_BUDGET, fileIdentity, GuidanceSession, requireProject, sha256, sourceEventId } from '@euler/core';
 import type { EvolutionProposal, FileCapability, ModelReply, PurgeManifest, SourceAck, SourceSearchPage, ToolCall } from '@euler/core';
 import { pumpAgent } from '../src/agent-pump.ts';
 import { createFileToolHost } from '../src/file-tools.ts';
@@ -115,22 +115,47 @@ function seedCandidateReference(root: string, kind: 'payload' | 'assembly' | 'pa
   } finally { a.close(); }
 }
 
-function seedInterruptedReply(root: string) {
+function seedResume(root: string, legacy = false) {
   const probe = openProbe(openSandbox(root), budget, undefined, undefined, undefined, true);
   try {
-    const run = new AgentRun(probe.store, probe.activity, { binding: probe.binding, source: probe.archive }, route, budget);
+    const host = { binding: probe.binding, source: probe.archive };
+    const parent = new AgentRun(probe.store, probe.activity, host, route, budget);
+    parent.receive(randomUUID(), 'Prepare the independent plan.'); parent.cancel();
+    const recovery = { relatedRunId: parent.runId, acceptDuplicateRisk: false };
+    const input = 'Check the recovery notes.', id = randomUUID();
+    const command = probe.archive.append(legacy ? randomUUID() : sourceEventId('resume-command', id), '/resume ' + JSON.stringify({ ...recovery, input }));
+    const child = new AgentRun(probe.store, probe.activity, host, route, budget, { recovery });
+    const target = capture(probe, child.receive(id, input), 'The recovery note needs attention.'); child.cancel();
+    return { command, target, parent: probe.store.requestStatus(probe.activity, parent.runId) };
+  } finally { probe.close(); }
+}
+
+function seedInterruptedReply(root: string, grantBound = false) {
+  const probe = openProbe(openSandbox(root), budget, undefined, undefined, undefined, true);
+  try {
+    let discoveryGrantId: string | undefined;
+    if (grantBound) {
+      const goalText = 'Read the approved inventory archive.', goal = probe.archive.append(randomUUID(), goalText);
+      const intent = probe.store.transitionIntent(probe.activity, null, goal, { status: 'active', step: 'analysis' }, goalText);
+      const projectIds = [requireProject(probe.binding)];
+      const consent = probe.archive.append(randomUUID(), JSON.stringify({ schema: 'memory-discovery-approval@1',
+        intentId: intent.intentId, goalEventId: goal.eventId, projectIds, targets: {}, maxResults: 8, maxBytes: 131072 }));
+      discoveryGrantId = probe.store.authorizeMemoryDiscovery(probe.activity, consent, projectIds, 8).grantId;
+    }
+    const run = new AgentRun(probe.store, probe.activity, { binding: probe.binding, source: probe.archive, ...(discoveryGrantId && { discoveryGrantId }) }, route, budget);
     run.receive(randomUUID(), 'Check the current independent inventory.');
     const request = run.nextModel()!, attempt = run.startModel(request, request.payload, probe.transport.kind);
     assert.ok(run.maySend(attempt.attemptId, request.payload));
     probe.transport.send(request.payload, attempt);
     const queued = run.receive(randomUUID(), 'Review the forecast on the next round.', 'queue');
     const target = capture(probe, queued, 'The forecast review was queued.');
-    // Stop at the durable boundary between archiving the reply and settling its attempt.
-    const output = probe.archive.append(attempt.attemptId, JSON.stringify(reply), 'assistant');
+    if (grantBound) run.finishModel(attempt.attemptId, reply);
+    // Without the grant, stop between archiving the reply and settling its attempt.
+    const output = grantBound ? run.status().responses[0]!.source : probe.archive.append(attempt.attemptId, JSON.stringify(reply), 'assistant');
     const ledger = probe.store.requestStatus(probe.activity, run.runId);
-    assert.equal(ledger.attempts[0]!.outcome, 'unknown-sent');
+    assert.equal(ledger.attempts[0]!.outcome, grantBound ? 'received' : 'unknown-sent');
     assert.ok(!ledger.assemblies[0]!.sources.some(ref => ref.locator === queued.locator));
-    return { target, output, runId: run.runId };
+    return { target, output, runId: run.runId, ledger };
   } finally { probe.close(); }
 }
 
@@ -469,7 +494,8 @@ function seedGuidance(root: string) {
   } finally { probe.close(); }
 }
 
-const seeds = { runs: seedRuns, 'interrupted-reply': seedInterruptedReply, 'proposal-search': seedProposalSearch, 'file-readback': seedFileReadback,
+const seeds = { runs: seedRuns, resume: seedResume, 'legacy-resume': (root: string) => seedResume(root, true), 'interrupted-reply': seedInterruptedReply,
+  'retained-grant': (root: string) => seedInterruptedReply(root, true), 'proposal-search': seedProposalSearch, 'file-readback': seedFileReadback,
   'unbound-file': (root: string, projectRoot: string) => seedFileReadback(root, projectRoot, true),
   'candidate-reference': seedCandidateReference, 'no-claim': seedNoClaimCapture,
   'source.search': (root: string) => seedForegroundRetrieval(root, 'source.search'),
@@ -750,6 +776,40 @@ if (process.argv[2] === 'seed') {
         assert.deepEqual(probe.store.readEvolutionProposal(probe.activity, original.proposalId), original);
         assert.equal(JSON.parse(probe.archive.read(independent.output).text).modelResult, independent.modelResult);
         assert.deepEqual(probe.store.requestStatus(probe.activity, independent.runId), independent.ledger);
+      } finally { probe.close(); }
+    } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
+  });
+
+  for (const kind of ['resume', 'legacy-resume'] as const) test(`purge resolves only bound command and input archives: ${kind}`, async () => {
+    const sandbox = createSandbox();
+    try {
+      const { command, target, parent } = seed(sandbox.root, kind);
+      if (kind === 'legacy-resume') assertPurgeRejected(sandbox.root, target.recordId, 'purge-resume-input-ownership-unresolved');
+      else await approvedPurge(sandbox.root, target.recordId, manifest => {
+        const ids = manifest.carriers.filter(c => c.role === 'source').flatMap(c => c.entries.map(e => e.id));
+        assert.ok(ids.includes(command.eventId) && ids.includes(target.source.eventId));
+      });
+      const probe = openProbe(sandbox, budget, undefined, undefined, undefined, true);
+      try {
+        assert.deepEqual(probe.archive.lookup(command.eventId), kind === 'resume' ? null : command);
+        assert.deepEqual(probe.archive.lookup(target.source.eventId), kind === 'resume' ? null : target.source);
+        assert.deepEqual(probe.store.requestStatus(probe.activity, parent.run.runId), parent);
+      } finally { probe.close(); }
+    } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
+  });
+
+  test('a preserved reply keeps its source-access ledger when a queued-input purge is declined before approval', () => {
+    const sandbox = createSandbox();
+    try {
+      const { target, output, runId, ledger } = seed(sandbox.root, 'retained-grant');
+      assert.ok(ledger.events.some(e => e.kind === 'agent/event@v1' && JSON.parse(e.payload).event.kind === 'source-access'
+        && JSON.parse(e.payload).event.sourceEventId === output.eventId));
+      assertPurgeRejected(sandbox.root, target.recordId, 'purge-source-access-ownership-unresolved');
+      const probe = openProbe(sandbox, budget, undefined, undefined, undefined, true);
+      try {
+        assert.deepEqual(probe.store.readMemory(probe.activity, target.recordId), target);
+        assert.deepEqual(probe.archive.lookup(output.eventId), output);
+        assert.deepEqual(probe.store.requestStatus(probe.activity, runId), ledger);
       } finally { probe.close(); }
     } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
   });
