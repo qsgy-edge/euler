@@ -297,7 +297,10 @@ function seedProposalSearch(root: string) {
     const revised = publish(target.source, 'List cobalt stock.', original);
     assert.equal(revised.version, original.version + 1);
     probe.store.drainSourceProjection(probe.activity);
-    return { target, original, revised, independent: search(original, 'quartz'), affected: search(revised, 'cobalt') };
+    const expand = (proposal: EvolutionProposal) => foregroundRetrieval(probe, { id: 'inspect-version', name: 'source.expand',
+      arguments: { unitId: proposal.proposalId, offset: 3, limit: 18 } });
+    return { target, original, revised, independent: search(original, 'quartz'), affected: search(revised, 'cobalt'),
+      affectedVersion: expand(revised), independentVersion: expand(original) };
   } finally { probe.close(); }
 }
 
@@ -707,20 +710,23 @@ if (process.argv[2] === 'seed') {
   test('project search purge follows the returned proposal version and preserves the earlier version', async () => {
     const sandbox = createSandbox();
     try {
-      const { target, original, revised, affected, independent } = seed(sandbox.root, 'proposal-search');
+      const { target, original, revised, affected, independent, affectedVersion, independentVersion } = seed(sandbox.root, 'proposal-search');
       await approvedPurge(sandbox.root, target.recordId, manifest => {
         assert.deepEqual(manifest.records.map(r => r.recordId), [target.recordId]);
         assert.equal(manifest.database.find(entry => entry.table === 'evolution_proposals')?.count, 1);
         const entries = manifest.carriers.filter(c => c.role === 'source').flatMap(c => c.entries);
-        assert.ok(entries.some(e => e.id === affected.output.eventId && e.hash === affected.output.hash));
-        assert.equal(entries.some(e => e.id === independent.output.eventId), false);
+        for (const ack of [affected.output, affectedVersion.declaration, affectedVersion.output])
+          assert.ok(entries.some(e => e.id === ack.eventId && e.hash === ack.hash), ack.locator);
+        for (const ack of [independent.output, independentVersion.declaration, independentVersion.output])
+          assert.equal(entries.some(e => e.id === ack.eventId), false);
       });
       const probe = openProbe(sandbox, budget, undefined, undefined, undefined, true);
       try {
         probe.store.auditStore(probe.activity);
         assert.throws(() => probe.store.readMemory(probe.activity, target.recordId));
         assert.throws(() => probe.store.readEvolutionProposal(probe.activity, revised.proposalId));
-        assert.equal(probe.archive.lookup(affected.output.eventId), null);
+        for (const ack of [affected.output, affectedVersion.declaration, affectedVersion.output]) assert.equal(probe.archive.lookup(ack.eventId), null);
+        for (const ack of [independentVersion.declaration, independentVersion.output]) assert.deepEqual(probe.archive.lookup(ack.eventId), ack);
         assert.deepEqual(probe.store.readEvolutionProposal(probe.activity, original.proposalId), original);
         assert.equal(JSON.parse(probe.archive.read(independent.output).text).modelResult, independent.modelResult);
         assert.deepEqual(probe.store.requestStatus(probe.activity, independent.runId), independent.ledger);

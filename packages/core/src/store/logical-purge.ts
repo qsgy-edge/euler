@@ -662,8 +662,14 @@ function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected:
         if (!output) continue;
         if (event.calls.some((call: { name: string; callId: string }) => call.name === 'source.expand')) {
           const raw = evidence.bodies.get(output.locator), reply = raw && JSON.parse(raw);
-          for (const call of reply?.calls ?? []) if (call.name === 'source.expand' && (evidence.sources.get(call.arguments?.eventId) ?? []).some(ack =>
-            ack.binding.sessionId === output.binding.sessionId && locators.has(ack.locator))) dependentReceipts.add(output.locator);
+          for (const call of reply?.calls ?? []) {
+            if (call.name !== 'source.expand' || !event.calls.some((declared: { callId: string; name: string; argumentsHash: string }) =>
+              declared.callId === call.id && declared.name === call.name && declared.argumentsHash === sha256(JSON.stringify(call.arguments)))) continue;
+            const args = call.arguments;
+            const localSource = (evidence.sources.get(args.eventId) ?? []).some(ack =>
+              ack.binding.sessionId === output.binding.sessionId && locators.has(ack.locator));
+            if (localSource || publications.has(args.unitId) || recordIds.has(args.recordId)) dependentReceipts.add(output.locator);
+          }
         }
         if (contextLocators.has(output.locator)) ledgerRuns.add(String(row.run_id));
         if (!locators.has(output.locator) && !producedBy.has(attempt.assembly_id!)) continue;
