@@ -529,7 +529,8 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
 // original source -> memory/policy/request -> actual, unambiguous packet bytes.
 function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected: Map<string, Row[]>,
   assembliesByDigest: Map<string, Row[]>, evidence: ArchiveEvidence, ruleLines: ReadonlyMap<string, string>,
-  guidance: Map<Row, { source: SourceAck; snapshot: InstructionSnapshot }>, fileReads: ReturnType<typeof fileReadDependencies>) {
+  guidance: Map<Row, { source: SourceAck; snapshot: InstructionSnapshot }>, fileReads: ReturnType<typeof fileReadDependencies>,
+  interruptedReplies: ReadonlyMap<string, SQLInputValue>) {
   const revisions = rows.get('memory_revisions')!;
   const locators = new Set<string>(), recordIds = new Set<SQLInputValue>([recordId]);
   const attempts = new Map(rows.get('request_attempts')!.map(row => [row.attempt_id, row]));
@@ -615,6 +616,7 @@ function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected:
       if (assemblies.every(row => producedBy.has(row.assembly_id!)))
         for (const locator of packets.get(hash) ?? []) locators.add(locator);
     }
+    for (const [locator, assemblyId] of interruptedReplies) if (producedBy.has(assemblyId)) locators.add(locator);
     // Tool results belong to the response that actually declared the call in
     // that run. Identical provider call IDs in two runs are independent.
     const ruleCommands = new Map<string, SourceAck>();
@@ -786,6 +788,9 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     for (const row of tableRows) if (typeof row[column] === 'string' && allSources.has(row[column] as string))
       qualifiedSources.set(row[column] as string, allSources.get(row[column] as string)!);
   }
+  const sessionAttempts = new Map(db.prepare(`SELECT a.attempt_id,a.assembly_id,a.run_id,r.owner_id FROM request_attempts a
+    JOIN request_runs r ON r.run_id=a.run_id WHERE r.owner_kind='session' AND r.redacted=0`).all().map(row => [row.attempt_id, row]));
+  for (const id of sessionAttempts.keys()) if (allSources.has(String(id))) qualifiedSources.set(String(id), allSources.get(String(id))!);
   const policies = rows.get('owner_policies')!;
   const evidence = { sources: allSources, bodies: sourceBodies };
   const policyTexts = new Map(policies.map(row => [row, copyReferences(String(row.body), allSources, evidence, true)]));
@@ -808,6 +813,16 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
       : event?.kind === 'file-approved' || event?.kind === 'file-reconciled' ? event.source : undefined;
     const ack = exactSource(source, allSources);
     if (ack) producers.set(ack.locator, String(row.run_id));
+  }
+  // The response archive is durable before the response event. A ledger address
+  // alone must not erase it or its independent source_appends witness.
+  const interruptedReplies = new Map<string, SQLInputValue>();
+  for (const carrier of carriers) if (carrier.role === 'source') for (const entry of carrier.entries) {
+    const source = entry.source, attempt = sessionAttempts.get(entry.id);
+    if (!source || !attempt || attempt.owner_id !== source.binding.sessionId || (entry.value as { role: string }).role !== 'assistant'
+      || producers.has(source.locator)) continue;
+    producers.set(source.locator, String(attempt.run_id));
+    interruptedReplies.set(source.locator, attempt.assembly_id!);
   }
   const guidance = new Map<Row, { source: SourceAck; snapshot: InstructionSnapshot }>();
   for (const row of rows.get('request_assemblies')!) if (row.route === 'guidance-acceptance') {
@@ -868,7 +883,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     ...entry.content === undefined ? [] : dependencyValues(entry.content, qualifiedSources, evidence).map(value => sha256(value)),
   ]));
   let proof: ReturnType<typeof authorizedSources> | undefined;
-  const ownership = () => proof ??= authorizedSources(recordId, rows, selected, assembliesByDigest, evidence, ruleLines, guidance, fileReads);
+  const ownership = () => proof ??= authorizedSources(recordId, rows, selected, assembliesByDigest, evidence, ruleLines, guidance, fileReads, interruptedReplies);
   let changed = true;
   while (changed) {
     changed = false;

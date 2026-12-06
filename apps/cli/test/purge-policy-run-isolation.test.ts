@@ -115,6 +115,25 @@ function seedCandidateReference(root: string, kind: 'payload' | 'assembly' | 'pa
   } finally { a.close(); }
 }
 
+function seedInterruptedReply(root: string) {
+  const probe = openProbe(openSandbox(root), budget, undefined, undefined, undefined, true);
+  try {
+    const run = new AgentRun(probe.store, probe.activity, { binding: probe.binding, source: probe.archive }, route, budget);
+    run.receive(randomUUID(), 'Check the current independent inventory.');
+    const request = run.nextModel()!, attempt = run.startModel(request, request.payload, probe.transport.kind);
+    assert.ok(run.maySend(attempt.attemptId, request.payload));
+    probe.transport.send(request.payload, attempt);
+    const queued = run.receive(randomUUID(), 'Review the forecast on the next round.', 'queue');
+    const target = capture(probe, queued, 'The forecast review was queued.');
+    // Stop at the durable boundary between archiving the reply and settling its attempt.
+    const output = probe.archive.append(attempt.attemptId, JSON.stringify(reply), 'assistant');
+    const ledger = probe.store.requestStatus(probe.activity, run.runId);
+    assert.equal(ledger.attempts[0]!.outcome, 'unknown-sent');
+    assert.ok(!ledger.assemblies[0]!.sources.some(ref => ref.locator === queued.locator));
+    return { target, output, runId: run.runId };
+  } finally { probe.close(); }
+}
+
 function seedNestedSourceObject(root: string) {
   const probe = openProbe(openSandbox(root), budget, undefined, undefined, undefined, true);
   try {
@@ -450,7 +469,7 @@ function seedGuidance(root: string) {
   } finally { probe.close(); }
 }
 
-const seeds = { runs: seedRuns, 'proposal-search': seedProposalSearch, 'file-readback': seedFileReadback,
+const seeds = { runs: seedRuns, 'interrupted-reply': seedInterruptedReply, 'proposal-search': seedProposalSearch, 'file-readback': seedFileReadback,
   'unbound-file': (root: string, projectRoot: string) => seedFileReadback(root, projectRoot, true),
   'candidate-reference': seedCandidateReference, 'no-claim': seedNoClaimCapture,
   'source.search': (root: string) => seedForegroundRetrieval(root, 'source.search'),
@@ -731,6 +750,24 @@ if (process.argv[2] === 'seed') {
         assert.deepEqual(probe.store.readEvolutionProposal(probe.activity, original.proposalId), original);
         assert.equal(JSON.parse(probe.archive.read(independent.output).text).modelResult, independent.modelResult);
         assert.deepEqual(probe.store.requestStatus(probe.activity, independent.runId), independent.ledger);
+      } finally { probe.close(); }
+    } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
+  });
+
+  test('an interrupted independent reply and its durable witness survive redacting the queued input ledger', async () => {
+    const sandbox = createSandbox();
+    try {
+      const { target, output, runId } = seed(sandbox.root, 'interrupted-reply');
+      await approvedPurge(sandbox.root, target.recordId, manifest => {
+        assert.ok(!manifest.carriers.filter(c => c.role === 'source').some(c => c.entries.some(e => e.id === output.eventId)));
+      });
+      const probe = openProbe(sandbox, budget, undefined, undefined, undefined, true);
+      try {
+        assert.deepEqual(probe.archive.lookup(output.eventId), output);
+        assert.throws(() => probe.store.requestStatus(probe.activity, runId), /request-logically-purged/);
+        const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'), { readOnly: true });
+        try { assert.ok(db.prepare("SELECT 1 FROM source_appends WHERE source_owner=? AND source_event_id=? AND status='durable'").get(output.binding.sessionId, output.eventId)); }
+        finally { db.close(); }
       } finally { probe.close(); }
     } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
   });
