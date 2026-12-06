@@ -490,6 +490,7 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
   const reads: { writers: ControlledFile[]; source: SourceAck | undefined; runId: string; verified: boolean }[] = [];
   const files = carriers.filter(c => c.role === 'project-output').map(carrier => ({ carrier,
     writers: carrier.entries.map(e => e.value as ControlledFile).filter(w => typeof w.runId === 'string') }));
+  const catalogCalls = new Map<string, string>();
   const prepared = new Map<string, { admission: FileAdmission; order: number }>();
   const writes = new Map<ControlledFile, { order: number; text: string }>();
   const writerKey = (w: ControlledFile) => JSON.stringify([w.runId, w.callId]);
@@ -515,6 +516,24 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
     }
     if (row.kind !== 'agent/event@v1') continue;
     const event = payload.event;
+    if (event.kind === 'response') for (const call of event.calls) {
+      if (call.name === 'skill.search') catalogCalls.set(JSON.stringify([runId, call.callId]), call.argumentsHash);
+    }
+    if (event.kind === 'tool-result' && event.result.outcome === 'success'
+      && catalogCalls.get(JSON.stringify([runId, event.result.callId])) === event.result.argumentsHash) {
+      const ack = exactSource(event.result.source, evidence.sources), raw = ack && evidence.bodies.get(ack.locator);
+      check(raw, 'purge-source-evidence-gap');
+      const archive = JSON.parse(raw);
+      check(archive.callId === event.result.callId && archive.outcome === 'success', 'purge-source-evidence-gap');
+      const page = JSON.parse(archive.modelResult);
+      for (const entry of page.entries) for (const { carrier, writers } of files) {
+        if (entry.ref.entryLocator !== carrier.file.path) continue;
+        const possible = writers.filter(w => prepared.has(writerKey(w)) && w.ownerId === entry.ref.ownerId && w.writeProof?.hash === entry.ref.hash);
+        // A catalog ref has no physical file/version witness. Finding an actual returned version
+        // is a reason to stop, not authority to erase the result of an independent search.
+        if (possible.length) reads.push({ writers: possible, source: ack, runId, verified: false });
+      }
+    }
     if (event.kind === 'file-prepared') {
       prepared.set(JSON.stringify([runId,event.admission.callId]), { admission: event.admission, order }); continue;
     }

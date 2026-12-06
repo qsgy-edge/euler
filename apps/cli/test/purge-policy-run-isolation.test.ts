@@ -402,6 +402,41 @@ async function seedFileReadback(root: string, projectRoot: string, queued = fals
   } finally { probe.close(); }
 }
 
+async function seedCatalog(root: string, projectRoot: string) {
+  const probe = openProbe(openSandbox(root), budget, undefined, undefined, undefined, true);
+  try {
+    const projectId = requireProject(probe.binding), bound = { path: projectRoot, identity: fileIdentity(projectRoot) };
+    const files: FileCapability = { schema: 'file-capability@1', grantId: randomUUID(), binding: probe.binding, root: bound,
+      source: probe.archive.append(randomUUID(), 'Use the approved skills directory.', 'user') };
+    const writer = new AgentRun(probe.store, probe.activity, { binding: probe.binding, source: probe.archive, files }, route, budget);
+    const path = join('.agents', 'skills', 'cobalt', 'SKILL.md'), description = 'Independent cobalt inventory requirements.';
+    mkdirSync(join(projectRoot, '.agents', 'skills', 'cobalt'), { recursive: true });
+    writer.receive(randomUUID(), 'Save the cobalt skill.');
+    const content = `---\nname: cobalt\ndescription: ${description}\n---\nReview the inventory.\n`;
+    let turn = 0;
+    const written = await pumpAgent(writer, { ...createFileToolHost(async () => 'approved'), async *stream(request, _signal, authorize) {
+      probe.transport.send(request.payload, authorize(request.payload, probe.transport.kind));
+      yield { kind: 'complete', reply: turn++ ? reply : { text: '', calls: [{ id: 'write-cobalt', name: 'file.write', arguments: { path, content } }], stop: 'tools' } };
+    }, async execute() { throw new Error('unexpected-non-file-tool'); } });
+    assert.equal(written.tools[0]?.result?.outcome, 'success');
+    const guidance = new GuidanceSession(probe.store, probe.activity, probe.archive,
+      { dataRoot: probe.activity.root, projects: [{ projectId, root: bound }], sources: [], sharedSkills: null });
+    const reader = new AgentRun(probe.store, probe.activity, { binding: probe.binding, source: probe.archive,
+      guidance: { session: guidance, targets: [{ projectId, path: projectRoot }], operation: { name: 'synthetic.read', targets: [projectRoot] } } }, route, budget);
+    reader.receive(randomUUID(), 'List the inventory skills.');
+    const request = reader.nextModel()!, attempt = reader.startModel(request, request.payload);
+    assert.ok(reader.maySend(attempt.attemptId, request.payload));
+    reader.finishModel(attempt.attemptId, { text: '', calls: [{ id: 'search', name: 'skill.search', arguments: { query: 'cobalt' } }], stop: 'tools' });
+    assert.ok(reader.startTool('search')); const result = reader.coreToolResult('search')!;
+    assert.equal(result.outcome, 'success', result.modelResult);
+    assert.equal(JSON.parse(result.modelResult).entries[0].description, description);
+    reader.finishTool('search', result.modelResult);
+    const source = reader.status().tools[0]!.result!.source;
+    const target = capture(probe, written.responses[0]!.source, 'Store the reviewed skill.');
+    return { target, source, content, path: join(projectRoot, path), ledger: probe.store.requestStatus(probe.activity, reader.runId) };
+  } finally { probe.close(); }
+}
+
 function seedPartialExcerpts(root: string) {
   const sandbox = openSandbox(root), binding = bindingOf(sandbox);
   const bindingB = { ...binding, sessionId: randomUUID(), branchId: randomUUID() };
@@ -495,7 +530,7 @@ function seedGuidance(root: string) {
 }
 
 const seeds = { runs: seedRuns, resume: seedResume, 'legacy-resume': (root: string) => seedResume(root, true), 'interrupted-reply': seedInterruptedReply,
-  'retained-grant': (root: string) => seedInterruptedReply(root, true), 'proposal-search': seedProposalSearch, 'file-readback': seedFileReadback,
+  'retained-grant': (root: string) => seedInterruptedReply(root, true), 'proposal-search': seedProposalSearch, 'file-readback': seedFileReadback, catalog: seedCatalog,
   'unbound-file': (root: string, projectRoot: string) => seedFileReadback(root, projectRoot, true),
   'candidate-reference': seedCandidateReference, 'no-claim': seedNoClaimCapture,
   'source.search': (root: string) => seedForegroundRetrieval(root, 'source.search'),
@@ -507,7 +542,7 @@ const seeds = { runs: seedRuns, resume: seedResume, 'legacy-resume': (root: stri
   'active-reference': (root: string) => seedPolicyReference(root, false),
   'historical-reference': (root: string) => seedPolicyReference(root, true) };
 
-function seed<K extends keyof typeof seeds>(root: string, kind: K, ...args: K extends 'file-readback' | 'unbound-file' ? [string] : []): Awaited<ReturnType<(typeof seeds)[K]>> {
+function seed<K extends keyof typeof seeds>(root: string, kind: K, ...args: K extends 'file-readback' | 'unbound-file' | 'catalog' ? [string] : []): Awaited<ReturnType<(typeof seeds)[K]>> {
   const result = spawnSync(process.execPath, [fileURLToPath(import.meta.url), 'seed', root, kind, ...args],
     { encoding: 'utf8', windowsHide: true, timeout: 30000 });
   assert.equal(result.status, 0, result.stdout + result.stderr);
@@ -545,8 +580,8 @@ function assertPurgeRejected(root: string, recordId: string, reason: string) {
 if (process.argv[2] === 'seed') {
   const root = process.argv[3]!, kind = process.argv[4];
   assert.ok(kind && Object.hasOwn(seeds, kind));
-  console.log(JSON.stringify(kind === 'file-readback' || kind === 'unbound-file' ? await seeds[kind](root, process.argv[5]!)
-    : seeds[kind as Exclude<keyof typeof seeds, 'file-readback' | 'unbound-file'>](root)));
+  console.log(JSON.stringify(kind === 'file-readback' || kind === 'unbound-file' || kind === 'catalog' ? await seeds[kind](root, process.argv[5]!)
+    : seeds[kind as Exclude<keyof typeof seeds, 'file-readback' | 'unbound-file' | 'catalog'>](root)));
 } else {
   test('purging historical policy A preserves both the independent identical reply and the assembly-only request', async () => {
     const sandbox = createSessionSandbox(randomUUID(), randomUUID());
@@ -865,6 +900,21 @@ if (process.argv[2] === 'seed') {
     } finally {
       rmSync(sandbox.root, { recursive: true, force: true }); rmSync(projectRoot, { recursive: true, force: true });
     }
+  });
+
+  test('a returned catalog entry from a managed SKILL.md blocks cleanup without a physical read witness', { skip: process.platform !== 'win32' }, () => {
+    const sandbox = createSandbox(), projectRoot = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-catalog-')));
+    try {
+      const { target, source, content, path, ledger } = seed(sandbox.root, 'catalog', projectRoot);
+      assertPurgeRejected(sandbox.root, target.recordId, 'purge-file-read-ownership-unresolved');
+      const probe = openProbe(sandbox, budget, undefined, undefined, undefined, true);
+      try {
+        assert.deepEqual(probe.archive.lookup(source.eventId), source);
+        assert.equal(readFileSync(path, 'utf8'), content);
+        assert.deepEqual(probe.store.requestStatus(probe.activity, ledger.run.runId), ledger);
+        assert.deepEqual(probe.store.readMemory(probe.activity, target.recordId), target);
+      } finally { probe.close(); }
+    } finally { rmSync(sandbox.root, { recursive: true, force: true }); rmSync(projectRoot, { recursive: true, force: true }); }
   });
 
   test('purge of a controlled report includes its later authorized file.read result', { skip: process.platform !== 'win32' }, async () => {
