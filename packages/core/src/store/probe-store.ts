@@ -1125,6 +1125,22 @@ export class ProbeStore {
     });
   }
 
+  observedRulePublications(activity: Activity, projectId: string, file: { locator: string; version: string; text: string }): string[] {
+    return this.withActivity(activity, () => {
+      this.#projectMembership(projectId);
+      const [dev, ino] = file.version.split(':');
+      const rows = this.#db.prepare(`SELECT publication_id,rule_hash,binding_json FROM project_rule_publications
+        WHERE json_extract(binding_json,'$.projectId')=? AND json_extract(binding_json,'$.path')=? ORDER BY publication_id`).all(projectId, file.locator);
+      const lines = file.text.split(/\r?\n/u).map(line => sha256(line));
+      return rows.flatMap(row => {
+        const binding = JSON.parse(String(row.binding_json));
+        if (binding.ownerId !== this.#binding.ownerId || binding.identity.dev !== dev || binding.identity.ino !== ino
+          || !binding.publicationReceipt || !lines.some(line => sha256(row.publication_id + ':' + line) === row.rule_hash)) return [];
+        return [sourceEventId('observed-rule', String(row.publication_id), binding.publicationReceipt.completedEventId, file.version)];
+      });
+    });
+  }
+
   #projectMembership(projectId: string): { projectId: string; workspaceId: string | null } {
     const row = this.#db.prepare(`SELECT p.owner_id,w.workspace_id,w.owner_id AS workspace_owner
       FROM projects p LEFT JOIN workspace_projects m ON m.project_id=p.project_id
@@ -2629,8 +2645,8 @@ export class ProbeStore {
       check(ledger.run.activityId === activity.id, 'agent-owner-mismatch');
       check(!this.#guidanceOnly(runId), 'guidance-only-authorization');
       if (event.kind === 'tool-started' || event.kind === 'file-prepared' || event.kind === 'file-approved') this.assertToolAdmission(activity, runId);
-      const events = ledger.events.filter(item => item.kind === 'agent/event@v1')
-        .map(item => JSON.parse(item.payload).event as AgentEvent);
+      const agentEvents = ledger.events.filter(item => item.kind === 'agent/event@v1');
+      const events = agentEvents.map(item => JSON.parse(item.payload).event as AgentEvent);
       const result = replayAgent([...events, event], ledger.attempts.length);
       if ('source' in event) this.#validateSource(event.source);
       if (event.kind === 'opened' && event.discoveryGrantId) uuid(event.discoveryGrantId);
@@ -2663,6 +2679,8 @@ export class ProbeStore {
       if (event.kind === 'file-prepared') this.#validateSource(event.admission.source);
       if (event.kind === 'tool-result') this.#validateSource(event.result.source);
       if (event.kind === 'tool-result' && event.result.retrieval) this.#validateMemoryRetrieval(result, event.result);
+      if (event.kind === 'response') check(ledger.attempts.some(attempt => attempt.attemptId === event.attemptId && attempt.outcome === 'received'), 'response-not-received');
+      const recorded = this.#requestEvent(runId, 'agent/event@v1', null, JSON.stringify({ runId, event }), activity.id);
       const receipt = event.kind === 'tool-result' ? event.result.file : event.kind === 'file-reconciled' ? event.receipt : null;
       if (receipt && (event.kind === 'tool-result' || event.kind === 'file-reconciled')) {
         const callId = event.kind === 'tool-result' ? event.result.callId : event.callId;
@@ -2670,7 +2688,10 @@ export class ProbeStore {
         if (file?.admission.ruleHash && file.approved) {
           const { root, target, ruleHash } = file.admission;
           const publicationId = sourceEventId('rule-publication', runId, callId);
+          const prepared = agentEvents[events.findIndex(e => e.kind === 'file-prepared' && e.admission.callId === callId)];
+          check(prepared, 'file-cleanup-evidence-gap');
           this.#recordRulePublication({ runId: null, callId: publicationId,
+            publicationReceipt: { preparedEventId: prepared.eventId, completedEventId: recorded.eventId },
             ownerId: this.#binding.ownerId, projectId: requireProject(this.#binding), root, parent: target.parent,
             path: target.path, identity: receipt.identity, ruleHash: sha256(publicationId + ':' + ruleHash), memoryRefs: file.admission.ruleMemoryIds ?? [],
             responsibility: 'host-project-resource', started: true, state: 'recorded' });
@@ -2691,8 +2712,6 @@ export class ProbeStore {
           this.#db.prepare('INSERT INTO controlled_file_writes VALUES (?,?,?,?)').run(runId, callId, bytes, sha256(bytes));
         }
       }
-      if (event.kind === 'response') check(ledger.attempts.some(attempt => attempt.attemptId === event.attemptId && attempt.outcome === 'received'), 'response-not-received');
-      this.#requestEvent(runId, 'agent/event@v1', null, JSON.stringify({ runId, event }), activity.id);
       if (event.kind === 'terminal') this.#recordTaskMemoryOutcome(activity, runId, event.terminal);
       return result;
     });
@@ -8284,9 +8303,9 @@ export class ProbeStore {
   // The approval's full file can depend on an older rule. Its individual publication must
   // remain discoverable even when purge redacts that writer's entire request ledger.
   #recordRulePublication(file: ControlledFile): void {
-    const { ownerId, projectId, root, parent, path, identity } = file;
+    const { ownerId, projectId, root, parent, path, identity, publicationReceipt } = file;
     this.#db.prepare('INSERT OR IGNORE INTO project_rule_publications VALUES (?,?,?,?)').run(file.callId, file.ruleHash!,
-      JSON.stringify({ ownerId, projectId, root, parent, path, identity }), JSON.stringify(file.memoryRefs ?? []));
+      JSON.stringify({ ownerId, projectId, root, parent, path, identity, publicationReceipt }), JSON.stringify(file.memoryRefs ?? []));
   }
 
   #controlledFiles(): ControlledFile[] {

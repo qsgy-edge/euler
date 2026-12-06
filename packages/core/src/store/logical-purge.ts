@@ -597,6 +597,42 @@ function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected:
     if (!assembliesByDigest.has(hash)) continue;
     const list = packets.get(hash) ?? []; list.push(locator); packets.set(hash, list);
   }
+  const publicationsById = new Map(rows.get('project_rule_publications')!.map(row => [row.publication_id, row]));
+  const events = rows.get('request_events')!;
+  const eventsById = new Map(events.map(row => [row.event_id, row]));
+  const lastSnapshot = new Map<SQLInputValue, number>(), snapshotOrder = new Map<SQLInputValue, { earliest: number | undefined; frozen: number }>();
+  const ruleStart = new Map<string, number>(), ruleEnd = new Map<string, number>();
+  for (const row of events) {
+    if (typeof row.payload !== 'string') continue;
+    const { event, assemblyId } = JSON.parse(row.payload), order = Number(row._rowid);
+    if (row.kind === 'run-authorized') lastSnapshot.set(row.run_id!, order);
+    if (row.kind === 'context/assembly@v1') {
+      snapshotOrder.set(assemblyId, { earliest: lastSnapshot.get(row.run_id!), frozen: order });
+      lastSnapshot.set(row.run_id!, order);
+    }
+    if (row.kind !== 'agent/event@v1') continue;
+    if (event.kind === 'file-prepared' && event.admission.ruleHash) {
+      ruleStart.set(sourceEventId('rule-publication', String(row.run_id), event.admission.callId), order);
+    }
+    const receipt = event.kind === 'tool-result' ? event.result.file : event.kind === 'file-reconciled' ? event.receipt : null;
+    if (!receipt) continue;
+    const id = sourceEventId('rule-publication', String(row.run_id), event.kind === 'tool-result' ? event.result.callId : event.callId);
+    const publication = publicationsById.get(id);
+    if (!publication) continue;
+    const identity = JSON.parse(String(publication.binding_json)).identity;
+    if (receipt.identity.dev === identity.dev && receipt.identity.ino === identity.ino) ruleEnd.set(id, order);
+  }
+  // A prior purge nulls payloads, not the immutable event addresses. Only a
+  // registration made alongside the successful publication can bridge that gap.
+  for (const [id, publication] of publicationsById) {
+    const proof: ControlledFile['publicationReceipt'] = JSON.parse(String(publication.binding_json)).publicationReceipt;
+    if (!proof) continue;
+    const start = eventsById.get(proof.preparedEventId), end = eventsById.get(proof.completedEventId);
+    if (!start || !end || start.kind !== 'agent/event@v1' || end.kind !== start.kind || end.run_id !== start.run_id
+      || Number(start.seq) >= Number(end.seq) || Number(start._rowid) >= Number(end._rowid)) continue;
+    if (runs.get(start.run_id)?.redacted !== 1 || start.payload !== null || end.payload !== null) continue;
+    ruleStart.set(String(id), Number(start._rowid)); ruleEnd.set(String(id), Number(end._rowid));
+  }
   const attributed = (ack: unknown) => {
     const source = exactSource(ack, evidence.sources);
     return source !== undefined && locators.has(source.locator);
@@ -638,9 +674,21 @@ function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected:
       if (ownedIntents.has(row.intent_event_id) || policy && (selected.get('owner_policies') ?? []).some(p => p.version === policy.version
         && p.content_hash === policy.contentHash && p.owner_id === policy.ownerId && p.store_id === policy.storeId && policies.has(p.version))
         || [...snapshot.directives, ...snapshot.resolutions].some(item => attributed(item.source))
-        || snapshot.guidance.some(block => block.kind === 'agents' && published.some(rule => rule.ownerId === block.ownerId
-          && block.scope.kind === 'project' && rule.projectId === block.scope.id && rule.path === block.locator
-          && block.text.split(/\r?\n/u).some(line => sha256(line) === rule.line)))) locators.add(source.locator);
+        || snapshot.guidance.some(block => block.kind === 'agents' && published.some(rule => {
+          if (rule.ownerId !== block.ownerId || block.scope.kind !== 'project' || rule.projectId !== block.scope.id || rule.path !== block.locator
+            || !block.text.split(/\r?\n/u).some(line => sha256(line) === rule.line)) return false;
+          const [dev, ino] = block.version.split(':');
+          if (dev !== rule.identity.dev || ino !== rule.identity.ino) return false;
+          const freeze = snapshotOrder.get(row.assembly_id!), start = ruleStart.get(rule.publicationId), end = ruleEnd.get(rule.publicationId);
+          if (freeze && start !== undefined && freeze.frozen < start) return false;
+          // The file is read before the assembly is appended. If publication falls
+          // inside that interval, the later assembly alone cannot date the bytes.
+          const observed = rule.publicationReceipt && snapshot.observedPublications?.includes(sourceEventId('observed-rule',
+            rule.publicationId, rule.publicationReceipt.completedEventId, block.version));
+          check(freeze && end !== undefined && end < freeze.frozen && (observed || freeze.earliest !== undefined && freeze.earliest > end),
+            'purge-rule-snapshot-ownership-unresolved');
+          return true;
+        }))) locators.add(source.locator);
     }
     for (const row of runs.values()) if (ownedIntents.has(row.intent_event_id)) ledgerRuns.add(String(row.run_id));
     for (const row of rows.get('capture_jobs')!) {
@@ -1200,6 +1248,11 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
 // A verification checksum authenticates that row's evidence list. Other rows
 // can authenticate the same (often empty) list without sharing a source.
 function contentDependencies(table: string, row: Row) {
+  if (table === 'project_rule_publications') {
+    // Receipt addresses survive ledger redaction; they are evidence, not content dependencies.
+    const { publicationReceipt, ...binding } = JSON.parse(String(row.binding_json));
+    return { ...row, binding_json: JSON.stringify(binding) };
+  }
   if (table !== 'verification_runs') return row;
   const { evidence_hash, ...dependencies } = row;
   return dependencies;

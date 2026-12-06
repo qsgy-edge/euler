@@ -17,6 +17,7 @@ export interface ControlledFile {
   runId: string | null; callId: string; ownerId: string; projectId: string;
   root: BoundFile; parent: BoundFile; path: string; identity: FileIdentity | null; source?: SourceAck;
   writeProof?: { grantLocator: string; responseLocator: string; bytes: number; hash: string };
+  publicationReceipt?: { preparedEventId: string; completedEventId: string };
   memoryRefs?: string[];
   ruleHash?: string; responsibility: FileAdmission['cleanup']; started: boolean; state: 'recorded' | 'no_effect' | 'unknown' | 'not_started';
 }

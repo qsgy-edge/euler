@@ -37,6 +37,7 @@ export interface InstructionSnapshot {
   membership: ReturnType<ProbeStore['guidanceMembership']>;
   policy: typeof GUIDANCE_POLICY & { hash: string }; ownerPolicy?: PolicyRef;
   guidance: GuidanceBlock[];
+  observedPublications?: string[];
   activations: SkillActivation[];
   references: SkillReference[];
   problems: string[];
@@ -202,12 +203,17 @@ export class GuidanceSession {
       const membership = this.#store.guidanceMembership(this.#activity, [...new Set(targets.map(target => target.projectId))].sort());
       const dataRoot = verifyRoot(this.#config.dataRoot);
       for (const target of targets) check(this.#config.projects.filter(p => within(p.root.path, target.path)).length === 1, 'guidance-resource-owner-unresolved');
-      const guidance: GuidanceBlock[] = [];
+      const guidance: GuidanceBlock[] = [], observedPublications: string[] = [];
       const problems: string[] = [];
       const add = (path: string, root: string, scope: GuidanceScope, appliesTo: string[], depth: number) => {
         try {
           const file = this.#files.read(path, root, true);
-          if (file) guidance.push({ ...file, kind: 'agents', ownerId: membership.ownerId, scope, targets: appliesTo, depth });
+          if (file) {
+            if (scope.kind === 'project' && file.locator === join(root, 'AGENTS.md')) {
+              observedPublications.push(...this.#store.observedRulePublications(this.#activity, scope.id, file));
+            }
+            guidance.push({ ...file, kind: 'agents', ownerId: membership.ownerId, scope, targets: appliesTo, depth });
+          }
         } catch (error) { problems.push(`guidance-unavailable:${path}:${error instanceof Error ? error.message : 'read-failed'}`); }
       };
       add(join(dataRoot, 'agent', 'AGENTS.md'), dataRoot, { kind: 'global', id: membership.ownerId }, targets.map(t => t.path), 0);
@@ -260,6 +266,7 @@ export class GuidanceSession {
         schema: 'instruction-snapshot@1' as const, task: intent.intentId,
         intent: { eventId: intent.eventId, hash: intent.hash }, configHash: sha256(JSON.stringify(this.#config)), targets: structuredClone(targets), membership,
         policy: { ...GUIDANCE_POLICY, hash: GUIDANCE_POLICY_HASH }, ...(ownerPolicy ? { ownerPolicy } : {}), guidance,
+        ...(observedPublications.length ? { observedPublications } : {}),
         activations: structuredClone(this.#activations), references: structuredClone(this.#references), problems,
         constraints: structuredClone(this.#constraints), resolutions: structuredClone(this.#resolutions), directives: structuredClone(this.#directives),
       };
@@ -269,6 +276,7 @@ export class GuidanceSession {
       if (!fits()) {
         snapshot.problems.push(snapshot.guidance.some(g => g.kind === 'skill') ? 'skill-unavailable:budget' : 'guidance-unavailable:budget');
         snapshot.guidance = [];
+        delete snapshot.observedPublications;
       }
       check(fits(), 'guidance-budget-unavailable');
       if (previous && JSON.stringify({ ...previous.snapshot, cacheEpoch }) === JSON.stringify(snapshot)) return { existing: previous };

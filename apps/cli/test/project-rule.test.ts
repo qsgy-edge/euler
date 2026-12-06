@@ -7,9 +7,11 @@ import { join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { once } from 'node:events';
+import { DatabaseSync } from 'node:sqlite';
 import { createServer } from 'node:http';
 import { AGENT_BUDGET } from '../src/agent-cli.ts';
 import { startCli, sendCommand } from '../src/process-driver.ts';
+import { openSandbox, resourcesOf } from '../src/sandbox.ts';
 import { inspectProjectRuleRanges, sha256 } from '@euler/core';
 import type { PurgeCarrierSelection, PurgeManifest } from '@euler/core';
 
@@ -100,6 +102,18 @@ test('owner rule preview, rejection, publication and selective privacy purge use
   assert.equal((await sendCommand(purge, String(preview.phrase), 'purge-result')).status, 'logical-commit');
   assert.equal((await sendCommand(purge, 'cleanup', 'purge-result')).status, 'controlled-complete');
   assert.equal((await purge.exit).code, 0);
+  const db = new DatabaseSync(resourcesOf(openSandbox(sandbox)).store.path, { readOnly: true });
+  try {
+    const surviving = db.prepare('SELECT binding_json,memory_refs FROM project_rule_publications').all();
+    assert.equal(surviving.length, 1);
+    assert.deepEqual(JSON.parse(String(surviving[0]!.memory_refs)), [second.recordId]);
+    const { publicationReceipt } = JSON.parse(String(surviving[0]!.binding_json));
+    assert.deepEqual(Object.keys(publicationReceipt).sort(), ['completedEventId', 'preparedEventId']);
+    const events = db.prepare('SELECT run_id,payload,kind FROM request_events WHERE event_id IN (?,?) ORDER BY seq')
+      .all(publicationReceipt.preparedEventId, publicationReceipt.completedEventId);
+    assert.equal(events.length, 2); assert.equal(events[0]!.run_id, events[1]!.run_id);
+    assert.ok(events.every(e => e.kind === 'agent/event@v1' && e.payload === null));
+  } finally { db.close(); }
   const retained = readFileSync(file, 'utf8'); assert.equal(retained, ' '.repeat(Buffer.byteLength(rule)) + '\n' + other + '\n另一条手写规则。\n');
   for (const name of readdirSync(sandbox)) assert.ok(!readFileSync(join(sandbox, name)).includes(Buffer.from(rule)), name);
   const create = start(['session-create', '--sandbox', sandbox]); assert.equal((await create.exit).code, 0);
@@ -144,6 +158,37 @@ for (const fault of ['before', 'partial', 'complete']) test(`interrupted rule er
   assert.equal((await sendCommand(resume, 'cleanup', 'purge-result')).status, 'controlled-complete');
   assert.equal((await resume.exit).code, 0);
   assert.equal(readFileSync(file, 'utf8'), other + '\r\n' + ' '.repeat(Buffer.byteLength(rule)) + '\r\n');
+});
+
+test('a snapshot of a handwritten rule predating publication keeps its archive and ledger', { skip: process.platform !== 'win32' }, async t => {
+  const { cli, start, sandbox, file, root, bind } = await setup(t);
+  writeFileSync(file, 'Original manual rule:\n' + rule + '\n');
+  const route = await modelRoute(t, root, () => done);
+  const created = start(['session-create', '--sandbox', sandbox]); assert.equal((await created.exit).code, 0);
+  const session = (created.observations.find(o => o.event === 'session-created')!.binding as { sessionId: string }).sessionId;
+  const reader = start(['session', '--sandbox', sandbox, '--session', session, '--transport-config', route], localEnv);
+  await reader.waitFor('session-ready'); await sendCommand(reader, bind, 'session-bound');
+  const result = await sendCommand(reader, 'Read the existing local instructions.', 'session-result');
+  assert.equal(result.terminal, 'completed');
+  reader.command('/exit'); assert.equal((await reader.exit).code, 0);
+  // Change the same physical file in place; identical path and inode cannot date the earlier snapshot.
+  writeFileSync(file, 'Revised instructions:\n');
+  await sendCommand(cli, bind, 'session-bound');
+  const mem = await sendCommand(cli, '记住偏好：' + rule, 'remember-result');
+  const offer = await sendCommand(cli, '设为项目规则：' + rule, 'file-approval');
+  assert.equal((await sendCommand(cli, String(offer.command), 'project-rule-result')).saved, true);
+  cli.command('/exit'); assert.equal((await cli.exit).code, 0);
+  const purge = start(['purge', '--sandbox', sandbox, '--record', String(mem.recordId)]);
+  const preview = await purge.waitFor('purge-preview');
+  await sendCommand(purge, String(preview.phrase), 'purge-result');
+  assert.equal((await sendCommand(purge, 'cleanup', 'purge-result')).status, 'controlled-complete');
+  assert.equal((await purge.exit).code, 0);
+  const old = start(['session', '--sandbox', sandbox, '--session', session]); await old.waitFor('session-ready');
+  const status = await sendCommand(old, '/status', 'session-status');
+  assert.ok((status.runs as { runId: string }[]).some(r => r.runId === result.runId));
+  old.command('/exit'); await old.exit;
+  assert.ok(readdirSync(sandbox).filter(name => name.endsWith('.jsonl')).some(name => readFileSync(join(sandbox, name), 'utf8').includes('Original manual rule:')));
+  assert.ok(!readFileSync(file, 'utf8').includes(rule));
 });
 
 test('an ordinary model-proposed addition retains the unrelated pre-existing AGENTS bytes through purge', { skip: process.platform !== 'win32' }, async t => {
