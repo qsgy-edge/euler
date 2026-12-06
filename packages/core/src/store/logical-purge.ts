@@ -3,9 +3,9 @@ import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue } from 'node:sqlite';
 import { check, sameBinding, sha256 } from '../contracts.ts';
 import type { SourceAck } from '../contracts.ts';
-import type { BoundFile, BoundSource, MemoryRecord } from './probe-store.ts';
-import type { ControlledFile } from '../context/file-contract.ts';
-import type { GuidanceBlock } from '../context/guidance-session.ts';
+import type { BoundFile, BoundSource, MemoryRecord, SourceSearchHit, SourceUnitExcerpt } from './probe-store.ts';
+import type { ControlledFile, FileAdmission, FileReceipt } from '../context/file-contract.ts';
+import type { InstructionSnapshot } from '../context/guidance-session.ts';
 import type { SnapshotCleanupManifest } from './snapshots.ts';
 import { parseAnalysisArtifact } from '../context/analysis-artifacts.ts';
 import { parseCorrectionCommand } from '../context/memory-correction.ts';
@@ -369,22 +369,66 @@ function citesRequest(refs: RequestReferences, requests: RequestReferences): boo
   return intersects(refs.payloadRefs, requests.payloadRefs) || intersects(refs.assemblyRefs, requests.assemblyRefs);
 }
 
-// Only the result of a declared source tool can prove production through an
-// inspected source. Ordinary model prose that happens to contain JSON cannot.
-function returnedTargetSource(name: string, modelResult: string, evidence: ArchiveEvidence, locators: Set<string>, units: Map<SQLInputValue | undefined, Row>) {
+interface Publication { ref: SourceAck; project: string; version: number; kind: SourceSearchHit['kind']; locator: string; hash: string; text: string; preview: string }
+
+function affectedPublications(rows: Map<string, Row[]>, evidence: ArchiveEvidence, locators: Set<string>) {
+  const published = new Map<string, Publication>();
+  for (const row of rows.get('source_units')!) {
+    const unit = JSON.parse(String(row.payload));
+    const ref = exactSource(unit.ref, evidence.sources), approval = exactSource(unit.approval, evidence.sources);
+    if (!ref || !approval || !locators.has(ref.locator) && !locators.has(approval.locator) && !published.has(unit.supersedes)) continue;
+    const raw = evidence.bodies.get(ref.locator);
+    check(raw !== undefined, 'purge-source-evidence-gap');
+    const text = Array.from(raw).slice(unit.offset, unit.offset + unit.length).join('');
+    check(sha256(text) === row.content_hash, 'purge-source-evidence-gap');
+    published.set(unit.unitId, { ref, project: unit.projectId, version: unit.version, kind: unit.kind, locator: `source-unit@1/${unit.unitId}`,
+      hash: unit.contentHash, text, preview: Array.from(text).slice(0,128).join('') });
+  }
+  for (const row of rows.get('evolution_proposals')!) {
+    const text = String(row.payload), proposal = JSON.parse(text);
+    const usesSource = [proposal.input, ...proposal.evidenceRefs].some(value => {
+      const ref = exactSource(value, evidence.sources); return ref && locators.has(ref.locator);
+    });
+    if (!usesSource && !proposal.sourceUnits?.some((id: string) => published.has(id)) && !published.has(proposal.supersedes)) continue;
+    const ref = exactSource(proposal.input, evidence.sources);
+    check(ref && proposal.proposalId === row.proposal_id && proposal.version === row.version && sha256(text) === row.payload_hash, 'purge-source-evidence-gap');
+    published.set(proposal.proposalId, { ref, project: proposal.scope.kind === 'project' ? proposal.scope.id : ref.binding.projectId, version: proposal.version,
+      kind: 'proposal', locator: `proposal@1/${proposal.proposalId}/${proposal.version}`, hash: String(row.payload_hash), text,
+      preview: Array.from(String(proposal.expectedChange)).slice(0,128).join('') });
+  }
+  return published;
+}
+
+// Only a declared source tool can establish this production edge.
+function returnedTargetSource(name: string, modelResult: string, evidence: ArchiveEvidence, locators: Set<string>, published: Map<string, Publication>) {
   let page;
   try { page = JSON.parse(modelResult); } catch { return false; }
   if (!page || typeof page !== 'object') return false;
-  const unitHit = (hit: { unitId?: string; kind?: string; version?: number; contentHash?: string; projectId?: string }) => {
-    const unit = units.get(hit.unitId);
-    return unit && locators.has(String(unit.source_locator)) && hit.kind === unit.kind && hit.projectId === unit.project_id
-      && hit.version === unit.version && hit.contentHash === unit.content_hash;
+  const publication = (hit: SourceUnitExcerpt | SourceSearchHit) => {
+    const p = published.get(hit.unitId);
+    if (p) check(hit.kind === p.kind && hit.projectId === p.project && hit.locator === p.locator && hit.version === p.version
+      && hit.sourceProjectId === p.ref.binding.projectId && hit.contentHash === p.hash, 'purge-source-evidence-gap');
+    return p;
   };
-  if (name === 'source.expand') return intersects(projectionFields(page, evidence).locators, locators) || Boolean(unitHit(page));
+  if (name === 'source.expand') {
+    const p = publication(page);
+    if (!p) return intersects(projectionFields(page, evidence).locators, locators);
+    const chars = Array.from(p.text);
+    check(page.sourceOwnerId === p.ref.binding.ownerId && page.sourceSessionId === p.ref.binding.sessionId && page.total === chars.length
+      && Number.isSafeInteger(page.offset) && Number.isSafeInteger(page.end) && page.offset >= 0 && page.offset <= page.end && page.end <= chars.length
+      && page.truncated === (page.offset > 0 || page.end < chars.length) && page.text === chars.slice(page.offset,page.end).join('')
+      && page.excerptHash === sha256(page.text), 'purge-source-evidence-gap');
+    return true;
+  }
   if (name !== 'source.search' || !Array.isArray(page.results)) return false;
   for (const hit of page.results) {
     if (!hit || typeof hit !== 'object') continue;
-    if (unitHit(hit)) return true;
+    const p = publication(hit);
+    if (p) {
+      const total = Array.from(p.text).length;
+      check(hit.range?.offset === 0 && hit.range.end === total && hit.range.total === total && hit.preview === p.preview, 'purge-source-evidence-gap');
+      return true;
+    }
     const ref = exactSource(hit.ref, evidence.sources);
     if (!ref || !locators.has(ref.locator) || (hit.eventId !== undefined && hit.eventId !== ref.eventId)) continue;
     const raw = evidence.bodies.get(ref.locator);
@@ -396,16 +440,72 @@ function returnedTargetSource(name: string, modelResult: string, evidence: Archi
   return false;
 }
 
+// A file receipt names a physical file, not a version. Match the read to a
+// completed registered write before its admission, and verify the delivered bytes.
+function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence: ArchiveEvidence) {
+  const reads: { writers: ControlledFile[]; source: SourceAck | undefined; runId: string; verified: boolean }[] = [];
+  const files = carriers.filter(c => c.role === 'project-output').map(carrier => ({ carrier,
+    writers: carrier.entries.map(e => e.value as ControlledFile).filter(w => typeof w.runId === 'string') }));
+  const prepared = new Map<string, { admission: FileAdmission; order: number }>();
+  const writes = new Map<ControlledFile, { order: number; text: string }>();
+  const writerKey = (w: ControlledFile) => JSON.stringify([w.runId, w.callId]);
+  for (const row of events) {
+    if (row.kind !== 'agent/event@v1' || typeof row.payload !== 'string') continue;
+    const event = JSON.parse(row.payload).event, order = Number(row._rowid), runId = String(row.run_id);
+    if (event.kind === 'file-prepared') {
+      prepared.set(JSON.stringify([runId,event.admission.callId]), { admission: event.admission, order }); continue;
+    }
+    const receipt: FileReceipt | undefined = event.kind === 'tool-result' ? event.result.file : event.kind === 'file-reconciled' ? event.receipt : undefined;
+    if (!receipt) continue;
+    const callId = event.kind === 'tool-result' ? event.result.callId : event.callId;
+    const start = prepared.get(JSON.stringify([runId,callId]));
+    const ack = exactSource(event.kind === 'tool-result' ? event.result.source : event.source, evidence.sources);
+    for (const { carrier, writers } of files) {
+      if (!writers.length || carrier.file.identity.dev !== receipt.identity.dev || carrier.file.identity.ino !== receipt.identity.ino) continue;
+      if (start?.admission.operation === 'file.write') {
+        const writer = writers.find(w => w.runId === runId && w.callId === callId);
+        if (writer?.source) {
+          const raw = evidence.bodies.get(writer.source.locator);
+          const copy = raw && JSON.parse(raw);
+          if (copy?.kind === 'file-presentation' && copy.token === start.admission.presentationId && copy.callId === callId
+            && copy.path === carrier.file.path && Buffer.byteLength(copy.content) === receipt.byteLength) writes.set(writer, { order, text: copy.content });
+        }
+        continue;
+      }
+      if (typeof receipt.text !== 'string') continue;
+      const begun = writers.filter(w => prepared.has(writerKey(w)));
+      if (!begun.length) continue; // the read predates every registered writer observed here
+      const priorWriter = begun.filter(w => writes.has(w)).sort((a, b) => writes.get(b)!.order - writes.get(a)!.order)[0];
+      const prior = priorWriter && writes.get(priorWriter);
+      // When a write interval overlaps another or the read, completion order alone does not prove the bytes' origin.
+      const candidates = begun.filter(w => !priorWriter || !writes.has(w) || writes.get(w)!.order >= prepared.get(writerKey(priorWriter))!.order);
+      const raw = ack && evidence.bodies.get(ack.locator), envelope = raw && JSON.parse(raw);
+      const bytes = prior && Buffer.from(prior.text);
+      const frozen = event.kind === 'file-reconciled' ? raw === JSON.stringify(receipt)
+        : envelope?.outcome === 'success' && envelope.callId === callId && envelope.modelResult === JSON.stringify(receipt);
+      const admission = start?.admission;
+      const verified = Boolean(candidates.length === 1 && start && admission?.operation === 'file.read' && ack && prior && prior.order < start.order && bytes
+        && admission.target.path === carrier.file.path && JSON.stringify(admission.target.identity) === JSON.stringify(receipt.identity)
+        && JSON.stringify(admission.root) === JSON.stringify(carrier.output?.root) && JSON.stringify(admission.target.parent) === JSON.stringify(carrier.output?.parent)
+        && bytes.length === receipt.byteLength && new TextDecoder('utf-8', { fatal: true }).decode(bytes) === receipt.text && frozen);
+      reads.push({ writers: candidates, source: ack, runId, verified });
+    }
+  }
+  return reads;
+}
+
 // Discovery may reach a revision through its citation and then reach the
 // revision's source. That round trip is not independent authority to delete it.
 // Start proof at the requested record and only follow production edges:
 // original source -> memory/policy/request -> actual, unambiguous packet bytes.
 function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected: Map<string, Row[]>,
-  assembliesByDigest: Map<string, Row[]>, evidence: ArchiveEvidence, ruleLines: ReadonlyMap<string, string>) {
+  assembliesByDigest: Map<string, Row[]>, evidence: ArchiveEvidence, ruleLines: ReadonlyMap<string, string>,
+  guidance: Map<Row, { source: SourceAck; snapshot: InstructionSnapshot }>, fileReads: ReturnType<typeof fileReadDependencies>) {
   const revisions = rows.get('memory_revisions')!;
   const locators = new Set<string>(), recordIds = new Set<SQLInputValue>([recordId]);
   const attempts = new Map(rows.get('request_attempts')!.map(row => [row.attempt_id, row]));
-  const units = new Map(rows.get('source_units')!.map(row => [row.unit_id, row]));
+  const runs = new Map(rows.get('request_runs')!.map(row => [row.run_id, row]));
+  const producedBy = new Set<SQLInputValue>();
   const work = new Map(rows.get('capture_work')!.map(row => [row.job_id, row]));
   const ledgerRuns = new Set<string>(), packets = new Map<string, string[]>();
   for (const [locator, body] of evidence.bodies) {
@@ -419,7 +519,7 @@ function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected:
   };
   let size: number;
   do {
-    size = locators.size + recordIds.size;
+    size = locators.size + recordIds.size + ledgerRuns.size;
     for (const row of revisions) if (locators.has(String(row.source_locator))) recordIds.add(row.record_id!);
     const members = rows.get('conflict_members')!;
     const sets = new Set(members.filter(member => recordIds.has(member.record_id!)).map(member => member.conflict_set_id));
@@ -436,18 +536,7 @@ function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected:
       if (!line || !JSON.parse(String(row.memory_refs)).some((id: string) => recordIds.has(id))) return [];
       return [{ ...JSON.parse(String(row.binding_json)), line }];
     });
-    if (published.length) for (const [hash, assemblies] of assembliesByDigest) for (const row of assemblies) {
-      if (row.route !== 'guidance-acceptance') continue;
-      const refs: SourceAck[] = JSON.parse(String(row.sources));
-      const source = exactSource(refs[1], evidence.sources);
-      if (!source || source.contentHash !== hash) continue;
-      const raw = evidence.bodies.get(source.locator);
-      if (raw === undefined) continue;
-      const snapshot = JSON.parse(raw);
-      if (snapshot.schema === 'instruction-snapshot@1' && snapshot.guidance.some((block: GuidanceBlock) => block.kind === 'agents'
-        && published.some(rule => rule.ownerId === block.ownerId && block.scope.kind === 'project' && rule.projectId === block.scope.id
-          && rule.path === block.locator && block.text.split(/\r?\n/u).some(line => sha256(line) === rule.line)))) locators.add(source.locator);
-    }
+    const publications = affectedPublications(rows, evidence, locators);
     const snapshots = new Set<string>();
     for (const row of rows.get('memory_events')!) for (const snapshot of [row.before_snapshot, row.after_snapshot]) {
       if (typeof snapshot === 'string' && revisionIds.has(JSON.parse(snapshot).revisionId)) snapshots.add(snapshot);
@@ -458,7 +547,27 @@ function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected:
       const intent = JSON.parse(String(row.snapshot));
       return attributed(intent.input) || attributed(intent.goalInput);
     }).map(row => row.event_id));
-    const producedBy = new Set<SQLInputValue>();
+    for (const [row, { source, snapshot }] of guidance) {
+      const policy = snapshot.ownerPolicy;
+      if (ownedIntents.has(row.intent_event_id) || policy && (selected.get('owner_policies') ?? []).some(p => p.version === policy.version
+        && p.content_hash === policy.contentHash && p.owner_id === policy.ownerId && p.store_id === policy.storeId && policies.has(p.version))
+        || [...snapshot.directives, ...snapshot.resolutions].some(item => attributed(item.source))
+        || snapshot.guidance.some(block => block.kind === 'agents' && published.some(rule => rule.ownerId === block.ownerId
+          && block.scope.kind === 'project' && rule.projectId === block.scope.id && rule.path === block.locator
+          && block.text.split(/\r?\n/u).some(line => sha256(line) === rule.line)))) locators.add(source.locator);
+    }
+    for (const row of runs.values()) if (ownedIntents.has(row.intent_event_id) || ledgerRuns.has(String(row.related_run_id))) ledgerRuns.add(String(row.run_id));
+    for (const row of rows.get('capture_jobs')!) {
+      const job = JSON.parse(String(row.payload)), assignment = work.get(row.job_id), run = runs.get(assignment?.run_id);
+      if (run?.owner_kind === 'job' && run.owner_id === row.job_id && (recordIds.has(assignment!.record_id!)
+        || attributed(job.source) || job.range?.some(attributed))) ledgerRuns.add(String(run.run_id));
+    }
+    const targetPresentations = new Set(rows.get('presentation_targets')!.filter(row => revisionIds.has(row.revision_id)).map(row => row.presentation_id));
+    const operations = new Set(rows.get('host_presentations')!.filter(row => targetPresentations.has(row.presentation_id)).map(row => row.operation_id));
+    for (const row of rows.get('host_operation_delivery')!) if (operations.has(row.operation_id) && typeof row.model_source === 'string') {
+      const ack = exactSource(JSON.parse(row.model_source), evidence.sources);
+      if (ack && ack.eventId === row.summary_event_id && sha256(row.model_source) === row.model_hash) locators.add(ack.locator);
+    }
     for (const [hash, assemblies] of assembliesByDigest) {
       for (const row of assemblies) {
         const context = row.context && JSON.parse(String(row.context));
@@ -467,6 +576,8 @@ function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected:
         if ((context && policies.has(context.policyVersion) && policies.get(context.policyVersion) === context.policyContentHash)
           || sources.some(attributed) || memories.some(use => revisionIds.has(use.revisionId)) || ownedIntents.has(row.intent_event_id)) {
           producedBy.add(row.assembly_id!);
+          const frozen = guidance.get(row);
+          if (frozen) locators.add(frozen.source.locator);
           ledgerRuns.add(String(row.run_id));
         }
       }
@@ -475,6 +586,8 @@ function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected:
     }
     // Tool results belong to the response that actually declared the call in
     // that run. Identical provider call IDs in two runs are independent.
+    const ruleCommands = new Map<string, SourceAck>();
+    const fileGrantRuns = new Set<string>();
     const calls = new Set<string>(), declarations = new Map<string, { name: string; argumentsHash: string }>();
     const captureCalls = new Map<string, { name: string; argumentsHash: string }>();
     for (const row of rows.get('request_events')!) {
@@ -492,21 +605,29 @@ function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected:
           captureCalls.set(JSON.stringify([row.run_id, step.attemptId, call.id]), { name: call.name, argumentsHash: sha256(JSON.stringify(call.arguments)) });
         } else if (step.kind === 'tool' && archive.schema === 'capture-tool@1' && archive.outcome === 'success' && archive.callId === step.callId) {
           const call = captureCalls.get(JSON.stringify([row.run_id, step.attemptId, step.callId]));
-          if (call && call.argumentsHash === archive.argumentsHash && returnedTargetSource(call.name, archive.modelResult, evidence, locators, units))
+          if (call && call.argumentsHash === archive.argumentsHash && returnedTargetSource(call.name, archive.modelResult, evidence, locators, publications))
             locators.add(output.locator);
         }
         continue;
       }
       if (row.kind !== 'agent/event@v1') continue;
       const event = JSON.parse(row.payload).event;
-      if (event?.kind === 'response') {
+      if (event?.kind === 'opened' && attributed(event.files?.source)) fileGrantRuns.add(String(row.run_id));
+      if (fileGrantRuns.has(String(row.run_id)) || event?.kind === 'input' && attributed(event.source)
+        || event?.kind === 'window-opened' && [...event.recovery, ...(event.compartments ?? []).map((v: { source: SourceAck }) => v.source)].some(attributed)
+        || event?.kind === 'cache-epoch-opened' && policies.has(event.policyVersion) && policies.get(event.policyVersion) === event.policyContentHash)
+        ledgerRuns.add(String(row.run_id));
+      if (event?.kind === 'project-rule') {
+        const command = exactSource(event.source, evidence.sources);
+        if (command) ruleCommands.set(JSON.stringify([row.run_id,event.callId]), command);
+      } else if (event?.kind === 'response') {
         const attempt = attempts.get(event.attemptId);
         if (!attempt || attempt.run_id !== row.run_id) continue;
         for (const call of event.calls) declarations.set(JSON.stringify([row.run_id, call.callId]), call);
         const output = exactSource(event.source, evidence.sources);
         if (!output) continue;
         if (contextLocators.has(output.locator)) ledgerRuns.add(String(row.run_id));
-        if (!producedBy.has(attempt.assembly_id!)) continue;
+        if (!locators.has(output.locator) && !producedBy.has(attempt.assembly_id!)) continue;
         locators.add(output.locator);
         for (const call of event.calls) calls.add(JSON.stringify([row.run_id, call.callId]));
       } else if (event?.kind === 'tool-result') {
@@ -526,10 +647,17 @@ function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected:
         if (raw === undefined) continue;
         const archive = JSON.parse(raw);
         if (archive.callId !== result.callId || archive.outcome !== 'success' || typeof archive.modelResult !== 'string') continue;
-        if (returnedTargetSource(call.name, archive.modelResult, evidence, locators, units)) locators.add(output.locator);
+        if (returnedTargetSource(call.name, archive.modelResult, evidence, locators, publications)) locators.add(output.locator);
       } else if (event?.kind === 'file-prepared') {
         const admission = event.admission;
-        if (admission.ruleMemoryIds?.some((id: string) => recordIds.has(id))) ledgerRuns.add(String(row.run_id));
+        if (admission.ruleMemoryIds?.some((id: string) => recordIds.has(id))) {
+          ledgerRuns.add(String(row.run_id));
+          const command = ruleCommands.get(JSON.stringify([row.run_id,admission.callId]));
+          const line = command && /^设为项目规则[：:]([^\r\n]+)$/u.exec(evidence.bodies.get(command.locator) ?? '')?.[1]?.trim();
+          if (command && line && sha256(line) === admission.ruleHash && published.some(rule => rule.line === admission.ruleHash
+            && rule.path === admission.target.path && rule.ownerId === command.binding.ownerId && rule.projectId === command.binding.projectId))
+            locators.add(command.locator);
+        }
         const ack = exactSource(admission.source, evidence.sources), raw = ack && evidence.bodies.get(ack.locator);
         if (!raw || admission.operation !== 'file.write') continue;
         const copy = JSON.parse(raw);
@@ -539,8 +667,14 @@ function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected:
             && copy.content.split(/\r?\n/u).some((line: string) => sha256(line) === rule.line))) ledgerRuns.add(String(row.run_id));
       }
     }
-  } while (size !== locators.size + recordIds.size);
-  return { locators, ledgerRuns };
+    for (const read of fileReads) if (read.writers.some(writer => calls.has(JSON.stringify([writer.runId,writer.callId]))
+      || fileGrantRuns.has(writer.runId!) || attributed(writer.source))) {
+      check(read.source && read.verified, 'purge-file-read-ownership-unresolved');
+      locators.add(read.source.locator);
+      ledgerRuns.add(read.runId);
+    }
+  } while (size !== locators.size + recordIds.size + ledgerRuns.size);
+  return { locators, ledgerRuns, producedBy };
 }
 
 const schemaColumns = new Map<string, Map<string, string>>();
@@ -619,6 +753,18 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     const ack = exactSource(source, allSources);
     if (ack) producers.set(ack.locator, String(row.run_id));
   }
+  const guidance = new Map<Row, { source: SourceAck; snapshot: InstructionSnapshot }>();
+  for (const row of rows.get('request_assemblies')!) if (row.route === 'guidance-acceptance') {
+    const [input, output] = JSON.parse(String(row.sources));
+    const source = exactSource(output, allSources), raw = source && evidence.bodies.get(source.locator);
+    check(source && raw && source.contentHash === row.payload_hash && sha256(raw) === row.payload_hash
+      && Buffer.byteLength(raw) === row.byte_length && exactSource(input, allSources), 'purge-guidance-evidence-gap');
+    const snapshot: InstructionSnapshot = JSON.parse(raw);
+    check(snapshot.schema === 'instruction-snapshot@1' && snapshot.intent.eventId === row.intent_event_id && snapshot.intent.hash === row.intent_hash,
+      'purge-guidance-evidence-gap');
+    guidance.set(row, { source, snapshot }); producers.set(source.locator, String(row.run_id));
+  }
+  const fileReads = fileReadDependencies(rows.get('request_events')!, carriers, evidence);
   const sourceShapes = new Map<string, Set<string>>(), shapeByLocator = new Map<string, string>();
   for (const [locator, body] of sourceBodies) {
     const shape = structuredBody(body);
@@ -644,18 +790,19 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     // Guidance has many independent snapshots in one run. Its ledger addresses
     // survive redaction; a consumer depends on the exact frozen snapshot ACK in
     // its assembly, not on every publication the guidance run ever carried.
-    let input: unknown = table === 'owner_policies' ? row.body : row;
-    const omitGuidanceAddress = (context: Record<string, unknown>) => {
-      const { guidanceRunId, guidanceAssemblyId, ...dependencies } = context;
+    let input: unknown = table === 'owner_policies' ? row.body : contentDependencies(table, row);
+    const contextDependencies = (context: Record<string, unknown>) => {
+      // A cache checksum (including the digest of an empty summary list) is not a citation.
+      const { guidanceRunId, guidanceAssemblyId, operationHash, prefixHash, ...dependencies } = context;
       return dependencies;
     };
     if (table === 'request_assemblies' && typeof row.context === 'string')
-      input = { ...row, context: omitGuidanceAddress(JSON.parse(row.context)) };
+      input = { ...row, context: contextDependencies(JSON.parse(row.context)) };
     if (table === 'request_events' && typeof row.payload === 'string') {
       const payload = JSON.parse(row.payload);
-      if (row.kind === 'context/assembly@v1' && payload.context) input = { ...row, payload: { ...payload, context: omitGuidanceAddress(payload.context) } };
+      if (row.kind === 'context/assembly@v1' && payload.context) input = { ...row, payload: { ...payload, context: contextDependencies(payload.context) } };
       if (row.kind === 'agent/event@v1' && ['opened', 'cache-epoch-opened'].includes(payload.event?.kind))
-        input = { ...row, payload: { ...payload, event: omitGuidanceAddress(payload.event) } };
+        input = { ...row, payload: { ...payload, event: contextDependencies(payload.event) } };
     }
     rowValues.set(row, dependencyValues(input, qualifiedSources, evidence));
   }
@@ -664,7 +811,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     ...entry.content === undefined ? [] : dependencyValues(entry.content, qualifiedSources, evidence).map(value => sha256(value)),
   ]));
   let proof: ReturnType<typeof authorizedSources> | undefined;
-  const ownership = () => proof ??= authorizedSources(recordId, rows, selected, assembliesByDigest, evidence, ruleLines);
+  const ownership = () => proof ??= authorizedSources(recordId, rows, selected, assembliesByDigest, evidence, ruleLines, guidance, fileReads);
   let changed = true;
   while (changed) {
     changed = false;
@@ -687,7 +834,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
       selectedRows.add(key); (selected.get(table) ?? selected.set(table, []).get(table)!).push(row); changed = true;
       for (const column of identities[table] ?? []) if (typeof row[column] === 'string') tokens.add(row[column] as string);
       for (const [column, value] of Object.entries(row)) {
-        if (['task_hash', 'authority_hash'].includes(column)) continue;
+        if (['task_hash', 'authority_hash'].includes(column) || table === 'verification_runs' && column === 'evidence_hash') continue;
         // Erase shared request digests with the selected row. Follow explicit run
         // identities and actual data references to determine the deletion scope.
         if ((PURGE_DATABASE_INVENTORY.ledger as readonly string[]).includes(table)
@@ -753,10 +900,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     }
     for (const row of selected.get('request_assemblies') ?? []) {
       if (typeof row.payload_hash !== 'string' || provenInputs.has(row)) continue;
-      const context = typeof row.context === 'string' ? JSON.parse(row.context) : null;
-      const policyUsed = historicalPolicies.has(context?.policyVersion) && historicalPolicies.get(context.policyVersion) === context.policyContentHash;
-      const sourceUsed = purgeValues([row.sources, row.used_memories, row.intent_event_id], qualifiedSources).some(value => tokens.has(value));
-      if (policyUsed || sourceUsed) {
+      if (ownership().producedBy.has(row.assembly_id!)) {
         provenInputs.add(row);
         if (assembliesByDigest.get(row.payload_hash)!.every(assembly => provenInputs.has(assembly))) erasedInputDigests.add(row.payload_hash);
         changed = true;
@@ -817,8 +961,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     assemblyRefs: new Set((selected.get('request_assemblies') ?? []).map(row => String(row.assembly_id))) };
   const secondary = (selected.get('memory_revisions') ?? []).filter(row => row.record_id !== recordId);
   const removedRuns = new Set((selected.get('request_runs') ?? []).map(row => String(row.run_id)));
-  const runsWithOutputs = new Set([...producers.values()].filter(run => removedRuns.has(run)));
-  if (secondary.length || runsWithOutputs.size) {
+  if (secondary.length || removedRuns.size) {
     const { locators: authorized, ledgerRuns } = ownership();
     const ownedRuns = new Set(ledgerRuns);
     for (const locator of authorized) {
@@ -843,7 +986,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
       for (const writers of writerGroups) if (writers.some(run => ownedRuns.has(run)))
         for (const run of writers) ownedRuns.add(run);
     } while (count !== ownedRuns.size);
-    check([...runsWithOutputs].every(run => ownedRuns.has(run)), 'purge-request-reference-ownership-unresolved');
+    check([...removedRuns].every(run => ownedRuns.has(run)), 'purge-request-reference-ownership-unresolved');
     for (const row of secondary) if (!authorized.has(String(row.source_locator))) {
       const cites = citesRequest(copyReferences(row.content, allSources, evidence), affectedRequests);
       throw new Error(cites ? 'purge-request-reference-ownership-unresolved' : 'purge-memory-source-ownership-unresolved');
@@ -912,6 +1055,14 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
       'Normal runtime admission, recovery, derivation and model dispatch remain closed while cleanup is incomplete.'],
   };
   return { manifest, selected, detachBatches, tokens, qualifiedSources, policyCopyMarkers, policyRecordIds, evidence, affectedRequests, digest: sha256(JSON.stringify(manifest)) };
+}
+
+// A verification checksum authenticates that row's evidence list. Other rows
+// can authenticate the same (often empty) list without sharing a source.
+function contentDependencies(table: string, row: Row) {
+  if (table !== 'verification_runs') return row;
+  const { evidence_hash, ...dependencies } = row;
+  return dependencies;
 }
 
 function safeOwnerReceipt(row: Row): boolean {
@@ -996,7 +1147,7 @@ export function applyLogicalPurge(db: DatabaseSync, plan: PurgePlan): void {
       if (table === 'memory_events' && row.record_id === null) continue;
       if (plan.affectedRequests.payloadRefs.size || plan.affectedRequests.assemblyRefs.size)
         check(!citesRequest(copyReferences(row, plan.evidence.sources, plan.evidence), plan.affectedRequests), 'purge-database-postcondition-failed');
-      const values = dependencyValues(row, plan.qualifiedSources, plan.evidence);
+      const values = dependencyValues(contentDependencies(table, row), plan.qualifiedSources, plan.evidence);
       check(!values.some(value => plan.tokens.has(value)), 'purge-database-postcondition-failed');
       if (table === 'owner_policies') check(!policyContainsCopy(copyReferences(String(row.body), plan.evidence.sources, plan.evidence, true),
         plan.policyRecordIds, plan.policyCopyMarkers), 'purge-database-postcondition-failed');

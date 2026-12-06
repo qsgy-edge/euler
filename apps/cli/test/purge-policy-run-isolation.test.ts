@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { AgentRun, CaptureRun, DEFAULT_BUDGET, GuidanceSession } from '@euler/core';
-import type { ModelReply, PurgeManifest, SourceAck } from '@euler/core';
+import { AgentRun, CaptureRun, DEFAULT_BUDGET, fileIdentity, GuidanceSession, requireProject, sha256 } from '@euler/core';
+import type { EvolutionProposal, FileCapability, ModelReply, PurgeManifest, SourceAck, SourceSearchPage, ToolCall } from '@euler/core';
+import { pumpAgent } from '../src/agent-pump.ts';
+import { createFileToolHost } from '../src/file-tools.ts';
+import { saveApprovedProposal } from './support/source-publication.ts';
 import { openProbe } from '../src/probe.ts';
 import { cliEntry, sendCommand, startCli } from '../src/process-driver.ts';
 import { bindingOf, createSandbox, createSandboxSession, createSessionSandbox, openSandbox } from '../src/sandbox.ts';
@@ -39,7 +43,7 @@ function policyRun(probe: Probe, policyText: string, prompt: string) {
   const policy = probe.store.activatePolicy(probe.activity, probe.binding.ownerId, policyText);
   const run = new AgentRun(probe.store, probe.activity, { binding: probe.binding, source: probe.archive }, route, budget);
   run.receive(randomUUID(), prompt);
-  const request = run.nextModel()!, attempt = run.startModel(request, request.payload);
+  const request = run.nextModel()!, attempt = run.startModel(request, request.payload, probe.transport.kind);
   assert.equal(run.maySend(attempt.attemptId, request.payload), true);
   probe.transport.send(request.payload, attempt);
   run.finishModel(attempt.attemptId, reply);
@@ -63,10 +67,18 @@ function seedRuns(root: string) {
   const independent = (() => {
     try {
       const run = policyRun(b, policyTextB, 'Check the B inventory.');
+      const prepared = new AgentRun(b.store, b.activity, { binding: b.binding, source: b.archive }, route, budget);
+      prepared.receive(randomUUID(), 'Check the B inventory.');
+      const request = prepared.nextModel()!;
+      prepared.cancel(); // The owner stops this separate request before dispatch.
+      const assemblyOnly = b.store.requestStatus(b.activity, prepared.runId);
+      assert.equal(assemblyOnly.assemblies.length, 1);
+      assert.equal(assemblyOnly.assemblies[0]!.payloadHash, request.payloadHash);
+      assert.deepEqual(assemblyOnly.attempts, []);
       const payloadReference = b.archive.append(randomUUID(), JSON.stringify({ payloadHash: run.ledger.assemblies[0]!.payloadHash }));
       const candidate = capture(b, run.ledger.assemblies[0]!.sources[0]!, 'Independent B inventory decision.');
       const record = b.store.verifyMemory(b.activity, candidate.recordId, candidate, 'pass', [run.source]).record;
-      return { ...run, payloadReference, record, archive: b.archive.events() };
+      return { ...run, payloadReference, record, assemblyOnly, archive: b.archive.events() };
     } finally { b.close(); }
   })();
   const a = openProbe(sandbox, budget, undefined, undefined, undefined, true);
@@ -176,40 +188,77 @@ function seedNoClaimCapture(root: string) {
     assert.equal(job.record, null);
     const output = probe.archive.lookup(attempt.attemptId)!;
     assert.deepEqual(JSON.parse(probe.archive.read(output).text), noClaim);
-    const archive = probe.archive.events(), ledger = probe.store.requestStatus(lease.activity, run.runId);
-    // A later inventory has no outstanding items. Its empty list also occurs in the ordinary reply schema.
+    const ledger = probe.store.requestStatus(lease.activity, run.runId);
+    const prepared = new AgentRun(probe.store, probe.activity, { binding: probe.binding, source: probe.archive }, route, budget);
+    prepared.receive(randomUUID(), 'Review the inventory schedule.');
+    const summaries = probe.store.correctionModelSummaries(probe.activity);
+    assert.deepEqual(summaries, []);
+    const independentRequest = prepared.nextModel()!;
+    prepared.cancel();
+    const assemblyOnly = probe.store.requestStatus(probe.activity, prepared.runId);
+    assert.deepEqual(assemblyOnly.assemblies.map(a => a.assemblyId), [independentRequest.assemblyId]);
+    assert.deepEqual(assemblyOnly.attempts, []);
+    const operationHash = assemblyOnly.assemblies[0]!.context?.operationHash;
+    assert.equal(operationHash, sha256(JSON.stringify(summaries)));
+
+    const guidance = new GuidanceSession(probe.store, probe.activity, probe.archive,
+      { dataRoot: probe.activity.root, projects: [], sources: [], sharedSkills: null });
+    const snapshot = guidance.prepare([]);
+    assert.equal(snapshot.status, 'ready');
+    const guidanceLedger = probe.store.requestStatus(probe.activity, guidance.runId);
+    const snapshotSource = guidanceLedger.assemblies[0]!.sources[1]!;
+    const independentTargets = JSON.parse(probe.archive.read(snapshotSource).text).targets;
+    assert.deepEqual(independentTargets, []);
+    const archive = probe.archive.events();
+
+    // This inventory and its verification are recorded only after all three independent runs.
     const inventory = probe.archive.append(randomUUID(), JSON.stringify([]));
-    const target = capture(probe, inventory, 'The synthetic inventory has no outstanding items.');
-    return { target, job, input, output, archive, ledger };
+    const outstandingItems = JSON.parse(probe.archive.read(inventory).text);
+    const candidate = capture(probe, inventory, JSON.stringify({ outstandingItems }));
+    assert.deepEqual(independentTargets, JSON.parse(candidate.content).outstandingItems);
+    const verified = probe.store.verifyMemory(probe.activity, candidate.recordId, candidate, 'evidence-gap', []);
+    assert.equal(verified.status, 'committed');
+    const target = verified.record;
+    const event = probe.store.inspectMemory(probe.activity, target.recordId).history.find(e => e.eventId === verified.eventId)!;
+    assert.equal(event.kind, 'verify');
+    const verification = JSON.parse(event.payload);
+    assert.equal(verification.runId, target.verificationRunId);
+    assert.deepEqual(verification.evidence, []);
+    assert.equal(sha256(JSON.stringify(verification.evidence)), operationHash);
+    return { target, job, input, output, archive, ledger, assemblyOnly, snapshot, snapshotSource, guidanceLedger };
   } finally { probe.close(); }
+}
+
+function foregroundRetrieval(probe: Probe, call: ToolCall) {
+  const run = new AgentRun(probe.store, probe.activity, { binding: probe.binding, source: probe.archive }, route, budget);
+  run.receive(randomUUID(), 'Check the archived inventory note.');
+  const request = run.nextModel()!, attempt = run.startModel(request, request.payload);
+  assert.ok(run.maySend(attempt.attemptId, request.payload));
+  probe.transport.send(request.payload, attempt);
+  run.finishModel(attempt.attemptId, { text: '', calls: [call], stop: 'tools' });
+  assert.ok(run.startTool(call.id));
+  const result = run.coreToolResult(call.id)!;
+  assert.equal(result.outcome, 'success', result.modelResult);
+  run.finishTool(call.id, result.modelResult, result.outcome);
+  const output = run.status().tools[0]!.result!.source;
+  assert.deepEqual(JSON.parse(probe.archive.read(output).text), { callId: call.id, ...result });
+  run.cancel(); // The tool result is durable, but was never sent back to the model.
+  const ledger = probe.store.requestStatus(probe.activity, run.runId);
+  assert.equal(ledger.assemblies.length, 1);
+  return { modelResult: result.modelResult, output, runId: run.runId, ledger };
 }
 
 function seedForegroundRetrieval(root: string, name: 'source.search' | 'source.expand') {
   const sandbox = openSandbox(root), bindingB = { ...bindingOf(sandbox), sessionId: randomUUID(), branchId: randomUUID() };
   createSandboxSession(sandbox, bindingB);
   const retrieve = (probe: Probe, source: SourceAck, query: string) => {
-    const run = new AgentRun(probe.store, probe.activity, { binding: probe.binding, source: probe.archive }, route, budget);
-    run.receive(randomUUID(), 'Check the archived inventory note.');
-    const request = run.nextModel()!, attempt = run.startModel(request, request.payload);
-    assert.ok(run.maySend(attempt.attemptId, request.payload));
-    probe.transport.send(request.payload, attempt);
-    const id = 'inventory-note', args = name === 'source.search' ? { query, scope: 'session' } : { eventId: source.eventId, offset: 0, limit: 4096 };
-    run.finishModel(attempt.attemptId, { text: '', calls: [{ id, name, arguments: args }], stop: 'tools' });
-    assert.ok(run.startTool(id));
-    const result = run.coreToolResult(id)!;
-    assert.equal(result.outcome, 'success', result.modelResult);
-    run.finishTool(id, result.modelResult, result.outcome);
-    const output = run.status().tools[0]!.result!.source;
-    const envelope = JSON.parse(probe.archive.read(output).text);
-    assert.deepEqual(envelope, { callId: id, ...result });
-    const body = JSON.parse(envelope.modelResult);
+    const args = name === 'source.search' ? { query, scope: 'session' } : { eventId: source.eventId, offset: 0, limit: 4096 };
+    const { modelResult, ...retrieval } = foregroundRetrieval(probe, { id: 'inventory-note', name, arguments: args });
+    const body = JSON.parse(modelResult);
     if (name === 'source.search') assert.deepEqual(body.results.find((hit: { ref: SourceAck }) => hit.ref.eventId === source.eventId)?.ref, source);
     else assert.deepEqual(body.ref, source);
-    run.cancel(); // The tool result is durable, but was never sent back to the model.
-    const ledger = probe.store.requestStatus(probe.activity, run.runId);
-    assert.equal(ledger.assemblies.length, 1);
-    assert.ok(!ledger.assemblies[0]!.sources.some(ref => ref.eventId === source.eventId));
-    return { output, runId: run.runId, ledger };
+    assert.ok(!retrieval.ledger.assemblies[0]!.sources.some(ref => ref.eventId === source.eventId));
+    return retrieval;
   };
   const b = openProbe(sandbox, budget, undefined, bindingB, undefined, true);
   const independent = (() => {
@@ -224,6 +273,70 @@ function seedForegroundRetrieval(root: string, name: 'source.search' | 'source.e
     const target = capture(a, source, 'The synthetic stock count is complete.');
     return { target, affected: retrieve(a, source, 'Cobalt'), independent };
   } finally { a.close(); }
+}
+
+function seedProposalSearch(root: string) {
+  const probe = openProbe(openSandbox(root), budget, undefined, undefined, undefined, true);
+  try {
+    const publish = (evidence: SourceAck, expectedChange: string, prior?: EvolutionProposal) => saveApprovedProposal(probe,
+      { target: 'Inventory report', expectedChange, owner: probe.binding.ownerId, evidenceRefs: [evidence],
+        scope: { kind: 'project', id: requireProject(probe.binding), resolved: true }, ...(prior && { supersedes: prior.proposalId }),
+        evaluation: { schema: 'evaluation-contract@1', level: 'L1', assertions: ['Report lists the inspected stock.'] } });
+    const search = (proposal: EvolutionProposal, query: string) => {
+      const result = foregroundRetrieval(probe, { id: 'find-proposal', name: 'source.search', arguments: { scope: 'project', query } });
+      const page: SourceSearchPage = JSON.parse(result.modelResult);
+      assert.deepEqual(page.results.map(hit => [hit.kind, hit.projectId, hit.unitId, hit.version, hit.contentHash]),
+        [['proposal', probe.binding.projectId, proposal.proposalId, proposal.version, proposal.hash]]);
+      return result;
+    };
+    const original = publish(probe.archive.append(randomUUID(), 'Reviewed the quartz stock.'), 'List quartz stock.');
+    const target = targetMemory(probe);
+    const revised = publish(target.source, 'List cobalt stock.', original);
+    assert.equal(revised.version, original.version + 1);
+    probe.store.drainSourceProjection(probe.activity);
+    return { target, original, revised, independent: search(original, 'quartz'), affected: search(revised, 'cobalt') };
+  } finally { probe.close(); }
+}
+
+async function seedFileReadback(root: string, projectRoot: string) {
+  const probe = openProbe(openSandbox(root), budget, undefined, undefined, undefined, true);
+  try {
+    const files: FileCapability = { schema: 'file-capability@1', grantId: randomUUID(), binding: probe.binding,
+      root: { path: projectRoot, identity: fileIdentity(projectRoot) },
+      source: probe.archive.append(randomUUID(), 'Use this disposable project for the synthetic inventory reports.', 'user') };
+    const operate = async (call: ToolCall, prompt: string) => {
+      const run = new AgentRun(probe.store, probe.activity, { binding: probe.binding, source: probe.archive, files }, route,
+        { ...budget, maxModelAttempts: 2 });
+      run.receive(randomUUID(), prompt);
+      let turns = 0;
+      const status = await pumpAgent(run, { ...createFileToolHost(async presentation => {
+        assert.equal(presentation.path, join(projectRoot, String(call.arguments.path)));
+        assert.equal(presentation.content, call.arguments.content);
+        return 'approved';
+      }), async *stream(request, _signal, authorizeSend) {
+        probe.transport.send(request.payload, authorizeSend(request.payload, probe.transport.kind));
+        yield { kind: 'complete', reply: ++turns === 1 ? { text: '', calls: [call], stop: 'tools' } : reply };
+      }, async execute() { throw new Error('unexpected-non-file-tool'); } });
+      assert.equal(status.terminal, 'completed');
+      const result = status.tools[0]!.result!;
+      assert.equal(result.outcome, 'success', probe.archive.read(result.source).text);
+      return { result, response: status.responses[0]!.source, ledger: probe.store.requestStatus(probe.activity, run.runId) };
+    };
+    const write = (path: string, content: string) => operate({ id: 'write-report', name: 'file.write', arguments: { path, content } }, `Save ${path}.`);
+    const read = (path: string) => operate({ id: 'read-report', name: 'file.read', arguments: { path } }, `Verify ${path}.`);
+    const otherText = 'Quartz inspection is complete.', text = 'Cobalt inspection is complete.';
+    const independentWriter = await write('quartz.txt', otherText);
+    const independent = await read('quartz.txt');
+    assert.deepEqual(independent.result.file, { ...independentWriter.result.file, text: otherText });
+    const writer = await write('cobalt.txt', text);
+    const reader = await read('cobalt.txt');
+    assert.deepEqual(reader.result.file, { ...writer.result.file, text });
+    const archived = JSON.parse(probe.archive.read(reader.result.source).text);
+    assert.deepEqual(JSON.parse(archived.modelResult), reader.result.file);
+    assert.equal(readFileSync(join(projectRoot, 'cobalt.txt'), 'utf8'), text);
+    const target = capture(probe, writer.response, 'The cobalt report was prepared.');
+    return { target, readback: reader.result.source, independent, otherText };
+  } finally { probe.close(); }
 }
 
 function seedPartialExcerpts(root: string) {
@@ -307,11 +420,19 @@ function seedGuidance(root: string) {
     assert.deepEqual(JSON.parse(probe.archive.read(source).text).ownerPolicy, policy);
     const cleanText = 'Use the current schedule.';
     const clean = probe.store.activatePolicy(probe.activity, probe.binding.ownerId, cleanText);
-    return { target, policy, source, clean, cleanText };
+    const independent = new GuidanceSession(probe.store, probe.activity, probe.archive,
+      { dataRoot: probe.activity.root, projects: [], sources: [], sharedSkills: null });
+    const retained = independent.prepare([]);
+    assert.equal(retained.status, 'ready');
+    assert.deepEqual(retained.snapshot.ownerPolicy, clean);
+    assert.deepEqual(retained.snapshot.intent, assembly.snapshot.intent);
+    return { target, policy, source, clean, cleanText, independent: { assembly: retained,
+      ledger: probe.store.requestStatus(probe.activity, independent.runId) } };
   } finally { probe.close(); }
 }
 
-const seeds = { runs: seedRuns, 'candidate-reference': seedCandidateReference, 'no-claim': seedNoClaimCapture,
+const seeds = { runs: seedRuns, 'proposal-search': seedProposalSearch, 'file-readback': seedFileReadback,
+  'candidate-reference': seedCandidateReference, 'no-claim': seedNoClaimCapture,
   'source.search': (root: string) => seedForegroundRetrieval(root, 'source.search'),
   'source.expand': (root: string) => seedForegroundRetrieval(root, 'source.expand'),
   'nested-source-object': seedNestedSourceObject, 'tool-result': seedToolResult,
@@ -321,8 +442,8 @@ const seeds = { runs: seedRuns, 'candidate-reference': seedCandidateReference, '
   'active-reference': (root: string) => seedPolicyReference(root, false),
   'historical-reference': (root: string) => seedPolicyReference(root, true) };
 
-function seed<K extends keyof typeof seeds>(root: string, kind: K): ReturnType<(typeof seeds)[K]> {
-  const result = spawnSync(process.execPath, [fileURLToPath(import.meta.url), 'seed', root, kind],
+function seed<K extends keyof typeof seeds>(root: string, kind: K, ...args: K extends 'file-readback' ? [string] : []): Awaited<ReturnType<(typeof seeds)[K]>> {
+  const result = spawnSync(process.execPath, [fileURLToPath(import.meta.url), 'seed', root, kind, ...args],
     { encoding: 'utf8', windowsHide: true, timeout: 30000 });
   assert.equal(result.status, 0, result.stdout + result.stderr);
   return JSON.parse(result.stdout);
@@ -359,15 +480,18 @@ function assertPurgeRejected(root: string, recordId: string, reason: string) {
 if (process.argv[2] === 'seed') {
   const root = process.argv[3]!, kind = process.argv[4];
   assert.ok(kind && Object.hasOwn(seeds, kind));
-  console.log(JSON.stringify(seeds[kind as keyof typeof seeds](root)));
+  console.log(JSON.stringify(kind === 'file-readback' ? await seedFileReadback(root, process.argv[5]!)
+    : seeds[kind as Exclude<keyof typeof seeds, 'file-readback'>](root)));
 } else {
-  test('purging historical policy A preserves an independent policy B run with an identical reply', async () => {
+  test('purging historical policy A preserves both the independent identical reply and the assembly-only request', async () => {
     const sandbox = createSessionSandbox(randomUUID(), randomUUID());
     try {
       const { target, affected, independent, clean, cleanText, policyTextB, payloadReference } = seed(sandbox.root, 'runs');
       await approvedPurge(sandbox.root, target.recordId, manifest => {
         assert.deepEqual(manifest.records.map(r => r.recordId), [target.recordId]);
         assert.deepEqual(manifest.ownerPolicyVersions, [affected.policy]);
+        assert.deepEqual(manifest.carriers.find(c => c.role === 'receiver')?.entries.map(e => e.id),
+          [affected.ledger.attempts[0]!.attemptId]);
         const sources = manifest.carriers.filter(c => c.role === 'source').flatMap(c => c.entries.map(e => e.id));
         assert.ok(sources.includes(target.source.eventId));
         assert.ok(sources.includes(affected.source.eventId));
@@ -394,6 +518,8 @@ if (process.argv[2] === 'seed') {
         assert.equal(b.archive.read(independent.source).text, independent.original);
         assert.deepEqual(b.archive.events(), independent.archive);
         assert.deepEqual(b.store.requestStatus(b.activity, independent.runId), independent.ledger);
+        assert.equal(b.transport.query(independent.ledger.attempts[0]!).outcome, 'received');
+        assert.deepEqual(b.store.requestStatus(b.activity, independent.assemblyOnly.run.runId), independent.assemblyOnly);
       } finally { b.close(); }
       const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'), { readOnly: true });
       try {
@@ -500,16 +626,18 @@ if (process.argv[2] === 'seed') {
     } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
   });
 
-  test('an earlier no-claim capture survives purge of a later empty inventory', async () => {
+  test('purging an empty inventory and its verification preserves the independent capture, assembly and guidance snapshot', async () => {
     const sandbox = createSandbox();
     try {
-      const { target, job, input, output, archive, ledger } = seed(sandbox.root, 'no-claim');
+      const { target, job, input, output, archive, ledger, assemblyOnly, snapshot, snapshotSource, guidanceLedger } = seed(sandbox.root, 'no-claim');
       await approvedPurge(sandbox.root, target.recordId, manifest => {
         assert.deepEqual(manifest.records.map(r => r.recordId), [target.recordId]);
         const entries = manifest.carriers.filter(c => c.role === 'source').flatMap(c => c.entries);
         assert.ok(entries.some(e => e.id === target.source.eventId && e.hash === target.source.hash));
-        for (const ref of [input, output]) assert.equal(entries.some(e => e.id === ref.eventId), false);
-        // This capture was the only request run in the sandbox.
+        for (const ref of [input, output, snapshotSource]) assert.equal(entries.some(e => e.id === ref.eventId), false);
+        assert.equal(manifest.records[0]!.verificationRunId, target.verificationRunId);
+        assert.equal(manifest.database.find(item => item.table === 'verification_runs')?.count, 1);
+        assert.equal(manifest.database.some(item => item.table === 'request_assemblies'), false);
         assert.equal(manifest.database.some(item => item.table === 'request_runs'), false);
         assert.equal(manifest.carriers.some(c => c.role === 'receiver'), false);
       });
@@ -518,6 +646,11 @@ if (process.argv[2] === 'seed') {
         probe.store.auditStore(probe.activity);
         assert.throws(() => probe.store.readMemory(probe.activity, target.recordId));
         assert.deepEqual(probe.archive.events(), archive);
+        assert.deepEqual(probe.store.requestStatus(probe.activity, assemblyOnly.run.runId), assemblyOnly);
+        assert.deepEqual(probe.store.requestStatus(probe.activity, guidanceLedger.run.runId), guidanceLedger);
+        const guidance = new GuidanceSession(probe.store, probe.activity, probe.archive,
+          { dataRoot: probe.activity.root, projects: [], sources: [], sharedSkills: null }, guidanceLedger.run.runId);
+        assert.deepEqual(guidance.inspect(snapshot.assemblyId), snapshot);
         assert.deepEqual(probe.store.reconcileCaptureJob(probe.activity, job.jobId), ledger);
         assert.deepEqual(probe.store.readCaptureJob(probe.activity, job.jobId), job);
         assert.equal(probe.transport.query(ledger.attempts[0]!).outcome, 'received');
@@ -546,6 +679,60 @@ if (process.argv[2] === 'seed') {
         assert.deepEqual(b.store.requestStatus(b.activity, independent.runId), independent.ledger);
       } finally { b.close(); }
     } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
+  });
+
+  test('project search purge follows the returned proposal version and preserves the earlier version', async () => {
+    const sandbox = createSandbox();
+    try {
+      const { target, original, revised, affected, independent } = seed(sandbox.root, 'proposal-search');
+      await approvedPurge(sandbox.root, target.recordId, manifest => {
+        assert.deepEqual(manifest.records.map(r => r.recordId), [target.recordId]);
+        assert.equal(manifest.database.find(entry => entry.table === 'evolution_proposals')?.count, 1);
+        const entries = manifest.carriers.filter(c => c.role === 'source').flatMap(c => c.entries);
+        assert.ok(entries.some(e => e.id === affected.output.eventId && e.hash === affected.output.hash));
+        assert.equal(entries.some(e => e.id === independent.output.eventId), false);
+      });
+      const probe = openProbe(sandbox, budget, undefined, undefined, undefined, true);
+      try {
+        probe.store.auditStore(probe.activity);
+        assert.throws(() => probe.store.readMemory(probe.activity, target.recordId));
+        assert.throws(() => probe.store.readEvolutionProposal(probe.activity, revised.proposalId));
+        assert.equal(probe.archive.lookup(affected.output.eventId), null);
+        assert.deepEqual(probe.store.readEvolutionProposal(probe.activity, original.proposalId), original);
+        assert.equal(JSON.parse(probe.archive.read(independent.output).text).modelResult, independent.modelResult);
+        assert.deepEqual(probe.store.requestStatus(probe.activity, independent.runId), independent.ledger);
+      } finally { probe.close(); }
+    } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
+  });
+
+  test('purge of a controlled report includes its later authorized file.read result', { skip: process.platform !== 'win32' }, async () => {
+    const sandbox = createSandbox(), projectRoot = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-inventory-')));
+    try {
+      const { target, readback, independent, otherText } = seed(sandbox.root, 'file-readback', projectRoot);
+      const removed = join(projectRoot, 'cobalt.txt'), retained = join(projectRoot, 'quartz.txt');
+      await approvedPurge(sandbox.root, target.recordId, manifest => {
+        assert.deepEqual(manifest.carriers.filter(c => c.role === 'project-output').map(c => c.file.path), [removed]);
+        const entries = manifest.carriers.filter(c => c.role === 'source').flatMap(c => c.entries);
+        assert.ok(entries.some(e => e.id === readback.eventId && e.hash === readback.hash));
+        assert.equal(entries.some(e => e.id === independent.result.source.eventId), false);
+      });
+      const probe = openProbe(sandbox, budget, undefined, undefined, undefined, true);
+      try {
+        probe.store.auditStore(probe.activity);
+        assert.throws(() => probe.store.readMemory(probe.activity, target.recordId));
+        assert.equal(existsSync(removed), false);
+        assert.equal(probe.archive.lookup(readback.eventId), null);
+        assert.equal(readFileSync(retained, 'utf8'), otherText);
+        assert.deepEqual(fileIdentity(retained), independent.result.file!.identity);
+        const archived = JSON.parse(probe.archive.read(independent.result.source).text);
+        assert.deepEqual(JSON.parse(archived.modelResult), independent.result.file);
+        assert.deepEqual(probe.store.requestStatus(probe.activity, independent.ledger.run.runId), independent.ledger);
+        assert.equal(probe.store.maintenanceStatus().controlledFiles.find(f => f.path === retained)?.state, 'recorded');
+      } finally { probe.close(); }
+    } finally {
+      rmSync(sandbox.root, { recursive: true, force: true });
+      rmSync(projectRoot, { recursive: true, force: true });
+    }
   });
 
   test('matching partial expandSource text is removed only for the affected source and range', async () => {
@@ -593,15 +780,17 @@ if (process.argv[2] === 'seed') {
     });
   }
 
-  test('approved purge removes the guidance snapshot referencing a historical owner policy', async () => {
+  test('approved purge removes the historical guidance snapshot but keeps the snapshot prepared under the replacement policy', async () => {
     const sandbox = createSessionSandbox(randomUUID(), randomUUID());
     try {
-      const { target, policy, source, clean, cleanText } = seed(sandbox.root, 'guidance');
+      const { target, policy, source, clean, cleanText, independent } = seed(sandbox.root, 'guidance');
+      const retainedSource = independent.ledger.assemblies[0]!.sources[1]!;
       await approvedPurge(sandbox.root, target.recordId, manifest => {
         assert.deepEqual(manifest.records.map(r => r.recordId), [target.recordId]);
         assert.deepEqual(manifest.ownerPolicyVersions, [policy]);
         assert.ok(manifest.carriers.some(c => c.role === 'source' && c.entries.some(e => e.id === source.eventId && e.hash === source.hash)),
           'include the guidance snapshot source in the manifest before approval');
+        assert.equal(manifest.carriers.some(c => c.role === 'source' && c.entries.some(e => e.id === retainedSource.eventId)), false);
       });
       const probe = openProbe(sandbox, budget, undefined, undefined, undefined, true);
       try {
@@ -609,6 +798,10 @@ if (process.argv[2] === 'seed') {
         assert.equal(probe.archive.events().some(e => e.ack.eventId === source.eventId), false);
         assert.throws(() => probe.store.readMemory(probe.activity, target.recordId));
         assert.deepEqual(probe.store.activePolicy(probe.activity), { ...clean, text: cleanText });
+        assert.deepEqual(probe.store.requestStatus(probe.activity, independent.ledger.run.runId), independent.ledger);
+        const reopened = new GuidanceSession(probe.store, probe.activity, probe.archive,
+          { dataRoot: probe.activity.root, projects: [], sources: [], sharedSkills: null }, independent.ledger.run.runId);
+        assert.deepEqual(reopened.inspect(independent.assembly.assemblyId), independent.assembly);
       } finally { probe.close(); }
     } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
   });
