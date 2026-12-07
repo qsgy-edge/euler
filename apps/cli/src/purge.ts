@@ -144,7 +144,8 @@ export async function runPurge(sandbox: Sandbox, recordId?: string, scenario = '
           const policyConflict = /^purge-(active-owner-policy-replacement-required|owner-policy-ownership-unresolved):\d+$/u.test(reason);
           const fileConflict = ['purge-file-writer-registration-required', 'purge-file-write-ownership-unresolved', 'purge-file-read-ownership-unresolved'].includes(reason);
           const sourceConflict = ['purge-source-access-ownership-unresolved', 'purge-request-reference-ownership-unresolved',
-            'purge-memory-source-ownership-unresolved', 'purge-resume-input-ownership-unresolved', 'purge-rule-snapshot-ownership-unresolved'].includes(reason);
+            'purge-memory-source-ownership-unresolved', 'purge-resume-input-ownership-unresolved', 'purge-rule-snapshot-ownership-unresolved',
+            'purge-rule-presentation-ownership-unresolved'].includes(reason);
           if (policyConflict || fileConflict || sourceConflict) {
             const cancelled = store.cancelPurge(coordinator);
             check(cancelled.status === 'cancelled', 'purge-already-committed');

@@ -108,6 +108,7 @@ export function openProbe(sandbox: Sandbox, budget: ProbeBudget = DEFAULT_BUDGET
       pending: () => store.sourceAppends(activity),
       acknowledged: eventId => store.sourceAcknowledgement(activity, eventId),
       settle: source => store.settleSourceAppend(activity, source),
+      readable: source => store.recoveredSourceReadable(activity, source),
     });
     let session: ProbeSession | undefined = diagnosticsOnly ? undefined
       : new ProbeSession(store, activity, { version: API_VERSION, binding, source: archive, transport }, budget, recovery);

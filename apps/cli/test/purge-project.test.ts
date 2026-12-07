@@ -4,21 +4,24 @@ import { randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { openMaintenanceStore } from '../src/backup.ts';
 import { readPurgeCarriers } from '../src/purge.ts';
 import { createSandbox } from '../src/sandbox.ts';
 import { WindowsFileRoot } from '../src/windows-files.ts';
 
-function seed(writers: number, decision: string, sourceCopy: 'text' | 'qualified', lastContent?: string) {
+function worker(sandboxRoot: string, file: string, ...args: string[]) {
+  const child = spawnSync(process.execPath, [file, sandboxRoot, ...args], { encoding: 'utf8', timeout: 30000 });
+  assert.equal(child.status, 0, child.stdout + child.stderr);
+  return JSON.parse(child.stdout.trim().split('\n').at(-1)!);
+}
+
+function seed(writers: number, decision: string, sourceCopy: 'text' | 'qualified', contents: string[] = [], sharedGrant = false) {
   const sandbox = createSandbox(), root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-purge-output-')));
-  const worker = (file: string, args: string[]) => {
-    const child = spawnSync(process.execPath, [file, sandbox.root, ...args], { encoding: 'utf8' });
-    assert.equal(child.status, 0, child.stderr);
-    return JSON.parse(child.stdout.trim().split('\n').at(-1)!);
-  };
-  for (let i = 0; i < writers; i++) worker('apps/cli/test/support/backup-file-worker.ts', [root, decision, ...(i === writers - 1 && lastContent ? [lastContent] : [])]);
-  const fixture = worker('apps/cli/test/support/purge-worker.ts', ['project-output', sourceCopy]);
+  for (let i = 0; i < writers; i++) worker(sandbox.root, 'apps/cli/test/support/backup-file-worker.ts', root, decision,
+    contents[i] ?? 'EULER-T20 controlled project output', i && sharedGrant ? 'reuse-grant' : '');
+  const fixture = worker(sandbox.root, 'apps/cli/test/support/purge-worker.ts', 'project-output', sourceCopy);
   const store = openMaintenanceStore(sandbox), coordinator = randomUUID();
   store.beginMaintenance(coordinator); assert.equal(store.acquireMaintenance(coordinator).acquired, true);
   const carriers = readPurgeCarriers(sandbox, store, coordinator);
@@ -27,7 +30,7 @@ function seed(writers: number, decision: string, sourceCopy: 'text' | 'qualified
 }
 
 function setup(writers = 1, decision = 'approved') {
-  const f = seed(writers, decision, 'qualified');
+  const f = seed(writers, decision, 'qualified', [], true);
   try {
     const preview = f.store.previewPurge(f.coordinator, f.fixture.recordId, f.carriers);
     f.store.acknowledgePurgePresentation(f.coordinator, preview.token, preview.digest);
@@ -71,15 +74,60 @@ test('two writers with identical authorization text and an unqualified archive c
   } finally { f.close(); }
 });
 
-test('an independent overwrite is not attributed to an earlier writer of the same file', { skip: process.platform !== 'win32' }, () => {
-  const replacement = 'Independent replacement bytes.';
-  const f = seed(2, 'approved', 'qualified', replacement);
+for (const sequence of [['Cobalt', 'Quartz'], ['Cobalt', 'Quartz', 'Cobalt']]) test(
+  `independent overwrite preserves current bytes and registrations: ${sequence.join(' -> ')}`, { skip: process.platform !== 'win32' }, () => {
+    const f = seed(sequence.length, 'approved', 'qualified', sequence);
+    try {
+      const path = join(f.root, 'result.md');
+      const independent = f.store.maintenanceStatus().controlledFiles.filter(w => w.path === path && w.writeProof?.grantLocator !== f.fixture.target.source.locator);
+      assert.equal(independent.length, sequence.length - 1);
+      const preview = f.store.previewPurge(f.coordinator, f.fixture.recordId, f.carriers);
+      assert.ok(!preview.manifest.carriers.some(c => c.file.path === path));
+      assert.equal(preview.manifest.database.find(t => t.table === 'controlled_file_writes')?.count, 1);
+      f.store.acknowledgePurgePresentation(f.coordinator, preview.token, preview.digest);
+      f.store.commitPurge(f.coordinator, f.store.receivePurgeInput(f.coordinator, preview.phrase), preview.token, f.carriers);
+      assert.equal(readFileSync(path, 'utf8'), sequence.at(-1));
+      assert.deepEqual(f.store.maintenanceStatus().controlledFiles.filter(w => w.path === path), independent);
+    } finally { f.close(); }
+  });
+
+test('restore keeps a later successful registration without completing the snapshot-time pending call', { skip: process.platform !== 'win32' }, () => {
+  const sandbox = createSandbox(), root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-pending-file-')));
   try {
-    assert.throws(() => f.store.previewPurge(f.coordinator, f.fixture.recordId, f.carriers), /purge-file-write-ownership-unresolved/);
-    assert.equal(f.store.purgeStatus(f.coordinator), null);
-    assert.equal(readFileSync(join(f.root, 'result.md'), 'utf8'), replacement);
-    assert.equal(f.store.maintenanceStatus().controlledFiles.filter(file => file.path === join(f.root, 'result.md')).length, 2);
-  } finally { f.close(); }
+    const path = join(root, 'result.md'), content = 'Pending full write';
+    const writer = worker(sandbox.root, 'apps/cli/test/support/backup-file-worker.ts', root, 'approved', content, 'snapshot-pending');
+    const restore = spawnSync(process.execPath, ['apps/cli/src/main.ts', 'restore-snapshot', '--sandbox', sandbox.root, '--snapshot', writer.snapshotId], { encoding: 'utf8' });
+    assert.equal(restore.status, 0, restore.stdout + restore.stderr);
+    const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'), { readOnly: true });
+    try {
+      const events = db.prepare("SELECT json_extract(payload,'$.event.kind') AS kind FROM request_events WHERE run_id=?").all(writer.runId).map(r => r.kind);
+      assert.ok(events.includes('file-prepared')); assert.ok(!events.includes('tool-started')); assert.ok(!events.includes('tool-result'));
+    } finally { db.close(); }
+    const store = openMaintenanceStore(sandbox);
+    try { assert.deepEqual(store.maintenanceStatus().controlledFiles.filter(f => f.path === path), writer.controlledFiles); }
+    finally { store.close(); }
+    assert.equal(readFileSync(path, 'utf8'), content);
+  } finally { rmSync(sandbox.root, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a restored pending prefix cannot order two full writes for deletion', { skip: process.platform !== 'win32' }, () => {
+  const sandbox = createSandbox(), root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-unknown-write-')));
+  try {
+    const path = join(root, 'result.md');
+    worker(sandbox.root, 'apps/cli/test/support/backup-file-worker.ts', root, 'approved', 'First');
+    const target = worker(sandbox.root, 'apps/cli/test/support/purge-worker.ts', 'project-output', 'qualified');
+    const later = worker(sandbox.root, 'apps/cli/test/support/backup-file-worker.ts', root, 'approved', 'Second', 'snapshot-pending');
+    const restore = spawnSync(process.execPath, ['apps/cli/src/main.ts', 'restore-snapshot', '--sandbox', sandbox.root, '--snapshot', later.snapshotId], { encoding: 'utf8' });
+    assert.equal(restore.status, 0, restore.stdout + restore.stderr);
+    const store = openMaintenanceStore(sandbox), coordinator = randomUUID();
+    try {
+      store.beginMaintenance(coordinator); assert.ok(store.acquireMaintenance(coordinator).acquired);
+      const carriers = readPurgeCarriers(sandbox, store, coordinator);
+      assert.throws(() => store.previewPurge(coordinator, target.recordId, carriers), /purge-file-write-ownership-unresolved/);
+      assert.equal(store.purgeStatus(coordinator), null); assert.equal(readFileSync(path, 'utf8'), 'First');
+      assert.equal(store.maintenanceStatus().controlledFiles.filter(f => f.path === path).length, 2);
+    } finally { store.close(); }
+  } finally { rmSync(sandbox.root, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); }
 });
 
 for (const fault of ['identity', 'readonly']) test(`project deletion rejects ${fault} changes and resumes on the approved identity`, {

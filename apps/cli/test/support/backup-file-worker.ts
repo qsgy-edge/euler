@@ -5,28 +5,38 @@ import { join } from 'node:path';
 import { AgentRun, DEFAULT_BUDGET, fileIdentity } from '@euler/core';
 import type { FileCapability } from '@euler/core';
 import { openSandbox, bindingOf } from '../../src/sandbox.ts';
+import { backupSandbox } from '../../src/backup.ts';
 import { openProbe } from '../../src/probe.ts';
 import { createFileToolHost } from '../../src/file-tools.ts';
 import { pumpAgent } from '../../src/agent-pump.ts';
 
-const [sandboxPath, root, decision = 'approved', content = 'EULER-T20 controlled project output'] = process.argv.slice(2);
+const [sandboxPath, root, decision = 'approved', content = 'EULER-T20 controlled project output', mode] = process.argv.slice(2);
 const sandbox = openSandbox(sandboxPath!);
 const budget = { ...DEFAULT_BUDGET, contextLimit: 32000, maxTotalTokens: 128000, maxToolCalls: 8, maxModelAttempts: 3, toolTimeoutMs: 2000, wallClockMs: 30000 };
 const probe = openProbe(sandbox,budget);
 try {
-  const source = probe.archive.append(randomUUID(),'Owner binds this disposable test project for a controlled file write.','user');
+  const grantText = 'Owner binds this disposable test project for a controlled file write.';
+  const source = mode === 'reuse-grant' ? probe.archive.events().find(e => e.role === 'user' && e.text === grantText)!.ack
+    : probe.archive.append(randomUUID(), grantText, 'user');
   const files: FileCapability = { schema: 'file-capability@1', grantId: randomUUID(), binding: bindingOf(sandbox),
     root: { path: root!, identity: fileIdentity(root!) }, source };
   const run = new AgentRun(probe.store,probe.activity,{ binding: bindingOf(sandbox),source: probe.archive,files },
     { provider: 'fake',model: 'test',route: 'fixture',authNamespace: 'none' },budget);
   run.receive(sandbox.fixture.eventId,sandbox.fixture.text);
   let count = 0;
-  const result = await pumpAgent(run,{ ...createFileToolHost(async () => decision === 'rejected' ? 'rejected' : 'approved'), async *stream(request,_signal,send) {
+  let snapshotId: string | undefined;
+  const result = await pumpAgent(run,{ ...createFileToolHost(async () => {
+    if (mode === 'snapshot-pending') {
+      const saved = await backupSandbox(sandbox);
+      assert.ok(saved.snapshot); snapshotId = saved.snapshot.id;
+    }
+    return decision === 'rejected' ? 'rejected' : 'approved';
+  }), async *stream(request,_signal,send) {
     send(request.payload); yield { kind: 'complete',reply: ++count === 1
       ? { text: '',stop: 'tools',calls: [{ id: 'project-output',name: 'file.write',arguments: { path: 'result.md',content } }] }
       : { text: 'Done',stop: 'end',calls: [] } };
   },async execute() { throw new Error('unexpected-non-file-tool'); } });
   assert.equal(result.terminal,'completed');
   if (decision === 'approved') assert.equal(readFileSync(join(root!,'result.md'),'utf8'),content);
-  console.log(JSON.stringify({ controlledFiles: probe.store.maintenanceStatus().controlledFiles }));
+  console.log(JSON.stringify({ runId: run.runId, snapshotId, controlledFiles: probe.store.maintenanceStatus().controlledFiles }));
 } finally { probe.close(); }

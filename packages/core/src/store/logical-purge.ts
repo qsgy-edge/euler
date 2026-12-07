@@ -3,6 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue } from 'node:sqlite';
 import { check, sameBinding, sha256, sourceEventId } from '../contracts.ts';
 import type { SourceAck } from '../contracts.ts';
+import { recoveryReadKey, storedRecovery } from './snapshot-recovery.ts';
 import type { BoundFile, BoundSource, MemoryRecord, SourceSearchHit, SourceUnitExcerpt } from './probe-store.ts';
 import type { ControlledFile, FileAdmission, FileReceipt } from '../context/file-contract.ts';
 import type { InstructionSnapshot } from '../context/guidance-session.ts';
@@ -461,7 +462,7 @@ function resumeCommandCopies(rows: Map<string, Row[]>, carriers: PurgeCarrier[])
     if (event.kind === 'input' && event.source.binding.sessionId === run.owner_id)
       firstInputs.set(String(r.run_id), { parent: String(run.related_run_id), source: event.source });
   }
-  const pairs = new Map<string, string>(), unresolved: [string, string][] = [];
+  const pairs = new Map<string, string>(), unresolved: [string, string][] = [], unpaired: string[] = [];
   for (const carrier of carriers) if (carrier.role === 'source') {
     const commands = carrier.entries.filter(e => (e.value as { role: string }).role === 'user' && e.content?.startsWith('/resume '));
     if (!commands.length) continue;
@@ -470,17 +471,20 @@ function resumeCommandCopies(rows: Map<string, Row[]>, carriers: PurgeCarrier[])
     for (const command of commands) {
       let parsed;
       try { parsed = JSON.parse(command.content!.slice(8)); } catch { continue; }
-      if (!parsed || typeof parsed.input !== 'string' || typeof parsed.relatedRunId !== 'string' || typeof parsed.acceptDuplicateRisk !== 'boolean') continue;
+      if (!parsed || Object.keys(parsed).sort().join(',') !== 'acceptDuplicateRisk,input,relatedRunId'
+        || typeof parsed.input !== 'string' || typeof parsed.acceptDuplicateRisk !== 'boolean') continue;
       const input = inputs.get(command.id), locator = command.source!.locator;
       if (input?.source && sameBinding(command.source!.binding, input.source.binding) && input.content === parsed.input) {
         pairs.set(locator, input.source.locator); pairs.set(input.source.locator, locator);
-      } else for (const { parent, source } of firstInputs.values()) {
-        if (parent === parsed.relatedRunId && sameBinding(command.source!.binding, source.binding) && source.contentHash === sha256(parsed.input))
-          unresolved.push([locator, source.locator]);
+      } else {
+        unpaired.push(parsed.input);
+        for (const { parent, source } of firstInputs.values())
+          if (parent === parsed.relatedRunId && sameBinding(command.source!.binding, source.binding) && source.contentHash === sha256(parsed.input))
+            unresolved.push([locator, source.locator]);
       }
     }
   }
-  return { pairs, unresolved };
+  return { pairs, unresolved, unpaired };
 }
 
 // A file receipt names a physical file, not a version. Match the read to a
@@ -490,10 +494,30 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
   const reads: { writers: ControlledFile[]; source: SourceAck | undefined; runId: string; verified: boolean }[] = [];
   const files = carriers.filter(c => c.role === 'project-output').map(carrier => ({ carrier,
     writers: carrier.entries.map(e => e.value as ControlledFile).filter(w => typeof w.runId === 'string') }));
-  const catalogCalls = new Map<string, string>();
+  const catalogCalls = new Map<string, { callId: string; runId: string; argumentsHash: string; declaration: SourceAck }>();
+  const settledCatalogs = new Set<string>();
+  const catalogResult = (callId: string, runId: string, ack: SourceAck) => {
+    const raw = evidence.bodies.get(ack.locator);
+    check(raw, 'purge-source-evidence-gap');
+    const archive = JSON.parse(raw);
+    check(archive.callId === callId && typeof archive.modelResult === 'string', 'purge-source-evidence-gap');
+    if (archive.outcome !== 'success') return;
+    const page = JSON.parse(archive.modelResult);
+    for (const entry of page.entries) for (const { carrier, writers } of files) {
+      if (entry.ref.entryLocator !== carrier.file.path) continue;
+      const possible = writers.filter(w => w.ownerId === entry.ref.ownerId && w.writeProof?.hash === entry.ref.hash
+        && (prepared.has(writerKey(w)) || !livePreparations.has(writerKey(w))));
+      if (possible.length) reads.push({ writers: possible, source: ack, runId, verified: false });
+    }
+  };
+  const livePreparations = new Set<string>();
   const prepared = new Map<string, { admission: FileAdmission; order: number }>();
   const writes = new Map<ControlledFile, { order: number; text: string }>();
   const writerKey = (w: ControlledFile) => JSON.stringify([w.runId, w.callId]);
+  for (const row of events) if (row.kind === 'agent/event@v1' && typeof row.payload === 'string') {
+    const event = JSON.parse(row.payload).event;
+    if (event.kind === 'file-prepared') livePreparations.add(JSON.stringify([row.run_id, event.admission.callId]));
+  }
   for (const row of events) {
     if (typeof row.payload !== 'string') continue;
     const payload = JSON.parse(row.payload), order = Number(row._rowid), runId = String(row.run_id);
@@ -517,21 +541,18 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
     if (row.kind !== 'agent/event@v1') continue;
     const event = payload.event;
     if (event.kind === 'response') for (const call of event.calls) {
-      if (call.name === 'skill.search') catalogCalls.set(JSON.stringify([runId, call.callId]), call.argumentsHash);
+      const declaration = exactSource(event.source, evidence.sources);
+      if (call.name === 'skill.search' && declaration) catalogCalls.set(JSON.stringify([runId, call.callId]), { ...call, runId, declaration });
     }
-    if (event.kind === 'tool-result' && event.result.outcome === 'success'
-      && catalogCalls.get(JSON.stringify([runId, event.result.callId])) === event.result.argumentsHash) {
-      const ack = exactSource(event.result.source, evidence.sources), raw = ack && evidence.bodies.get(ack.locator);
-      check(raw, 'purge-source-evidence-gap');
-      const archive = JSON.parse(raw);
-      check(archive.callId === event.result.callId && archive.outcome === 'success', 'purge-source-evidence-gap');
-      const page = JSON.parse(archive.modelResult);
-      for (const entry of page.entries) for (const { carrier, writers } of files) {
-        if (entry.ref.entryLocator !== carrier.file.path) continue;
-        const possible = writers.filter(w => prepared.has(writerKey(w)) && w.ownerId === entry.ref.ownerId && w.writeProof?.hash === entry.ref.hash);
-        // A catalog ref has no physical file/version witness. Finding an actual returned version
-        // is a reason to stop, not authority to erase the result of an independent search.
-        if (possible.length) reads.push({ writers: possible, source: ack, runId, verified: false });
+    if (event.kind === 'tool-result') {
+      const key = JSON.stringify([runId, event.result.callId]);
+      if (catalogCalls.get(key)?.argumentsHash === event.result.argumentsHash) {
+        settledCatalogs.add(key);
+        if (event.result.outcome === 'success') {
+          const ack = exactSource(event.result.source, evidence.sources);
+          check(ack, 'purge-source-evidence-gap');
+          catalogResult(event.result.callId, runId, ack);
+        }
       }
     }
     if (event.kind === 'file-prepared') {
@@ -573,7 +594,44 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
       reads.push({ writers: candidates, source: ack, runId, verified });
     }
   }
+  // The archive append precedes the tool-result ledger event. Inspect only the result address
+  // reserved by this declaration, in its own session and role, never an arbitrary matching page.
+  for (const [key, call] of catalogCalls) if (!settledCatalogs.has(key)) {
+    const id = sourceEventId('tool-result', call.runId, call.callId);
+    for (const carrier of carriers) if (carrier.role === 'source') for (const entry of carrier.entries) {
+      if (entry.id === id && entry.source && sameBinding(entry.source.binding, call.declaration.binding)
+        && (entry.value as { role: string }).role === 'tool') catalogResult(call.callId, call.runId, entry.source);
+    }
+  }
   return reads;
+}
+
+// A completion after another completion does not order overlapping filesystem writes.
+function currentFileWriter(writers: ControlledFile[], carrier: PurgeCarrier, events: Row[]): ControlledFile {
+  let last: ControlledFile | undefined;
+  if (writers.length === 1) last = writers[0];
+  else {
+    const intervals = writers.map(writer => {
+      let start: number | undefined, end: number | undefined;
+      for (const row of events) {
+        if (row.kind !== 'agent/event@v1' || row.run_id !== writer.runId) continue;
+        if (typeof row.payload !== 'string') {
+          if (row.event_id === writer.writeProof?.startedEventId) start = Number(row._rowid);
+          if (row.event_id === writer.writeProof?.completedEventId) end = Number(row._rowid);
+          continue;
+        }
+        const event = JSON.parse(row.payload).event;
+        if (event.kind === 'tool-started' && event.callId === writer.callId) start = Number(row._rowid);
+        if (event.kind === 'tool-result' && event.result.callId === writer.callId && event.result.file
+          || event.kind === 'file-reconciled' && event.callId === writer.callId && event.receipt) end = Number(row._rowid);
+      }
+      check(start !== undefined && end !== undefined && start < end, 'purge-file-write-ownership-unresolved');
+      return { writer, start, end };
+    });
+    last = intervals.find(candidate => intervals.every(other => other === candidate || other.end < candidate.start))?.writer;
+  }
+  check(last?.writeProof && last.writeProof.hash === carrier.hash && last.writeProof.bytes === carrier.bytes, 'purge-file-write-ownership-unresolved');
+  return last;
 }
 
 // Discovery may reach a revision through its citation and then reach the
@@ -602,15 +660,21 @@ function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected:
   const eventsById = new Map(events.map(row => [row.event_id, row]));
   const lastSnapshot = new Map<SQLInputValue, number>(), snapshotOrder = new Map<SQLInputValue, { earliest: number | undefined; frozen: number }>();
   const ruleStart = new Map<string, number>(), ruleEnd = new Map<string, number>();
+  const redactedAssemblies = new Map<SQLInputValue, Row[]>();
+  for (const row of rows.get('request_assemblies')!) if (runs.get(row.run_id)?.redacted) {
+    const assemblies = redactedAssemblies.get(row.run_id!) ?? [];
+    assemblies.push(row); redactedAssemblies.set(row.run_id!, assemblies);
+  }
   for (const row of events) {
-    if (typeof row.payload !== 'string') continue;
-    const { event, assemblyId } = JSON.parse(row.payload), order = Number(row._rowid);
+    const order = Number(row._rowid);
     if (row.kind === 'run-authorized') lastSnapshot.set(row.run_id!, order);
     if (row.kind === 'context/assembly@v1') {
+      const assemblyId = typeof row.payload === 'string' ? JSON.parse(row.payload).assemblyId : redactedAssemblies.get(row.run_id!)?.shift()?.assembly_id;
       snapshotOrder.set(assemblyId, { earliest: lastSnapshot.get(row.run_id!), frozen: order });
       lastSnapshot.set(row.run_id!, order);
     }
-    if (row.kind !== 'agent/event@v1') continue;
+    if (row.kind !== 'agent/event@v1' || typeof row.payload !== 'string') continue;
+    const { event } = JSON.parse(row.payload);
     if (event.kind === 'file-prepared' && event.admission.ruleHash) {
       ruleStart.set(sourceEventId('rule-publication', String(row.run_id), event.admission.callId), order);
     }
@@ -671,7 +735,7 @@ function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected:
     }).map(row => row.event_id));
     for (const [row, { source, snapshot }] of guidance) {
       const policy = snapshot.ownerPolicy;
-      if (ownedIntents.has(row.intent_event_id) || policy && (selected.get('owner_policies') ?? []).some(p => p.version === policy.version
+      if (ownedIntents.has(snapshot.intent.eventId) || policy && (selected.get('owner_policies') ?? []).some(p => p.version === policy.version
         && p.content_hash === policy.contentHash && p.owner_id === policy.ownerId && p.store_id === policy.storeId && policies.has(p.version))
         || [...snapshot.directives, ...snapshot.resolutions].some(item => attributed(item.source))
         || snapshot.guidance.some(block => block.kind === 'agents' && published.some(rule => {
@@ -685,7 +749,7 @@ function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected:
           // inside that interval, the later assembly alone cannot date the bytes.
           const observed = rule.publicationReceipt && snapshot.observedPublications?.includes(sourceEventId('observed-rule',
             rule.publicationId, rule.publicationReceipt.completedEventId, block.version));
-          check(freeze && end !== undefined && end < freeze.frozen && (observed || freeze.earliest !== undefined && freeze.earliest > end),
+          check(observed || freeze && end !== undefined && freeze.earliest !== undefined && freeze.earliest > end,
             'purge-rule-snapshot-ownership-unresolved');
           return true;
         }))) locators.add(source.locator);
@@ -819,9 +883,19 @@ function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected:
         if (!raw || admission.operation !== 'file.write') continue;
         const copy = JSON.parse(raw);
         if (copy.kind === 'file-presentation' && copy.callId === admission.callId && copy.token === admission.presentationId
-          && copy.path === admission.target.path && published.some(rule => rule.path === copy.path
-            && rule.ownerId === ack!.binding.ownerId && rule.projectId === ack!.binding.projectId
-            && copy.content.split(/\r?\n/u).some((line: string) => sha256(line) === rule.line))) {
+          && copy.path === admission.target.path && published.some(rule => {
+            if (rule.path !== copy.path || rule.ownerId !== ack!.binding.ownerId || rule.projectId !== ack!.binding.projectId
+              || !copy.content.split(/\r?\n/u).some((line: string) => sha256(line) === rule.line)) return false;
+            const start = ruleStart.get(rule.publicationId);
+            // This archived proposal existed before the target publication could supply any of its lines.
+            if (start !== undefined && Number(row._rowid) < start) return false;
+            if (sourceEventId('rule-publication', String(row.run_id), admission.callId) === rule.publicationId) return true;
+            const end = ruleEnd.get(rule.publicationId);
+            check(end !== undefined && Number(row._rowid) > end && admission.ruleHash && admission.ruleHash !== rule.line
+              && copy.existingIdentity?.dev === rule.identity.dev && copy.existingIdentity?.ino === rule.identity.ino,
+              'purge-rule-presentation-ownership-unresolved');
+            return true;
+          })) {
           ledgerRuns.add(String(row.run_id)); dependentReceipts.add(ack!.locator);
         }
       }
@@ -890,8 +964,8 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     for (const row of tableRows) if (typeof row[column] === 'string' && allSources.has(row[column] as string))
       qualifiedSources.set(row[column] as string, allSources.get(row[column] as string)!);
   }
-  const sessionAttempts = new Map(db.prepare(`SELECT a.attempt_id,a.assembly_id,a.run_id,r.owner_id FROM request_attempts a
-    JOIN request_runs r ON r.run_id=a.run_id WHERE r.owner_kind='session' AND r.redacted=0`).all().map(row => [row.attempt_id, row]));
+  const sessionAttempts = new Map(db.prepare(`SELECT a.attempt_id,a.assembly_id,a.run_id,r.owner_id,r.redacted FROM request_attempts a
+    JOIN request_runs r ON r.run_id=a.run_id WHERE r.owner_kind='session'`).all().map(row => [row.attempt_id, row]));
   for (const id of sessionAttempts.keys()) if (allSources.has(String(id))) qualifiedSources.set(String(id), allSources.get(String(id))!);
   const policies = rows.get('owner_policies')!;
   const evidence = { sources: allSources, bodies: sourceBodies };
@@ -924,7 +998,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     if (!source || !attempt || attempt.owner_id !== source.binding.sessionId || (entry.value as { role: string }).role !== 'assistant'
       || producers.has(source.locator)) continue;
     producers.set(source.locator, String(attempt.run_id));
-    interruptedReplies.set(source.locator, attempt.assembly_id!);
+    if (!attempt.redacted) interruptedReplies.set(source.locator, attempt.assembly_id!);
   }
   const guidance = new Map<Row, { source: SourceAck; snapshot: InstructionSnapshot }>();
   for (const row of rows.get('request_assemblies')!) if (row.route === 'guidance-acceptance') {
@@ -936,6 +1010,23 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     check(snapshot.schema === 'instruction-snapshot@1' && snapshot.intent.eventId === row.intent_event_id && snapshot.intent.hash === row.intent_hash,
       'purge-guidance-evidence-gap');
     guidance.set(row, { source, snapshot }); producers.set(source.locator, String(row.run_id));
+  }
+  // A guidance archive is addressed by its generating run, previous frozen assembly and exact bytes.
+  // Those envelope IDs survive ledger redaction; never infer a producer from a rule-line digest.
+  const retained = carriers.flatMap(c => c.role !== 'source' ? [] : c.entries.filter(e => e.source && e.content?.startsWith('{"schema":"instruction-snapshot@1",')));
+  const previousAssembly = new Map<SQLInputValue, string>();
+  const redactedOwners = new Map(rows.get('request_runs')!.filter(r => r.owner_kind === 'session' && r.redacted).map(r => [r.run_id, r.owner_id]));
+  for (const row of rows.get('request_assemblies')!) {
+    const owner = redactedOwners.get(row.run_id);
+    if (!owner) continue;
+    const previous = previousAssembly.get(row.run_id!) ?? '';
+    previousAssembly.set(row.run_id!, String(row.assembly_id));
+    for (const entry of retained) {
+      const source = entry.source!;
+      if (source.binding.sessionId !== owner || row.byte_length !== Buffer.byteLength(entry.content!)
+        || source.eventId !== sourceEventId('guidance', String(row.run_id), previous, source.contentHash)) continue;
+      guidance.set(row, { source, snapshot: JSON.parse(entry.content!) }); producers.set(source.locator, String(row.run_id));
+    }
   }
   const resume = resumeCommandCopies(rows, carriers);
   const fileReads = fileReadDependencies(rows.get('request_events')!, carriers, evidence,
@@ -975,6 +1066,12 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
       input = { ...row, context: contextDependencies(JSON.parse(row.context)) };
     if (table === 'request_events' && typeof row.payload === 'string') {
       const payload = JSON.parse(row.payload);
+      if (payload.event?.kind === 'file-prepared' && payload.event.admission.ruleHash) {
+        // The hash names the newly proposed line, not a reference to a memory with those bytes.
+        // The admission's source and ruleMemoryIds still participate in the closure.
+        const { ruleHash, ...admission } = payload.event.admission;
+        input = { ...row, payload: { ...payload, event: { ...payload.event, admission } } };
+      }
       if (row.kind === 'context/assembly@v1' && payload.context) input = { ...row, payload: { ...payload, context: contextDependencies(payload.context) } };
       if (row.kind === 'agent/event@v1' && ['opened', 'cache-epoch-opened'].includes(payload.event?.kind))
         input = { ...row, payload: { ...payload, event: contextDependencies(payload.event) } };
@@ -1038,6 +1135,10 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
       const producedDependency = producer && (ownership().locators.has(entry.source!.locator) || ownership().dependentReceipts.has(entry.source!.locator));
       if (producer && !producedDependency) continue;
       const structuralCopy = !producer && intersects(refs.subtrees, ownedShapes);
+      if (entry.source && !producer && !ownership().locators.has(entry.source.locator)
+        && entryValues[ci]![ei]!.includes('instruction-snapshot@1')
+        && entryValues[ci]![ei]!.some(value => value.startsWith('published-rule:') && tokens.has(value)))
+        throw new Error('purge-rule-snapshot-ownership-unresolved');
       const resumeCopy = entry.source && resume.pairs.has(entry.source.locator) && ownership().locators.has(entry.source.locator);
       if (!producedDependency && !resumeCopy && !entryValues[ci]![ei]!.some(value => tokens.has(value)) && !intersects(refs.policyRefs, removedPolicyRefs)
         && !structuralCopy && !byRequest) continue;
@@ -1110,6 +1211,13 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
   // A complete independent source can retain its own bytes. A separate partial
   // copy referencing a digest shared by selected and retained sources cannot be
   // assigned to either: stop before approval rather than erase or overlook it.
+  for (const input of resume.unpaired) {
+    const refs = copyReferences(input, allSources, evidence, true);
+    check(!tokens.has(sha256(input)) && !dependencyValues(input, qualifiedSources, evidence).some(value => tokens.has(value))
+      && !intersects(refs.subtrees, ownedShapes) && !intersects(refs.subtrees, unresolvedShapes)
+      && !intersects(refs.payloadRefs, erasedInputDigests) && !intersects(refs.policyRefs, removedPolicyRefs),
+    'purge-resume-input-ownership-unresolved');
+  }
   for (const [a, b] of [...resume.pairs, ...resume.unresolved])
     check(selectedLocators.has(a) === selectedLocators.has(b), 'purge-resume-input-ownership-unresolved');
   const mixedRequests = new Set([...provenInputs].map(row => String(row.payload_hash)).filter(hash => !erasedInputDigests.has(hash)));
@@ -1185,18 +1293,19 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
   for (const [ci, carrier] of carriers.entries()) if (carrier.role === 'project-output') {
     const ordinary = carrier.entries.map((entry, ei) => ({ writer: entry.value as ControlledFile, ei, entry })).filter(v => v.writer.runId);
     if (!ordinary.length) continue;
-    const affected = ordinary.filter(({ writer }) => writtenCalls.has(JSON.stringify([writer.runId, writer.callId])) || fileGrantRuns.has(writer.runId!));
+    const affected = new Set(ordinary.map(v => v.writer).filter(writer => writtenCalls.has(JSON.stringify([writer.runId, writer.callId]))
+      || fileGrantRuns.has(writer.runId!) || [writer.writeProof?.grantLocator, writer.writeProof?.responseLocator, writer.source?.locator]
+        .some(locator => locator !== undefined && locators.has(locator))));
+    const removeFile = affected.size > 0 && affected.has(currentFileWriter(ordinary.map(v => v.writer), carrier, rows.get('request_events')!));
     for (const { writer, ei, entry } of ordinary) {
       const registration = writes.find(r => r.run_id === writer.runId && r.call_id === writer.callId);
       check(registration && writer.writeProof, 'purge-file-writer-registration-required');
       const proof = writer.writeProof;
-      if (affected.length) {
-        // Freeze every writer of the same resource, not every archive that happens to share its bytes.
-        check(affected.some(v => v.writer.writeProof?.hash === carrier.hash && v.writer.writeProof.bytes === carrier.bytes),
-          'purge-file-write-ownership-unresolved');
-        selectedEntries.add(`${ci}/${ei}`);
+      if (removeFile || affected.has(writer)) {
+        // Retire the target's superseded registration without unlinking an independent current version.
+        if (removeFile) selectedEntries.add(`${ci}/${ei}`);
         (selected.get('controlled_file_writes') ?? selected.set('controlled_file_writes', []).get('controlled_file_writes')!).push(registration);
-      } else {
+      } else if (!affected.size) {
         check(!locators.has(proof.grantLocator) && !locators.has(proof.responseLocator) && !locators.has(writer.source!.locator)
           && !tokens.has(carrier.hash) && !dependencyValues(entry.content, qualifiedSources, evidence).some(value => tokens.has(value)),
         'purge-file-write-ownership-unresolved');
@@ -1206,8 +1315,20 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
   const erasedPolicyHashes = new Set(historicalPolicies.values());
   const removedSources = new Set(carriers.flatMap((carrier, ci) => carrier.entries
     .filter((entry, ei) => entry.source && selectedEntries.has(`${ci}/${ei}`)).map(entry => entry.source!.eventId)));
+  // A surviving reply can later become a primary source. Rotate only its already-redacted
+  // attempt address, without selecting or re-redacting the independent request a second time.
+  for (const attempt of rows.get('request_attempts')!) {
+    const owner = sessionAttempts.get(String(attempt.attempt_id));
+    if (!owner?.redacted || !(allSources.get(String(attempt.attempt_id)) ?? []).some(ack =>
+      ack.binding.sessionId === owner.owner_id && selectedLocators.has(ack.locator))) continue;
+    const chosen = selected.get('request_attempts') ?? [];
+    if (!chosen.includes(attempt)) chosen.push(attempt);
+    selected.set('request_attempts', chosen);
+  }
   for (const [table, tableRows] of rows) for (const row of tableRows) if (!selectedRows.has(`${table}/${row._rowid}`))
-    check(!rowValues.get(row)!.some(value => qualifiedSources.has(value) && removedSources.has(value)), 'purge-unqualified-source-reference');
+    check(!rowValues.get(row)!.some(value => qualifiedSources.has(value) && removedSources.has(value)
+      && !((table === 'request_events' || table === 'request_attempts') && row.attempt_id === value && sessionAttempts.get(value)?.run_id === row.run_id)),
+    'purge-unqualified-source-reference');
   for (const [ci, carrier] of carriers.entries()) for (const [ei] of carrier.entries.entries()) if (!selectedEntries.has(`${ci}/${ei}`))
     check(!entryValues[ci]![ei]!.some(value => qualifiedSources.has(value) && removedSources.has(value)), 'purge-unqualified-source-reference');
   for (const table of PURGE_DATABASE_INVENTORY.backup) {
@@ -1319,9 +1440,21 @@ export function applyLogicalPurge(db: DatabaseSync, plan: PurgePlan): void {
   // file inventory is retained by the operation before catalog references are removed.
   check(!db.prepare('SELECT 1 FROM store_snapshots UNION ALL SELECT 1 FROM store_restores LIMIT 1').get(), 'purge-database-postcondition-failed');
   for (const row of db.prepare('SELECT rowid AS _rowid,* FROM store_recovered_owners').all()) {
-    if (plan.tokens.has(String(row.owner_id))) db.prepare('DELETE FROM store_recovered_owners WHERE rowid=?').run(row._rowid!);
+    if (row.kind !== 'session' && plan.tokens.has(String(row.owner_id))) db.prepare('DELETE FROM store_recovered_owners WHERE rowid=?').run(row._rowid!);
   }
-  for (const event of db.prepare('SELECT operation_id FROM store_recovery_events').all()) {
+  for (const event of db.prepare('SELECT * FROM store_recovery_events').all()) {
+    const recovery = storedRecovery(String(event.receipt), event.digest);
+    if (recovery.sourceReads) {
+      for (const carrier of plan.manifest.carriers) if (carrier.role === 'source') {
+        const owner = plan.manifest.inventory.sources.find(s => s.source.path === carrier.file.path)!.binding.sessionId;
+        const keys = recovery.sourceReads[owner];
+        if (!keys) continue;
+        const erased = new Set(carrier.entries.map(e => recoveryReadKey(String(event.operation_id), owner, e.hash)));
+        recovery.sourceReads[owner] = keys.filter(key => !erased.has(key));
+      }
+      const bytes = JSON.stringify(recovery);
+      db.prepare('UPDATE store_recovery_events SET receipt=?,digest=? WHERE operation_id=?').run(bytes, sha256(bytes), event.operation_id!);
+    }
     const owners = db.prepare('SELECT kind,owner_id FROM store_recovered_owners WHERE operation_id=? ORDER BY kind,owner_id').all(event.operation_id!);
     db.prepare('UPDATE store_recovery_events SET purged_owners_hash=? WHERE operation_id=?').run(sha256(JSON.stringify(owners)), event.operation_id!);
   }

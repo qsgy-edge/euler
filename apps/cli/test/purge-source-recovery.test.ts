@@ -3,8 +3,57 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync, rmSync } from 'node:fs';
 import test from 'node:test';
 import type { PurgePresentation } from '@euler/core';
+import { openProbe } from '../src/probe.ts';
+import { runBackupCli } from './support/backup-cli.ts';
 import { createSandbox } from '../src/sandbox.ts';
 import { startCli, sendCommand } from '../src/process-driver.ts';
+
+test('restore isolates only unproven archive reads after an unrelated purge re-registers the later session', async t => {
+  const sandbox = createSandbox();
+  t.after(() => rmSync(sandbox.root, { recursive: true, force: true }));
+  const seed = (worker: string, ...args: string[]) => {
+    const result = spawnSync(process.execPath, ['apps/cli/test/support/' + worker + '.ts', sandbox.root, ...args], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    return JSON.parse(result.stdout.trim().split('\n').at(-1)!);
+  };
+  const target = seed('purge-worker');
+  const legacy = seed('purge-recovered-source-worker', JSON.stringify(target.unrelated), 'uncertain');
+  const saved = runBackupCli(sandbox.root, 'backup');
+  assert.equal(saved.status, 0, saved.stderr);
+  const snapshot = saved.events.find(e => e.event === 'backup-result').snapshot;
+  const later = seed('purge-recovered-source-worker', JSON.stringify(target.unrelated), 'restricted');
+  const restored = runBackupCli(sandbox.root, 'restore-snapshot', ['--snapshot', snapshot.id]);
+  assert.equal(restored.status, 0, restored.stderr + restored.stdout);
+  assert.equal(restored.events.find(e => e.event === 'snapshot-restored')?.receipt.outcome, 'recovered_with_gap');
+  const purge = startCli(['purge', '--sandbox', sandbox.root, '--record', target.recordId]);
+  try {
+    const preview = await purge.waitFor('purge-preview') as unknown as PurgePresentation;
+    assert.ok([legacy, later].every(item => preview.manifest.inventory.carriers.some(c => c.file.path === item.source.path)));
+    await sendCommand(purge, preview.phrase, 'purge-result');
+    assert.equal((await sendCommand(purge, 'cleanup', 'purge-result')).status, 'controlled-complete');
+    assert.equal((await purge.exit).code, 0);
+  } finally {
+    if (purge.child.exitCode === null && purge.child.signalCode === null) purge.child.kill();
+    await purge.exit;
+  }
+  for (const [item, denied] of [[legacy, legacy.unrelated], [later, later.restricted]]) {
+    const probe = openProbe(sandbox, undefined, undefined, item.binding, undefined, true);
+    try {
+      probe.store.auditStore(probe.activity);
+      assert.ok(readFileSync(item.source.path, 'utf8').includes(denied.eventId), 'still controlled by maintenance');
+      assert.equal(probe.archive.lookup(denied.eventId), null);
+      assert.throws(() => probe.archive.read(denied), /discovery-not-authorized/);
+      assert.throws(() => probe.store.expandSource(probe.activity, { ref: denied, offset: 0, limit: 4096 }), /discovery-not-authorized/);
+      const visible = probe.archive.events();
+      if (item === legacy) assert.deepEqual(visible, []);
+      else {
+        assert.ok(!visible.some(event => event.ack.eventId === denied.eventId));
+        assert.equal(probe.store.expandSource(probe.activity, { ref: later.unrelated, offset: 0, limit: 4096 }).text, 'T22a independent later-session note.');
+        assert.throws(() => probe.store.assertMemoryDiscovery(probe.activity, later.grantId));
+      }
+    } finally { probe.close(); }
+  }
+});
 
 for (const { crash, related, discard, restoreCrash } of [
   { crash: false, related: true, discard: false, restoreCrash: false }, { crash: true, related: true, discard: false, restoreCrash: false },

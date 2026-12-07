@@ -160,6 +160,112 @@ for (const fault of ['before', 'partial', 'complete']) test(`interrupted rule er
   assert.equal(readFileSync(file, 'utf8'), other + '\r\n' + ' '.repeat(Buffer.byteLength(rule)) + '\r\n');
 });
 
+test('a rejected independent file proposal predating the rule retains its presentation and ledger', { skip: process.platform !== 'win32' }, async t => {
+  const { cli, start, sandbox, file, bind, root } = await setup(t);
+  writeFileSync(file, '# Manual\n');
+  const proposed = '# Manual\n' + rule + '\n';
+  let ordinal = 0;
+  const route = await modelRoute(t, root, body => {
+    const tools = (JSON.parse(body).messages as { role: string; content: string }[]).filter(message => message.role === 'tool');
+    if (tools.length && !tools.at(-1)!.content.includes('file-guidance-refresh-required')) return done;
+    return { message: { role: 'assistant', content: null, tool_calls: [{ id: `propose-${++ordinal}`, type: 'function',
+      function: { name: 'file_write', arguments: JSON.stringify({ path: 'AGENTS.md', content: proposed }) } }] }, finish_reason: 'tool_calls' };
+  });
+  const created = start(['session-create', '--sandbox', sandbox]); assert.equal((await created.exit).code, 0);
+  const session = (created.observations.find(o => o.event === 'session-created')!.binding as { sessionId: string }).sessionId;
+  const writer = start(['session', '--sandbox', sandbox, '--session', session, '--transport-config', route], localEnv);
+  await writer.waitFor('session-ready'); await sendCommand(writer, bind, 'session-bound');
+  const proposal = await sendCommand(writer, 'Propose the local instruction.', 'file-approval');
+  assert.equal(proposal.content, proposed); assert.deepEqual(proposal.ruleMemoryIds, []);
+  const declined = await sendCommand(writer, String(proposal.rejectCommand), 'session-result');
+  assert.equal(readFileSync(file, 'utf8'), '# Manual\n'); writer.command('/exit'); await writer.exit;
+  await sendCommand(cli, bind, 'session-bound');
+  const mem = await sendCommand(cli, '记住偏好：' + rule, 'remember-result');
+  const offer = await sendCommand(cli, '设为项目规则：' + rule, 'file-approval');
+  assert.equal((await sendCommand(cli, String(offer.command), 'project-rule-result')).saved, true);
+  cli.command('/exit'); await cli.exit;
+  const purge = start(['purge', '--sandbox', sandbox, '--record', String(mem.recordId)]);
+  const preview = await purge.waitFor('purge-preview');
+  assert.ok(!(preview.manifest as PurgeManifest).carriers.filter(c => c.role === 'source').some(c => c.entries.some(e => e.id === proposal.token)));
+  await sendCommand(purge, String(preview.phrase), 'purge-result');
+  assert.equal((await sendCommand(purge, 'cleanup', 'purge-result')).status, 'controlled-complete'); await purge.exit;
+  assert.ok(!readFileSync(file, 'utf8').includes(rule));
+  const reopened = start(['session', '--sandbox', sandbox, '--session', session]); await reopened.waitFor('session-ready');
+  const status = await sendCommand(reopened, '/status', 'session-status');
+  assert.ok((status.runs as { runId: string }[]).some(r => r.runId === declined.runId));
+  reopened.command('/exit'); await reopened.exit;
+});
+
+test('a second purge preserves a different project’s same-line snapshot after its producing ledger was redacted', { skip: process.platform !== 'win32' }, async t => {
+  const { cli, start, sandbox, bind } = await setup(t);
+  await sendCommand(cli, bind, 'session-bound');
+  const mem = await sendCommand(cli, '记住偏好：' + rule, 'remember-result');
+  const offer = await sendCommand(cli, '设为项目规则：' + rule, 'file-approval');
+  assert.equal((await sendCommand(cli, String(offer.command), 'project-rule-result')).saved, true);
+  cli.command('/exit'); assert.equal((await cli.exit).code, 0);
+  const manualRoot = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-manual-')));
+  t.after(() => rmSync(manualRoot, { recursive: true, force: true }));
+  writeFileSync(join(manualRoot, 'AGENTS.md'), rule + '\n');
+  const seeded = spawnSync(process.execPath, ['apps/cli/test/purge-policy-run-isolation.test.ts', 'seed', sandbox, 'guidance', manualRoot], { encoding: 'utf8' });
+  assert.equal(seeded.status, 0, seeded.stdout + seeded.stderr);
+  const { target, source, independent } = JSON.parse(seeded.stdout);
+  const retained = independent.ledger.assemblies[1].sources[1];
+  assert.equal(independent.assembly.snapshot.guidance[0].text, rule + '\n');
+  const db = new DatabaseSync(resourcesOf(openSandbox(sandbox)).store.path, { readOnly: true });
+  try {
+    for (const recordId of [target.recordId, mem.recordId]) {
+      const purge = start(['purge', '--sandbox', sandbox, '--record', String(recordId)]);
+      const plan = await purge.waitFor('purge-preview');
+      const entries = (plan.manifest as PurgeManifest).carriers.filter(c => c.role === 'source').flatMap(c => c.entries);
+      assert.equal(entries.some(e => e.id === source.eventId), recordId === target.recordId);
+      assert.ok(!entries.some(e => e.id === retained.eventId));
+      await sendCommand(purge, String(plan.phrase), 'purge-result');
+      assert.equal((await sendCommand(purge, 'cleanup', 'purge-result')).status, 'controlled-complete');
+      assert.equal((await purge.exit).code, 0);
+      assert.equal(db.prepare('SELECT redacted FROM request_runs WHERE run_id=?').get(independent.ledger.run.runId)?.redacted, 1);
+      const witness = db.prepare('SELECT payload FROM source_appends WHERE source_owner=? AND source_event_id=?').get(retained.binding.sessionId, retained.eventId);
+      assert.deepEqual(JSON.parse(String(witness?.payload)), retained);
+      assert.ok(readFileSync(join(sandbox, 'session-' + retained.binding.sessionId + '.jsonl'), 'utf8').split('\n').some(line => sha256(line) === retained.hash));
+    }
+  } finally { db.close(); }
+});
+
+test('a post-snapshot publication is observed by a new reader after restore and selected on purge', { skip: process.platform !== 'win32' }, async t => {
+  const { cli, start, sandbox, file, root, bind } = await setup(t);
+  await sendCommand(cli, bind, 'session-bound');
+  const mem = await sendCommand(cli, '记住偏好：' + rule, 'remember-result');
+  cli.command('/exit'); assert.equal((await cli.exit).code, 0);
+  const saved = start(['backup', '--sandbox', sandbox]); assert.equal((await saved.exit).code, 0);
+  const snapshot = saved.observations.find(o => o.event === 'backup-result')!.snapshot as { id: string };
+  const publisher = start(['session', '--sandbox', sandbox]); await publisher.waitFor('session-ready');
+  const offer = await sendCommand(publisher, '设为项目规则：' + rule, 'file-approval');
+  assert.equal((await sendCommand(publisher, String(offer.command), 'project-rule-result')).saved, true);
+  publisher.command('/exit'); assert.equal((await publisher.exit).code, 0);
+  const recovered = start(['restore-snapshot', '--sandbox', sandbox, '--snapshot', snapshot.id]);
+  assert.equal((await recovered.exit).code, 0, JSON.stringify(recovered.observations));
+  const created = start(['session-create', '--sandbox', sandbox]); assert.equal((await created.exit).code, 0);
+  const session = (created.observations.find(o => o.event === 'session-created')!.binding as { sessionId: string }).sessionId;
+  const route = await modelRoute(t, root, () => done);
+  const reader = start(['session', '--sandbox', sandbox, '--session', session, '--transport-config', route], localEnv);
+  await reader.waitFor('session-ready'); await sendCommand(reader, bind, 'session-bound');
+  assert.equal((await sendCommand(reader, 'Read the restored local instructions.', 'session-result')).terminal, 'completed');
+  reader.command('/exit'); assert.equal((await reader.exit).code, 0);
+  const db = new DatabaseSync(resourcesOf(openSandbox(sandbox)).store.path, { readOnly: true });
+  let sourceId: string;
+  try {
+    const path = String(db.prepare('SELECT source_path FROM sessions WHERE session_id=?').get(session)!.source_path);
+    const frozen = readFileSync(path, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line))
+      .find(row => row.text?.startsWith('{"schema":"instruction-snapshot@1",') && JSON.parse(row.text).observedPublications?.length === 1);
+    assert.ok(frozen); sourceId = frozen.eventId;
+  } finally { db.close(); }
+  const purge = start(['purge', '--sandbox', sandbox, '--record', String(mem.recordId)]);
+  const preview = await purge.waitFor('purge-preview');
+  assert.ok((preview.manifest as PurgeManifest).carriers.some(c => c.role === 'source' && c.entries.some(e => e.id === sourceId)));
+  await sendCommand(purge, String(preview.phrase), 'purge-result');
+  assert.equal((await sendCommand(purge, 'cleanup', 'purge-result')).status, 'controlled-complete');
+  assert.equal((await purge.exit).code, 0); assert.ok(!readFileSync(file, 'utf8').includes(rule));
+});
+
 test('a snapshot of a handwritten rule predating publication keeps its archive and ledger', { skip: process.platform !== 'win32' }, async t => {
   const { cli, start, sandbox, file, root, bind } = await setup(t);
   writeFileSync(file, 'Original manual rule:\n' + rule + '\n');
