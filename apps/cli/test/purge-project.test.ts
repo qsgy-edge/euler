@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { openMaintenanceStore } from '../src/backup.ts';
 import { readPurgeCarriers } from '../src/purge.ts';
+import { sendCommand, startCli } from '../src/process-driver.ts';
 import { createSandbox } from '../src/sandbox.ts';
 import { WindowsFileRoot } from '../src/windows-files.ts';
 
@@ -90,6 +91,31 @@ for (const sequence of [['Cobalt', 'Quartz'], ['Cobalt', 'Quartz', 'Cobalt']]) t
       assert.deepEqual(f.store.maintenanceStatus().controlledFiles.filter(w => w.path === path), independent);
     } finally { f.close(); }
   });
+
+for (const read of [false, true]) test(`retained success with an erased ledger does not prove ${read ? 'a live readback version' : 'an independent overwrite'}`, { skip: process.platform !== 'win32' }, async t => {
+  const sandbox = createSandbox(), root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-retained-file-')));
+  t.after(() => { rmSync(sandbox.root, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); });
+  const operate = (mode: string) => worker(sandbox.root, 'apps/cli/test/support/backup-file-worker.ts', root, 'approved', 'Current result', mode);
+  if (!read) operate('');
+  const writer = operate('queued');
+  const target = worker(sandbox.root, 'apps/cli/test/support/purge-worker.ts', 'project-output', 'qualified');
+  const first = startCli(['purge', '--sandbox', sandbox.root, '--record', writer.queuedRecord]);
+  try {
+    const preview = await first.waitFor('purge-preview'); await sendCommand(first, String(preview.phrase), 'purge-result');
+    assert.equal((await sendCommand(first, 'cleanup', 'purge-result')).status, 'controlled-complete');
+  } finally { first.child.stdin.end(); await first.exit; }
+  const readback = read && operate('read').readback;
+  const store = openMaintenanceStore(sandbox), coordinator = randomUUID();
+  try {
+    store.beginMaintenance(coordinator); assert.ok(store.acquireMaintenance(coordinator).acquired);
+    const carriers = readPurgeCarriers(sandbox, store, coordinator);
+    assert.throws(() => store.previewPurge(coordinator, target.recordId, carriers),
+      read ? /purge-file-read-ownership-unresolved/ : /purge-file-write-ownership-unresolved/);
+    assert.equal(store.purgeStatus(coordinator), null);
+    assert.equal(readFileSync(join(root, 'result.md'), 'utf8'), 'Current result');
+    if (readback) assert.ok(carriers.some(c => c.entries.some(e => e.source?.locator === readback.locator)));
+  } finally { store.close(); }
+});
 
 test('restore keeps a later successful registration without completing the snapshot-time pending call', { skip: process.platform !== 'win32' }, () => {
   const sandbox = createSandbox(), root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-pending-file-')));

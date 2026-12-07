@@ -528,12 +528,13 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
         if (carrier.file.path !== block.locator) continue;
         const stamp = block.version.split(':');
         if (stamp[0] !== carrier.file.identity.dev || stamp[1] !== carrier.file.identity.ino) continue;
-        const possible = writers.filter(writer => prepared.has(writerKey(writer)) && (!writes.has(writer) || writes.get(writer)!.text === block.text));
+        const possible = writers.filter(writer => !livePreparations.has(writerKey(writer))
+          || prepared.has(writerKey(writer)) && (!writes.has(writer) || writes.get(writer)!.text === block.text));
         if (!possible.length) continue;
-        const writer = possible[0]!, start = prepared.get(writerKey(writer))!.admission;
+        const writer = possible[0]!, start = prepared.get(writerKey(writer))?.admission;
         const verified = possible.length === 1 && writes.has(writer) && stamp.length === 5 && stamp[2] === String(block.byteLength)
           && block.byteLength === Buffer.byteLength(block.text) && block.hash === sha256(block.text) && writer.ownerId === block.ownerId
-          && block.scope.kind === 'project' && block.scope.id === writer.projectId && start.target.identity === null;
+          && block.scope.kind === 'project' && block.scope.id === writer.projectId && start?.target.identity === null;
         reads.push({ writers: possible, source: frozen.source, runId, verified });
       }
       continue;
@@ -576,7 +577,7 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
         continue;
       }
       if (typeof receipt.text !== 'string') continue;
-      const begun = writers.filter(w => prepared.has(writerKey(w)));
+      const begun = writers.filter(w => prepared.has(writerKey(w)) || !livePreparations.has(writerKey(w)));
       if (!begun.length) continue; // the read predates every registered writer observed here
       const priorWriter = begun.filter(w => writes.has(w)).sort((a, b) => writes.get(b)!.order - writes.get(a)!.order)[0];
       const prior = priorWriter && writes.get(priorWriter);
@@ -638,6 +639,12 @@ function currentFileWriter(writers: ControlledFile[], carrier: PurgeCarrier, eve
 // revision's source. That round trip is not independent authority to delete it.
 // Start proof at the requested record and only follow production edges:
 // original source -> memory/policy/request -> actual, unambiguous packet bytes.
+function targetWriter(writer: ControlledFile, calls: Set<string>, grantRuns: Set<string>, locators: Set<string>) {
+  return calls.has(JSON.stringify([writer.runId, writer.callId])) || grantRuns.has(writer.runId!)
+    || [writer.writeProof?.grantLocator, writer.writeProof?.responseLocator, writer.source?.locator]
+      .some(locator => locator !== undefined && locators.has(locator));
+}
+
 type RetainedPresentation = { runId: string; lastEvent: number; copy: FilePresentation; source: SourceAck };
 function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected: Map<string, Row[]>,
   assembliesByDigest: Map<string, Row[]>, evidence: ArchiveEvidence, ruleLines: ReadonlyMap<string, string>,
@@ -914,7 +921,7 @@ function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected:
       }
     }
     for (const read of fileReads) {
-      const writesTarget = read.writers.some(writer => writtenCalls.has(JSON.stringify([writer.runId, writer.callId])));
+      const writesTarget = read.writers.some(writer => targetWriter(writer, writtenCalls, fileGrantRuns, locators));
       if (!writesTarget) continue;
       check(read.source && read.verified, 'purge-file-read-ownership-unresolved');
       locators.add(read.source.locator);
@@ -1270,10 +1277,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
   const secondary = (selected.get('memory_revisions') ?? []).filter(row => row.record_id !== recordId);
   const removedRuns = new Set((selected.get('request_runs') ?? []).map(row => String(row.run_id)));
   if (secondary.length || removedRuns.size) {
-    const { locators: authorized, ledgerRuns, writtenCalls, fileGrantRuns } = ownership();
-    // A grant can affect the writer ledger without proving the origin of readback bytes.
-    for (const read of fileReads) if (read.writers.some(writer => fileGrantRuns.has(writer.runId!)))
-      check(read.writers.some(writer => writtenCalls.has(JSON.stringify([writer.runId, writer.callId]))), 'purge-file-read-ownership-unresolved');
+    const { locators: authorized, ledgerRuns } = ownership();
     const ownedRuns = new Set(ledgerRuns);
     for (const locator of authorized) {
       const run = producers.get(locator);
@@ -1320,9 +1324,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
   for (const [ci, carrier] of carriers.entries()) if (carrier.role === 'project-output') {
     const ordinary = carrier.entries.map((entry, ei) => ({ writer: entry.value as ControlledFile, ei, entry })).filter(v => v.writer.runId);
     if (!ordinary.length) continue;
-    const affected = new Set(ordinary.map(v => v.writer).filter(writer => writtenCalls.has(JSON.stringify([writer.runId, writer.callId]))
-      || fileGrantRuns.has(writer.runId!) || [writer.writeProof?.grantLocator, writer.writeProof?.responseLocator, writer.source?.locator]
-        .some(locator => locator !== undefined && locators.has(locator))));
+    const affected = new Set(ordinary.map(v => v.writer).filter(writer => targetWriter(writer, writtenCalls, fileGrantRuns, locators)));
     const removeFile = affected.size > 0 && affected.has(currentFileWriter(ordinary.map(v => v.writer), carrier, rows.get('request_events')!));
     for (const { writer, ei, entry } of ordinary) {
       const registration = writes.find(r => r.run_id === writer.runId && r.call_id === writer.callId);
@@ -1332,7 +1334,16 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
         // Retire the target's superseded registration without unlinking an independent current version.
         if (removeFile) selectedEntries.add(`${ci}/${ei}`);
         (selected.get('controlled_file_writes') ?? selected.set('controlled_file_writes', []).get('controlled_file_writes')!).push(registration);
-      } else if (!affected.size) {
+      } else if (affected.size) {
+        // Ordering proves which overwrite supplied the current bytes. Its request's inputs are a
+        // separate question: the success registration survives even when that evidence is gone.
+        const attempt = rows.get('request_attempts')!.find(row => row.run_id === writer.runId
+          && (allSources.get(String(row.attempt_id)) ?? []).some(ack => ack.locator === proof.responseLocator));
+        check(attempt && rows.get('request_runs')!.some(row => row.run_id === writer.runId && row.redacted === 0)
+          && rows.get('request_assemblies')!.some(row => row.assembly_id === attempt.assembly_id && row.run_id === writer.runId
+            && typeof row.payload_hash === 'string' && typeof row.sources === 'string')
+          && sourceBodies.has(proof.grantLocator) && sourceBodies.has(writer.source!.locator), 'purge-file-write-ownership-unresolved');
+      } else {
         check(!locators.has(proof.grantLocator) && !locators.has(proof.responseLocator) && !locators.has(writer.source!.locator)
           && !tokens.has(carrier.hash) && !dependencyValues(entry.content, qualifiedSources, evidence).some(value => tokens.has(value)),
         'purge-file-write-ownership-unresolved');

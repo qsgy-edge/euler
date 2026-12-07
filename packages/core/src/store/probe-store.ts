@@ -8412,8 +8412,13 @@ export class ProbeStore {
       registered.push({ ...JSON.parse(String(row.binding_json)), runId: null, callId: String(row.publication_id), ruleHash: String(row.rule_hash),
         memoryRefs: JSON.parse(String(row.memory_refs)), responsibility: 'host-project-resource', started: true, state: 'recorded' });
     }
-    for (const row of this.#db.prepare("SELECT * FROM store_restores WHERE state IN ('prepared','complete')").all()) {
-      for (const file of this.#readRecoveryPlan(row).controlledFiles) {
+    const restoredPaths = new Set<string>();
+    for (const row of this.#db.prepare("SELECT * FROM store_restores WHERE state IN ('prepared','complete') ORDER BY rowid DESC").all()) {
+      const plan = this.#readRecoveryPlan(row);
+      for (const item of plan.snapshot.files) restoredPaths.add(item.source.path);
+      for (const file of plan.controlledFiles) {
+        // A displaced rule belongs to the recovery original, never to the current file.
+        if (file.ruleHash && restoredPaths.has(file.path)) continue;
         if (!registered.some(current => current.runId === file.runId && current.callId === file.callId)) registered.push(file);
       }
     }

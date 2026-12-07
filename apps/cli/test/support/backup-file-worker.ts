@@ -25,6 +25,7 @@ try {
   run.receive(sandbox.fixture.eventId,sandbox.fixture.text);
   let count = 0;
   let snapshotId: string | undefined;
+  let queued: ReturnType<typeof run.receive> | undefined;
   const result = await pumpAgent(run,{ ...createFileToolHost(async () => {
     if (mode === 'snapshot-pending') {
       const saved = await backupSandbox(sandbox);
@@ -32,11 +33,17 @@ try {
     }
     return decision === 'rejected' ? 'rejected' : 'approved';
   }), async *stream(request,_signal,send) {
-    send(request.payload); yield { kind: 'complete',reply: ++count === 1
-      ? { text: '',stop: 'tools',calls: [{ id: 'project-output',name: 'file.write',arguments: { path: 'result.md',content } }] }
+    send(request.payload);
+    if (mode === 'queued' && count === 1) queued = run.receive(randomUUID(), 'Check a separate delivery later.', 'queue');
+    const call = mode === 'read' ? { id: 'read-result', name: 'file.read', arguments: { path: 'result.md' } }
+      : { id: 'project-output', name: 'file.write', arguments: { path: 'result.md', content } };
+    yield { kind: 'complete',reply: ++count === 1
+      ? { text: '',stop: 'tools',calls: [call] }
       : { text: 'Done',stop: 'end',calls: [] } };
   },async execute() { throw new Error('unexpected-non-file-tool'); } });
   assert.equal(result.terminal,'completed');
   if (decision === 'approved') assert.equal(readFileSync(join(root!,'result.md'),'utf8'),content);
-  console.log(JSON.stringify({ runId: run.runId, snapshotId, controlledFiles: probe.store.maintenanceStatus().controlledFiles }));
+  const queuedRecord = queued && probe.store.captureMemory(probe.activity, queued, 'A separate delivery is pending.',
+    { type: 'fact', scope: { kind: 'session', id: probe.binding.sessionId, resolved: false }, appliesTo: [] }).record.recordId;
+  console.log(JSON.stringify({ runId: run.runId, snapshotId, queuedRecord, readback: mode === 'read' ? result.tools[0]!.result!.source : undefined, controlledFiles: probe.store.maintenanceStatus().controlledFiles }));
 } finally { probe.close(); }

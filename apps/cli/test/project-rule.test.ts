@@ -287,6 +287,38 @@ test('a post-snapshot publication is observed by a new reader after restore and 
   assert.equal((await purge.exit).code, 0); assert.ok(!readFileSync(file, 'utf8').includes(rule));
 });
 
+test('restoring a managed AGENTS file does not republish a displaced registration on unrelated purge', { skip: process.platform !== 'win32' }, async t => {
+  const { cli, start, sandbox, file, bind } = await setup(t);
+  writeFileSync(file, rule + '\n');
+  await sendCommand(cli, bind, 'session-bound');
+  const keep = await sendCommand(cli, '设为项目规则：' + other, 'file-approval');
+  await sendCommand(cli, String(keep.command), 'project-rule-result');
+  const original = readFileSync(file);
+  const target = await sendCommand(cli, '记住偏好：' + rule, 'remember-result');
+  const unrelated = await sendCommand(cli, '记住偏好：检查回执编号。', 'remember-result');
+  cli.command('/exit'); await cli.exit;
+  const saved = start(['backup', '--sandbox', sandbox]); assert.equal((await saved.exit).code, 0);
+  const snapshot = saved.observations.find(o => o.event === 'backup-result')!.snapshot as { id: string };
+  writeFileSync(file, other + '\n');
+  const writer = start(['session', '--sandbox', sandbox]); await writer.waitFor('session-ready');
+  const offer = await sendCommand(writer, '设为项目规则：' + rule, 'file-approval');
+  assert.equal((await sendCommand(writer, String(offer.command), 'project-rule-result')).saved, true);
+  writer.command('/exit'); await writer.exit;
+  const restored = start(['restore-snapshot', '--sandbox', sandbox, '--snapshot', snapshot.id]);
+  assert.equal((await restored.exit).code, 0, JSON.stringify(restored.observations)); assert.deepEqual(readFileSync(file), original);
+  for (const record of [unrelated, target]) {
+    const purge = start(['purge', '--sandbox', sandbox, '--record', String(record.recordId)]);
+    const plan = await purge.waitFor('purge-preview');
+    assert.ok(!(plan.manifest as PurgeManifest).carriers.some(c => c.file.path === file));
+    await sendCommand(purge, String(plan.phrase), 'purge-result');
+    assert.equal((await sendCommand(purge, 'cleanup', 'purge-result')).status, 'controlled-complete'); await purge.exit;
+    assert.deepEqual(readFileSync(file), original);
+    const db = new DatabaseSync(resourcesOf(openSandbox(sandbox)).store.path, { readOnly: true });
+    try { assert.equal(db.prepare('SELECT count(*) AS n FROM project_rule_publications').get()!.n, 1); }
+    finally { db.close(); }
+  }
+});
+
 test('a snapshot of a handwritten rule predating publication keeps its archive and ledger', { skip: process.platform !== 'win32' }, async t => {
   const { cli, start, sandbox, file, root, bind } = await setup(t);
   writeFileSync(file, 'Original manual rule:\n' + rule + '\n');
