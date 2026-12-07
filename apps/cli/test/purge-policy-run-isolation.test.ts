@@ -115,7 +115,7 @@ function seedCandidateReference(root: string, kind: 'payload' | 'assembly' | 'pa
   } finally { a.close(); }
 }
 
-function seedResume(root: string, legacy = false, unpaired = false) {
+function seedResume(root: string, legacy = false, unpaired: false | 'structured' | 'shared-text' = false) {
   const probe = openProbe(openSandbox(root), budget, undefined, undefined, undefined, true);
   try {
     const host = { binding: probe.binding, source: probe.archive };
@@ -124,7 +124,9 @@ function seedResume(root: string, legacy = false, unpaired = false) {
     const recovery = { relatedRunId: parent.runId, acceptDuplicateRisk: false };
     if (unpaired) {
       const target = targetMemory(probe);
-      const input = JSON.stringify({ recordId: target.recordId, revisionId: target.revisionId, content: target.content });
+      const input = unpaired === 'shared-text' ? probe.archive.read(target.source).text
+        : JSON.stringify({ recordId: target.recordId, revisionId: target.revisionId, content: target.content });
+      if (unpaired === 'shared-text') probe.archive.append(randomUUID(), input);
       const command = probe.archive.append(sourceEventId('resume-command', randomUUID()), '/resume ' + JSON.stringify({ ...recovery, relatedRunId: randomUUID(), input }));
       return { command, target, parent: probe.store.requestStatus(probe.activity, parent.runId) };
     }
@@ -409,7 +411,7 @@ async function seedFileReadback(root: string, projectRoot: string, queued = fals
   } finally { probe.close(); }
 }
 
-async function seedCatalog(root: string, projectRoot: string, interrupted = false) {
+async function seedCatalog(root: string, projectRoot: string, interruption: false | 'open' | 'terminated' = false) {
   const probe = openProbe(openSandbox(root), budget, undefined, undefined, undefined, true);
   try {
     const projectId = requireProject(probe.binding), bound = { path: projectRoot, identity: fileIdentity(projectRoot) };
@@ -437,9 +439,14 @@ async function seedCatalog(root: string, projectRoot: string, interrupted = fals
     assert.ok(reader.startTool('search')); const result = reader.coreToolResult('search')!;
     assert.equal(result.outcome, 'success', result.modelResult);
     assert.equal(JSON.parse(result.modelResult).entries[0].description, description);
-    const source = interrupted ? probe.archive.append(sourceEventId('tool-result', reader.runId, 'search'),
+    const source = interruption ? probe.archive.append(sourceEventId('tool-result', reader.runId, 'search'),
       JSON.stringify({ callId: 'search', outcome: 'success', modelResult: result.modelResult }), 'tool')
       : (reader.finishTool('search', result.modelResult), reader.status().tools[0]!.result!.source);
+    if (interruption === 'terminated') {
+      reader.fail();
+      assert.equal(reader.status().tools[0]!.result!.outcome, 'unknown');
+      assert.notEqual(reader.status().tools[0]!.result!.source.eventId, source.eventId);
+    }
     const target = capture(probe, written.responses[0]!.source, 'Store the reviewed skill.');
     return { target, source, content, path: join(projectRoot, path), ledger: probe.store.requestStatus(probe.activity, reader.runId) };
   } finally { probe.close(); }
@@ -541,8 +548,9 @@ function seedGuidance(root: string, manualRoot?: string) {
   } finally { probe.close(); }
 }
 
-const seeds = { runs: seedRuns, resume: seedResume, 'unpaired-resume': (root: string) => seedResume(root, false, true), 'legacy-resume': (root: string) => seedResume(root, true), 'interrupted-reply': seedInterruptedReply,
-  'retained-grant': (root: string) => seedInterruptedReply(root, true), 'proposal-search': seedProposalSearch, 'file-readback': seedFileReadback, catalog: seedCatalog, 'catalog-interrupted': (root: string, project: string) => seedCatalog(root, project, true),
+const seeds = { runs: seedRuns, resume: seedResume, 'unpaired-resume': (root: string) => seedResume(root, false, 'structured'), 'shared-resume': (root: string) => seedResume(root, false, 'shared-text'), 'legacy-resume': (root: string) => seedResume(root, true), 'interrupted-reply': seedInterruptedReply,
+  'retained-grant': (root: string) => seedInterruptedReply(root, true), 'proposal-search': seedProposalSearch, 'file-readback': seedFileReadback, catalog: seedCatalog, 'catalog-interrupted': (root: string, project: string) => seedCatalog(root, project, 'open'),
+  'catalog-terminated': (root: string, project: string) => seedCatalog(root, project, 'terminated'),
   'unbound-file': (root: string, projectRoot: string) => seedFileReadback(root, projectRoot, true),
   'candidate-reference': seedCandidateReference, 'no-claim': seedNoClaimCapture,
   'source.search': (root: string) => seedForegroundRetrieval(root, 'source.search'),
@@ -554,7 +562,7 @@ const seeds = { runs: seedRuns, resume: seedResume, 'unpaired-resume': (root: st
   'active-reference': (root: string) => seedPolicyReference(root, false),
   'historical-reference': (root: string) => seedPolicyReference(root, true) };
 
-function seed<K extends keyof typeof seeds>(root: string, kind: K, ...args: K extends 'file-readback' | 'unbound-file' | 'catalog' | 'catalog-interrupted' ? [string] : []): Awaited<ReturnType<(typeof seeds)[K]>> {
+function seed<K extends keyof typeof seeds>(root: string, kind: K, ...args: K extends 'file-readback' | 'unbound-file' | 'catalog' | 'catalog-interrupted' | 'catalog-terminated' ? [string] : []): Awaited<ReturnType<(typeof seeds)[K]>> {
   const result = spawnSync(process.execPath, [fileURLToPath(import.meta.url), 'seed', root, kind, ...args],
     { encoding: 'utf8', windowsHide: true, timeout: 30000 });
   assert.equal(result.status, 0, result.stdout + result.stderr);
@@ -589,11 +597,20 @@ function assertPurgeRejected(root: string, recordId: string, reason: string) {
   assert.equal(rejected.cleanup, 'not-started');
 }
 
-if (process.argv[2] === 'seed') {
+if (process.argv[2] === 'capture-queued') {
+  const [, , , root, sessionId, eventId] = process.argv;
+  const sandbox = openSandbox(root!), primary = openProbe(sandbox, budget, undefined, undefined, undefined, true);
+  const binding = primary.store.currentBinding(sessionId!); primary.close();
+  const probe = openProbe(sandbox, budget, undefined, binding, undefined, true);
+  try {
+    const source = probe.archive.lookup(eventId!)!;
+    assert.ok(source); console.log(JSON.stringify({ recordId: capture(probe, source, 'A separate follow-up task.').recordId }));
+  } finally { probe.close(); }
+} else if (process.argv[2] === 'seed') {
   const root = process.argv[3]!, kind = process.argv[4];
   assert.ok(kind && Object.hasOwn(seeds, kind));
-  console.log(JSON.stringify(kind === 'file-readback' || kind === 'unbound-file' || kind === 'catalog' || kind === 'catalog-interrupted' ? await seeds[kind](root, process.argv[5]!)
-    : kind === 'guidance' ? seedGuidance(root, process.argv[5]) : seeds[kind as Exclude<keyof typeof seeds, 'file-readback' | 'unbound-file' | 'catalog' | 'catalog-interrupted'>](root)));
+  console.log(JSON.stringify(kind === 'file-readback' || kind === 'unbound-file' || kind === 'catalog' || kind === 'catalog-interrupted' || kind === 'catalog-terminated' ? await seeds[kind](root, process.argv[5]!)
+    : kind === 'guidance' ? seedGuidance(root, process.argv[5]) : seeds[kind as Exclude<keyof typeof seeds, 'file-readback' | 'unbound-file' | 'catalog' | 'catalog-interrupted' | 'catalog-terminated'>](root)));
 } else {
   test('purging historical policy A preserves both the independent identical reply and the assembly-only request', async () => {
     const sandbox = createSessionSandbox(randomUUID(), randomUUID());
@@ -827,7 +844,7 @@ if (process.argv[2] === 'seed') {
     } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
   });
 
-  for (const kind of ['resume', 'legacy-resume', 'unpaired-resume'] as const) test(`purge resolves only bound command and input archives: ${kind}`, async () => {
+  for (const kind of ['resume', 'legacy-resume', 'unpaired-resume', 'shared-resume'] as const) test(`purge resolves only bound command and input archives: ${kind}`, async () => {
     const sandbox = createSandbox();
     try {
       const { command, target, parent } = seed(sandbox.root, kind);
@@ -878,6 +895,8 @@ if (process.argv[2] === 'seed') {
       await approvedPurge(sandbox.root, retained!.recordId, manifest => {
         assert.ok(manifest.carriers.some(c => c.role === 'source' && c.entries.some(e => e.id === output.eventId && e.hash === output.hash)));
         assert.ok(!manifest.database.some(t => t.table === 'request_runs'));
+        for (const table of ['request_attempts', 'request_events', 'execution_events'])
+          assert.ok(manifest.database.find(t => t.table === table)?.rows.every(r => r.action === 'rotate-attempt'), table);
       });
       const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'), { readOnly: true });
       try {
@@ -922,7 +941,7 @@ if (process.argv[2] === 'seed') {
     }
   });
 
-  for (const kind of ['catalog', 'catalog-interrupted'] as const) test(`a returned SKILL.md entry blocks cleanup without a physical read witness: ${kind}`,  { skip: process.platform !== 'win32' }, () => {
+  for (const kind of ['catalog', 'catalog-interrupted', 'catalog-terminated'] as const) test(`a returned SKILL.md entry blocks cleanup without a physical read witness: ${kind}`,  { skip: process.platform !== 'win32' }, () => {
     const sandbox = createSandbox(), projectRoot = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-catalog-')));
     try {
       const { target, source, content, path, ledger } = seed(sandbox.root, kind, projectRoot);

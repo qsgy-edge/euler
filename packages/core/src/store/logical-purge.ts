@@ -5,7 +5,7 @@ import { check, sameBinding, sha256, sourceEventId } from '../contracts.ts';
 import type { SourceAck } from '../contracts.ts';
 import { recoveryReadKey, storedRecovery } from './snapshot-recovery.ts';
 import type { BoundFile, BoundSource, MemoryRecord, SourceSearchHit, SourceUnitExcerpt } from './probe-store.ts';
-import type { ControlledFile, FileAdmission, FileReceipt } from '../context/file-contract.ts';
+import type { ControlledFile, FileAdmission, FilePresentation, FileReceipt } from '../context/file-contract.ts';
 import type { InstructionSnapshot } from '../context/guidance-session.ts';
 import type { SnapshotCleanupManifest } from './snapshots.ts';
 import { parseAnalysisArtifact } from '../context/analysis-artifacts.ts';
@@ -59,7 +59,7 @@ export interface PurgeCarrierSelection {
 }
 export interface PurgeManifest {
   schema: 'purge-manifest@1'; recordId: string; records: MemoryRecord[];
-  database: { table: string; count: number; rows: { rowid: number; hash: string; action: 'delete' | 'redact-ledger' | 'detach-batch' }[] }[];
+  database: { table: string; count: number; rows: { rowid: number; hash: string; action: 'delete' | 'redact-ledger' | 'rotate-attempt' | 'redact-and-rotate-attempt' | 'detach-batch' }[] }[];
   inventory: { tables: string[]; sources: BoundSource[]; carriers: { role: PurgeCarrier['role']; file: BoundFile; hash: string; bytes: number }[] };
   carriers: PurgeCarrierSelection[]; backups: SnapshotCleanupManifest[];
   ownerPolicyVersions?: { ownerId: string; storeId: string; version: number; contentHash: string }[];
@@ -128,7 +128,7 @@ export interface PurgePresentation {
   operationId: string; token: string; nonce: string; phrase: string; manifest: PurgeManifest; digest: string;
 }
 export interface PurgePlan {
-  manifest: PurgeManifest; selected: Map<string, Row[]>; detachBatches: Row[]; tokens: Set<string>; qualifiedSources: Map<string, SourceAck[]>; digest: string;
+  manifest: PurgeManifest; selected: Map<string, Row[]>; detachBatches: Row[]; rotateAttempts: string[]; tokens: Set<string>; qualifiedSources: Map<string, SourceAck[]>; digest: string;
   policyCopyMarkers: string[]; policyRecordIds: string[]; evidence: ArchiveEvidence; affectedRequests: RequestReferences;
 }
 
@@ -547,7 +547,7 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
     if (event.kind === 'tool-result') {
       const key = JSON.stringify([runId, event.result.callId]);
       if (catalogCalls.get(key)?.argumentsHash === event.result.argumentsHash) {
-        settledCatalogs.add(key);
+        if (event.result.source.eventId === sourceEventId('tool-result', runId, event.result.callId)) settledCatalogs.add(key);
         if (event.result.outcome === 'success') {
           const ack = exactSource(event.result.source, evidence.sources);
           check(ack, 'purge-source-evidence-gap');
@@ -638,10 +638,11 @@ function currentFileWriter(writers: ControlledFile[], carrier: PurgeCarrier, eve
 // revision's source. That round trip is not independent authority to delete it.
 // Start proof at the requested record and only follow production edges:
 // original source -> memory/policy/request -> actual, unambiguous packet bytes.
+type RetainedPresentation = { runId: string; lastEvent: number; copy: FilePresentation; source: SourceAck };
 function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected: Map<string, Row[]>,
   assembliesByDigest: Map<string, Row[]>, evidence: ArchiveEvidence, ruleLines: ReadonlyMap<string, string>,
   guidance: Map<Row, { source: SourceAck; snapshot: InstructionSnapshot }>, fileReads: ReturnType<typeof fileReadDependencies>,
-  interruptedReplies: ReadonlyMap<string, SQLInputValue>, resumePairs: ReadonlyMap<string, string>) {
+  interruptedReplies: ReadonlyMap<string, SQLInputValue>, resumePairs: ReadonlyMap<string, string>, retainedCards: RetainedPresentation[]) {
   const revisions = rows.get('memory_revisions')!;
   const locators = new Set<string>(), recordIds = new Set<SQLInputValue>([recordId]);
   const attempts = new Map(rows.get('request_attempts')!.map(row => [row.attempt_id, row]));
@@ -721,6 +722,18 @@ function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected:
       if (!line || !JSON.parse(String(row.memory_refs)).some((id: string) => recordIds.has(id))) return [];
       return [{ ...JSON.parse(String(row.binding_json)), publicationId: row.publication_id, line }];
     });
+    for (const { runId, lastEvent, copy, source } of retainedCards) {
+      if (copy.ruleMemoryIds?.some(id => recordIds.has(id))) { dependentReceipts.add(source.locator); continue; }
+      for (const rule of published) {
+        if (copy.path !== rule.path || rule.ownerId !== source.binding.ownerId || rule.projectId !== source.binding.projectId
+          || !copy.content.split(/\r?\n/u).some(line => sha256(line) === rule.line)) continue;
+        if (sourceEventId('rule-publication', runId, copy.callId) === rule.publicationId) dependentReceipts.add(source.locator);
+        else {
+          const first = ruleStart.get(rule.publicationId);
+          check(first !== undefined && lastEvent < first, 'purge-rule-presentation-ownership-unresolved');
+        }
+      }
+    }
     for (const locator of contextLocators) dependentReceipts.add(locator);
     const publications = affectedPublications(rows, evidence, locators);
     const snapshots = new Set<string>();
@@ -1014,8 +1027,20 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
   // A guidance archive is addressed by its generating run, previous frozen assembly and exact bytes.
   // Those envelope IDs survive ledger redaction; never infer a producer from a rule-line digest.
   const retained = carriers.flatMap(c => c.role !== 'source' ? [] : c.entries.filter(e => e.source && e.content?.startsWith('{"schema":"instruction-snapshot@1",')));
+  const retainedCards: RetainedPresentation[] = [];
+  const lastEvent = new Map(rows.get('request_events')!.map(r => [r.run_id, Number(r._rowid)]));
   const previousAssembly = new Map<SQLInputValue, string>();
   const redactedOwners = new Map(rows.get('request_runs')!.filter(r => r.owner_kind === 'session' && r.redacted).map(r => [r.run_id, r.owner_id]));
+  for (const carrier of carriers) if (carrier.role === 'source') for (const entry of carrier.entries) {
+    if (!entry.source || !entry.content?.startsWith('{"kind":"file-presentation",') || (entry.value as { role: string }).role !== 'tool') continue;
+    const copy: FilePresentation = JSON.parse(entry.content);
+    if (typeof copy.callId !== 'string' || typeof copy.content !== 'string' || copy.token !== entry.source.eventId) continue;
+    for (const [run, owner] of redactedOwners) {
+      if (owner !== entry.source.binding.sessionId || sourceEventId('file-presentation', String(run), copy.callId) !== copy.token) continue;
+      producers.set(entry.source.locator, String(run));
+      retainedCards.push({ runId: String(run), lastEvent: lastEvent.get(run)!, copy, source: entry.source });
+    }
+  }
   for (const row of rows.get('request_assemblies')!) {
     const owner = redactedOwners.get(row.run_id);
     if (!owner) continue;
@@ -1083,7 +1108,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     ...entry.content === undefined ? [] : dependencyValues(entry.content, qualifiedSources, evidence).map(value => sha256(value)),
   ]));
   let proof: ReturnType<typeof authorizedSources> | undefined;
-  const ownership = () => proof ??= authorizedSources(recordId, rows, selected, assembliesByDigest, evidence, ruleLines, guidance, fileReads, interruptedReplies, resume.pairs);
+  const ownership = () => proof ??= authorizedSources(recordId, rows, selected, assembliesByDigest, evidence, ruleLines, guidance, fileReads, interruptedReplies, resume.pairs, retainedCards);
   let changed = true;
   while (changed) {
     changed = false;
@@ -1136,9 +1161,10 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
       if (producer && !producedDependency) continue;
       const structuralCopy = !producer && intersects(refs.subtrees, ownedShapes);
       if (entry.source && !producer && !ownership().locators.has(entry.source.locator)
-        && entryValues[ci]![ei]!.includes('instruction-snapshot@1')
-        && entryValues[ci]![ei]!.some(value => value.startsWith('published-rule:') && tokens.has(value)))
-        throw new Error('purge-rule-snapshot-ownership-unresolved');
+        && entryValues[ci]![ei]!.some(value => value.startsWith('published-rule:') && tokens.has(value))) {
+        if (entryValues[ci]![ei]!.includes('instruction-snapshot@1')) throw new Error('purge-rule-snapshot-ownership-unresolved');
+        if (entryValues[ci]![ei]!.includes('file-presentation')) throw new Error('purge-rule-presentation-ownership-unresolved');
+      }
       const resumeCopy = entry.source && resume.pairs.has(entry.source.locator) && ownership().locators.has(entry.source.locator);
       if (!producedDependency && !resumeCopy && !entryValues[ci]![ei]!.some(value => tokens.has(value)) && !intersects(refs.policyRefs, removedPolicyRefs)
         && !structuralCopy && !byRequest) continue;
@@ -1211,9 +1237,14 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
   // A complete independent source can retain its own bytes. A separate partial
   // copy referencing a digest shared by selected and retained sources cannot be
   // assigned to either: stop before approval rather than erase or overlook it.
+  const mixedDigests = new Set<string>();
+  for (const group of allSources.values()) for (const ack of group) if (selectedLocators.has(ack.locator)) {
+    for (const hash of [ack.hash, ack.contentHash]) if (sharedDigests.has(hash) && !tokens.has(hash)) mixedDigests.add(hash);
+  }
   for (const input of resume.unpaired) {
     const refs = copyReferences(input, allSources, evidence, true);
-    check(!tokens.has(sha256(input)) && !dependencyValues(input, qualifiedSources, evidence).some(value => tokens.has(value))
+    check(!refs.literals.some(text => mixedDigests.has(text) || mixedDigests.has(sha256(text)))
+      && !tokens.has(sha256(input)) && !dependencyValues(input, qualifiedSources, evidence).some(value => tokens.has(value))
       && !intersects(refs.subtrees, ownedShapes) && !intersects(refs.subtrees, unresolvedShapes)
       && !intersects(refs.payloadRefs, erasedInputDigests) && !intersects(refs.policyRefs, removedPolicyRefs),
     'purge-resume-input-ownership-unresolved');
@@ -1271,10 +1302,6 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
         check(!citesRequest(copyReferences(row, allSources, evidence), affectedRequests), 'purge-request-reference-ownership-unresolved');
     }
   }
-  const mixedDigests = new Set<string>();
-  for (const group of allSources.values()) for (const ack of group) if (selectedLocators.has(ack.locator)) {
-    for (const hash of [ack.hash, ack.contentHash]) if (sharedDigests.has(hash) && !tokens.has(hash)) mixedDigests.add(hash);
-  }
   if (mixedDigests.size) for (const [ci, carrier] of carriers.entries()) for (const [ei, entry] of carrier.entries.entries()) {
     if (selectedEntries.has(`${ci}/${ei}`)) continue;
     const refs = entryRefs[ci]![ei]!;
@@ -1315,16 +1342,12 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
   const erasedPolicyHashes = new Set(historicalPolicies.values());
   const removedSources = new Set(carriers.flatMap((carrier, ci) => carrier.entries
     .filter((entry, ei) => entry.source && selectedEntries.has(`${ci}/${ei}`)).map(entry => entry.source!.eventId)));
-  // A surviving reply can later become a primary source. Rotate only its already-redacted
-  // attempt address, without selecting or re-redacting the independent request a second time.
-  for (const attempt of rows.get('request_attempts')!) {
-    const owner = sessionAttempts.get(String(attempt.attempt_id));
-    if (!owner?.redacted || !(allSources.get(String(attempt.attempt_id)) ?? []).some(ack =>
-      ack.binding.sessionId === owner.owner_id && selectedLocators.has(ack.locator))) continue;
-    const chosen = selected.get('request_attempts') ?? [];
-    if (!chosen.includes(attempt)) chosen.push(attempt);
-    selected.set('request_attempts', chosen);
-  }
+  // Rotate only the address of an erased output, not the independent run whose payload was already redacted.
+  const rotateAttempts = rows.get('request_attempts')!.filter(row => {
+    const id = String(row.attempt_id), owner = sessionAttempts.get(id);
+    if (!removedSources.has(id) || !owner?.redacted && !selectedRows.has(`request_attempts/${row._rowid}`)) return false;
+    return !owner || (allSources.get(id) ?? []).some(ack => ack.binding.sessionId === owner.owner_id && selectedLocators.has(ack.locator));
+  }).map(row => String(row.attempt_id));
   for (const [table, tableRows] of rows) for (const row of tableRows) if (!selectedRows.has(`${table}/${row._rowid}`))
     check(!rowValues.get(row)!.some(value => qualifiedSources.has(value) && removedSources.has(value)
       && !((table === 'request_events' || table === 'request_attempts') && row.attempt_id === value && sessionAttempts.get(value)?.run_id === row.run_id)),
@@ -1340,7 +1363,20 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
   const records = (selected.get('memory_heads') ?? []).map(row => JSON.parse(String(row.snapshot)) as MemoryRecord);
   const database: PurgeManifest['database'] = [...selected].map(([table, chosen]) => ({ table, count: chosen.length,
     rows: chosen.map(row => ({ rowid: Number(row._rowid), hash: sha256(JSON.stringify(row)),
-      action: (PURGE_DATABASE_INVENTORY.ledger as readonly string[]).includes(table) ? 'redact-ledger' as const : 'delete' as const })) })).sort((a, b) => a.table.localeCompare(b.table));
+      action: (PURGE_DATABASE_INVENTORY.ledger as readonly string[]).includes(table) ? 'redact-ledger' as const : 'delete' as const })) }));
+  for (const table of ['request_attempts', 'execution_events', 'request_events']) {
+    const rotating = rotateAttempts.flatMap(id => db.prepare(`SELECT rowid AS _rowid,* FROM ${table} WHERE attempt_id=? ORDER BY rowid`).all(id));
+    if (!rotating.length) continue;
+    let item = database.find(item => item.table === table);
+    if (!item) { item = { table, count: 0, rows: [] }; database.push(item); }
+    for (const row of rotating) {
+      const rowid = Number(row._rowid), existing = item.rows.find(r => r.rowid === rowid);
+      if (existing) existing.action = 'redact-and-rotate-attempt';
+      else item.rows.push({ rowid, hash: sha256(JSON.stringify(row)), action: 'rotate-attempt' });
+    }
+    item.count = item.rows.length;
+  }
+  database.sort((a, b) => a.table.localeCompare(b.table));
   if (detachBatches.length) {
     const item = database.find(item => item.table === 'memory_events')!;
     item.rows.push(...detachBatches.map(row => ({ rowid: Number(row._rowid), hash: sha256(JSON.stringify(row)), action: 'detach-batch' as const })));
@@ -1363,7 +1399,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
       'Source, Host carriers, backups and SQLite physical cleanup remain incomplete until their owners finish cleanup.',
       'Normal runtime admission, recovery, derivation and model dispatch remain closed while cleanup is incomplete.'],
   };
-  return { manifest, selected, detachBatches, tokens, qualifiedSources, policyCopyMarkers, policyRecordIds, evidence, affectedRequests, digest: sha256(JSON.stringify(manifest)) };
+  return { manifest, selected, detachBatches, rotateAttempts, tokens, qualifiedSources, policyCopyMarkers, policyRecordIds, evidence, affectedRequests, digest: sha256(JSON.stringify(manifest)) };
 }
 
 // A verification checksum authenticates that row's evidence list. Other rows
@@ -1428,13 +1464,10 @@ export function applyLogicalPurge(db: DatabaseSync, plan: PurgePlan): void {
       db.prepare('UPDATE request_runs SET owner_id=? WHERE stream_id=? AND redacted=1').run(owner, run.stream_id!);
     }
   }
-  const erasedSources = new Set(plan.manifest.carriers.filter(carrier => carrier.role === 'source')
-    .flatMap(carrier => carrier.entries.map(entry => entry.id)));
-  for (const attempt of plan.selected.get('request_attempts') ?? []) if (erasedSources.has(String(attempt.attempt_id))) {
+  for (const attemptId of plan.rotateAttempts) {
     const identity = randomUUID();
-    db.prepare('UPDATE execution_events SET attempt_id=? WHERE attempt_id=?').run(identity, attempt.attempt_id!);
-    db.prepare('UPDATE request_attempts SET attempt_id=? WHERE attempt_id=?').run(identity, attempt.attempt_id!);
-    db.prepare('UPDATE request_events SET attempt_id=? WHERE attempt_id=?').run(identity, attempt.attempt_id!);
+    for (const table of ['execution_events', 'request_attempts', 'request_events'])
+      db.prepare(`UPDATE ${table} SET attempt_id=? WHERE attempt_id=?`).run(identity, attemptId);
   }
   // Every controlled snapshot can reproduce an earlier database/source state. Its exact
   // file inventory is retained by the operation before catalog references are removed.
