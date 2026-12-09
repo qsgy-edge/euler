@@ -7,7 +7,7 @@ import type { SourceAck } from '../contracts.ts';
 import { recoveryReadKey, readRecoveryCoverage } from './snapshot-recovery.ts';
 import type { BoundFile, BoundSource, MemoryRecord, SourceSearchHit, SourceUnitExcerpt } from './probe-store.ts';
 import type { ControlledFile, FileAdmission, FilePresentation, FileReceipt } from '../context/file-contract.ts';
-import { fileReceiptContent, fileVersion, writeInterval } from './file-provenance.ts';
+import { checkFileReadDelivery, fileReceiptContent, fileVersion, writeInterval } from './file-provenance.ts';
 import type { InstructionSnapshot } from '../context/guidance-session.ts';
 import type { SnapshotCleanupManifest } from './snapshots.ts';
 import { parseAnalysisArtifact } from '../context/analysis-artifacts.ts';
@@ -1260,16 +1260,9 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     const source = delivery(edge);
     if (!source) continue; // Reserved address whose archive append did not complete.
     const writer = versions.find(v => v.writer.runId === edge.writer_run && v.writer.callId === edge.writer_call)?.writer;
-    const body = evidence.bodies.get(source.locator), run = String(edge.reader_run), call = String(edge.call_id);
-    check(writer && body && archivedTools.has(source.locator) && source.contentHash === edge.result_hash
-      && sha256(body) === edge.result_hash, 'purge-file-read-ownership-unresolved');
-    const envelope = JSON.parse(body), reconciled = source.eventId === sourceEventId('file-reconciliation',run,call);
-    check(reconciled || source.eventId === sourceEventId('tool-result',run,call) && envelope.callId === call && envelope.outcome === 'success',
-      'purge-file-read-ownership-unresolved');
-    const receipt: FileReceipt = reconciled ? envelope : JSON.parse(envelope.modelResult);
-    const content = typeof receipt.text === 'string' ? fileReceiptContent(receipt.text,receipt.byteLength) : undefined;
-    check(content !== undefined && receipt.identity.dev === writer.identity!.dev && receipt.identity.ino === writer.identity!.ino
-      && receipt.byteLength === writer.writeProof!.bytes && sha256(content) === writer.writeProof!.hash, 'purge-file-read-ownership-unresolved');
+    const body = evidence.bodies.get(source.locator), run = String(edge.reader_run);
+    check(writer && body && archivedTools.has(source.locator) && source.contentHash === edge.result_hash, 'purge-file-read-ownership-unresolved');
+    checkFileReadDelivery(edge, writer, body);
     witnessed.set(source.locator, { writers: [writer], source, runId: run, verified: true });
   }
   const fileReads = fileReadDependencies(rows.get('request_events')!, carriers, evidence,

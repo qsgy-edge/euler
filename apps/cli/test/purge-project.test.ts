@@ -100,6 +100,33 @@ test('a read of a retired file version remains attributable without giving it de
   assert.ok(!readFileSync(join(sandbox.root, 'session-' + reader.readback.binding.sessionId + '.jsonl'), 'utf8').includes(reader.readback.eventId));
 });
 
+for (const fault of ['retired version','delivered read']) test(`backup refuses damaged file evidence: ${fault}`, { skip: process.platform !== 'win32' }, async t => {
+  const sandbox = createSandbox(), root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-witness-audit-')));
+  t.after(() => { rmSync(sandbox.root, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); });
+  const operate = (text: string, mode: string) => worker(sandbox.root, 'apps/cli/test/support/backup-file-worker.ts', root, 'approved', text, mode);
+  operate('First version.', 'remember-grant');
+  operate('First version.', 'later-read');
+  const b = operate('Second version.', 'remember-grant');
+  const cli = startCli(['purge', '--sandbox', sandbox.root, '--record', b.target]);
+  try {
+    const plan = await cli.waitFor('purge-preview');
+    await sendCommand(cli, String(plan.phrase), 'purge-result');
+    assert.equal((await sendCommand(cli, 'cleanup', 'purge-result')).status, 'controlled-complete');
+  } finally { cli.child.stdin.end(); await cli.exit; }
+  const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'));
+  try {
+    assert.equal(db.prepare('SELECT count(*) AS n FROM controlled_file_writes').get()!.n, 0);
+    const [table,column] = fault === 'retired version' ? ['file_versions','digest'] : ['file_version_reads','result_hash'];
+    db.exec(`DROP TRIGGER immutable_${table}_update`);
+    assert.equal(db.prepare(`UPDATE ${table} SET ${column}=?`).run('0'.repeat(64)).changes, 1);
+  } finally { db.close(); }
+  const result = runBackupCli(sandbox.root, 'backup');
+  assert.equal(result.status, 1);
+  assert.equal(result.events.find(e => e.event === 'error')?.reason,
+    fault === 'retired version' ? 'file-cleanup-evidence-gap' : 'file-read-evidence-gap');
+  assert.ok(!result.events.some(e => e.event === 'backup-result' && e.snapshot));
+});
+
 function setup(writers = 1, decision = 'approved', paths: string[] = []) {
   const f = seed(writers, decision, 'qualified', [], true, paths);
   try {
