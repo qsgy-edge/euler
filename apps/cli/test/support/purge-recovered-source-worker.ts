@@ -33,5 +33,12 @@ try {
     run.finishModel(sent.attemptId, { text: 'Synthetic restricted output.', calls: [], stop: 'end' });
     restricted = run.status().responses[0]!.source;
   }
-  console.log(JSON.stringify({ binding, related, unrelated, source, restricted, grantId }));
+  let bound;
+  if (mode === 'bind') {
+    const projectId = randomUUID(), cmd = '/bind ' + JSON.stringify({ projectId, root: null });
+    probe.store.confirmSessionProject(probe.activity, probe.archive.append(randomUUID(), cmd), projectId, null);
+    const writer = openProbe(sandbox, undefined, undefined, binding, undefined, true);
+    try { bound = writer.archive.append(randomUUID(), 'Local note after binding.'); } finally { writer.close(); }
+  }
+  console.log(JSON.stringify({ binding, related, unrelated, source, restricted, grantId, bound }));
 } finally { probe.close(); }

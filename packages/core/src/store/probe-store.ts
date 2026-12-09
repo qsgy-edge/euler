@@ -18,7 +18,7 @@ import { userInfo } from 'node:os';
 import { DatabaseSync, backup } from 'node:sqlite';
 import { checkSqliteSnapshot, deleteSnapshot, inspectSnapshotFiles, removeSnapshotFiles, snapshotBytes, snapshotDataHash, snapshotDirectoryExists, syncSnapshotDirectory, syncSnapshotFile, verifySnapshot, writeSnapshotFile } from './snapshots.ts';
 import type { SnapshotFile, StoreSnapshot, SnapshotCleanupManifest } from './snapshots.ts';
-import { readableSourceHashes, recoveryAllowsRead, recoveryFileNames, recoveryReadKey, restoreFile, storedRecovery } from './snapshot-recovery.ts';
+import { freezeSourceReads, recoveryAllowsRead, recoveryFileNames, recoveryReadProject, restoreFile, storedRecovery } from './snapshot-recovery.ts';
 import type { SnapshotRecoveryPlan, SnapshotRecoveryPreparation, SnapshotRecoveryReceipt } from './snapshot-recovery.ts';
 import type { ControlledFile } from '../context/file-contract.ts';
 import { API_VERSION, check, localProjects, localScope, requireProject, sameBinding, sha256, sourceEventId, uuid, validateBudget } from '../contracts.ts';
@@ -958,24 +958,30 @@ export class ProbeStore {
     } catch (error) { this.#db.close(); throw error; }
   }
 
-  #insertSession(binding: Binding, source: BoundFile): void {
+  #registerSourceOwner(db: DatabaseSync, binding: Binding, source: BoundFile): void {
     for (const [key, value] of Object.entries(binding)) if (key !== 'projectId' || value !== null) uuid(value);
     check(Object.keys(binding).length === 5 && binding.ownerId === this.#binding.ownerId
       && binding.hostId === this.#binding.hostId, 'store-binding-mismatch');
     check(dirname(source.path) === this.#resources.root.path, 'store-resource-mismatch');
     sameFile(source.path, source.identity);
     if (binding.projectId !== null) {
-      const project = this.#db.prepare('SELECT owner_id FROM projects WHERE project_id=?').get(binding.projectId);
+      const project = db.prepare('SELECT owner_id FROM projects WHERE project_id=?').get(binding.projectId);
       check(!project || project.owner_id === binding.ownerId, 'store-binding-mismatch');
-      this.#db.prepare('INSERT OR IGNORE INTO projects VALUES (?,?)').run(binding.projectId, binding.ownerId);
+      db.prepare('INSERT OR IGNORE INTO projects VALUES (?,?)').run(binding.projectId, binding.ownerId);
+    }
+    db.prepare('INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?)')
+      .run(binding.sessionId, binding.branchId, this.#storeId, binding.ownerId, binding.hostId, binding.projectId,
+        source.path, source.identity.dev, source.identity.ino);
+  }
+
+  #insertSession(binding: Binding, source: BoundFile): void {
+    this.#registerSourceOwner(this.#db, binding, source);
+    if (binding.projectId !== null) {
       this.#db.prepare('INSERT OR IGNORE INTO project_resources VALUES (?,?,?,?)')
         .run(binding.projectId, this.#resources.root.path, this.#resources.root.identity.dev, this.#resources.root.identity.ino);
       this.#db.prepare('INSERT OR IGNORE INTO memory_scopes(kind,scope_id,resolved,owner_id,project_id,session_id) VALUES (?,?,?,?,?,?)')
         .run('project', binding.projectId, 1, binding.ownerId, binding.projectId, null);
     }
-    this.#db.prepare('INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?)')
-      .run(binding.sessionId, binding.branchId, this.#storeId, binding.ownerId, binding.hostId, binding.projectId,
-        source.path, source.identity.dev, source.identity.ino);
     this.#db.prepare(`INSERT OR IGNORE INTO memory_scopes(kind,scope_id,resolved,owner_id,project_id,session_id)
       VALUES (?,?,?,?,?,?), (?,?,?,?,?,?)`)
       .run('personal', binding.ownerId, 1, binding.ownerId, null, null,
@@ -1468,7 +1474,7 @@ export class ProbeStore {
     discovery?.assertRead(unit.approval, unit.projectId);
     this.#publicationApproval(unit, undefined, discovery);
     check(!this.#isCaptureOutput(unit.ref), 'source-evidence-gap');
-    const raw = this.#archiveRef(unit.ref, discovery).text;
+    const raw = this.#archiveRef(unit.ref, discovery, true).text;
     this.#analysisReferences(raw, discovery, 'published-section');
     const points = Array.from(raw);
     check(unit.offset + unit.length <= points.length, 'source-evidence-gap');
@@ -1486,7 +1492,8 @@ export class ProbeStore {
       check(grant?.state === 'active' && grant.intent_id === intent.intentId && grant.session_id === this.#binding.sessionId, 'discovery-not-authorized');
     }
   }
-  #analysisReferences(text: string, discovery?: DiscoverySources, access: 'full' | 'published-section' = 'full'): void {
+  #analysisReferences(text: string, discovery?: DiscoverySources, access: 'full' | 'published-section' = 'full',
+    publicationEvidence = access === 'published-section'): void {
     const parsed = parseAnalysisArtifact(text);
     if (!parsed) return;
     if (discovery && access === 'full') this.#assertAnalysisTask(discovery.activity, parsed.header);
@@ -1503,8 +1510,8 @@ export class ProbeStore {
         if ('ref' in request) {
           check(!this.#isCaptureOutput(request.ref), 'source-derived');
           discovery?.assertRead(request.ref);
-          source = this.#archiveRef(request.ref, discovery).text;
-          this.#analysisReferences(source, discovery);
+          source = this.#archiveRef(request.ref, discovery, publicationEvidence).text;
+          this.#analysisReferences(source, discovery, 'full', publicationEvidence);
         } else if (this.#db.prepare('SELECT 1 FROM source_units WHERE unit_id=?').get(request.unitId)) source = this.#sourceUnit(request.unitId, discovery).text;
         else {
           this.#proposalForProjects(request.unitId, discovery?.projects ?? this.#registeredProjects(), this.#binding, discovery);
@@ -1525,7 +1532,7 @@ export class ProbeStore {
       if (parsed.header.supersedes) {
         check(!this.#isCaptureOutput(parsed.header.supersedes), 'source-derived');
         discovery?.assertRead(parsed.header.supersedes);
-        const prior = parseAnalysisArtifact(this.#archiveRef(parsed.header.supersedes, discovery).text);
+        const prior = parseAnalysisArtifact(this.#archiveRef(parsed.header.supersedes, discovery, publicationEvidence).text);
         check(prior && prior.header.artifactId === parsed.header.artifactId
           && prior.header.version + 1 === parsed.header.version, 'analysis-version-mismatch');
       }
@@ -1556,7 +1563,7 @@ export class ProbeStore {
       const renderUnit = (id: string): { hash: string; markdown: string } => {
         const { unit, text } = this.#sourceUnit(id);
         check(unit.projectId === this.#binding.projectId, 'source-scope-mismatch');
-        const report = parseAnalysisArtifact(this.#archiveRef(unit.ref).text);
+        const report = parseAnalysisArtifact(this.#archiveRef(unit.ref, undefined, true).text);
         return { hash: unit.contentHash, markdown: `## ${unit.kind} · v${unit.version}\n\n${text}\n\n来源：${unit.ref.locator}\n\n来源 owner/project：${unit.ref.binding.ownerId}/${unit.ref.binding.projectId}\n\n归档 SHA-256：${unit.ref.hash}\n\n区段：${unit.offset}–${unit.offset + unit.length}；区段 SHA-256：${unit.contentHash}`
           + (report ? `\n\n报告版本：${report.header.version}；版本事件：${unit.ref.eventId}` : '') };
       };
@@ -1602,11 +1609,12 @@ export class ProbeStore {
 
   sessionSource(binding: Binding): BoundFile {
     check(binding.ownerId === this.#binding.ownerId && binding.hostId === this.#binding.hostId, 'store-binding-mismatch');
-    const row = this.#db.prepare(`SELECT * FROM sessions WHERE session_id=? AND branch_id=? AND store_id=?
-      AND owner_id=? AND host_id=? AND (project_id IS ? OR EXISTS(SELECT 1 FROM session_project_bindings b
-        WHERE b.session_id=sessions.session_id AND b.project_id=?))`)
-      .get(binding.sessionId, binding.branchId, this.#storeId, binding.ownerId, binding.hostId, binding.projectId, binding.projectId);
-    check(row, 'store-binding-mismatch');
+    const row = this.#db.prepare(`SELECT s.*,b.project_id AS confirmed_project FROM sessions s
+      LEFT JOIN session_project_bindings b ON b.session_id=s.session_id
+      WHERE s.session_id=? AND s.branch_id=? AND s.store_id=? AND s.owner_id=? AND s.host_id=?`)
+      .get(binding.sessionId, binding.branchId, this.#storeId, binding.ownerId, binding.hostId);
+    check(row && (row.project_id === binding.projectId || binding.projectId !== null && row.project_id === null
+      && (row.confirmed_project === binding.projectId || binding.projectId === recoveryReadProject(this.#db, binding.sessionId))), 'store-binding-mismatch');
     return { path: String(row.source_path), identity: { dev: String(row.source_dev), ino: String(row.source_ino) } };
   }
 
@@ -2387,8 +2395,14 @@ export class ProbeStore {
     return snapshot;
   }
 
+  #sessionReadScope(ref: SourceAck): boolean {
+    return sameBinding({ ...ref.binding, projectId: this.#binding.projectId }, this.#binding)
+      && (ref.binding.projectId === null || ref.binding.projectId === this.#binding.projectId
+        || this.#binding.projectId === null && ref.binding.projectId === recoveryReadProject(this.#db, ref.binding.sessionId));
+  }
+
   recoveredSourceReadable(activity: Activity, ref: SourceAck): boolean {
-    return this.withActivity(activity, () => recoveryAllowsRead(this.#db, ref));
+    return this.withActivity(activity, () => this.#sessionReadScope(ref) && recoveryAllowsRead(this.#db, ref));
   }
 
   #assertRawSourceAccess(activity: Activity, ref: SourceAck, projects?: readonly string[]): string[] {
@@ -6615,8 +6629,7 @@ export class ProbeStore {
       const record = 'recordId' in request ? this.#readMemoryUnsafe(request.recordId) : null;
       check(Object.keys(request).sort().join(',') === (record ? 'limit,offset,recordId' : 'limit,offset,ref'), 'invalid-source-request');
       const ref = record ? record.source : (request as { ref: SourceAck }).ref;
-      const localSession = ref?.binding && sameBinding({ ...ref.binding, projectId: this.#binding.projectId }, this.#binding)
-        && (ref.binding.projectId === null || ref.binding.projectId === this.#binding.projectId);
+      const localSession = ref?.binding && this.#sessionReadScope(ref);
       check(localSession || record && this.#binding.projectId !== null && this.#sourceAllowedForScope(ref, record.scope), 'source-scope-mismatch');
       this.#validateSource(ref, undefined, record?.scope);
       return this.#sourceExcerpt(activity, ref, offset, limit);
@@ -6705,7 +6718,7 @@ export class ProbeStore {
     return result;
   }
 
-  #archiveRef(ref: SourceAck, discovery?: DiscoverySources): { text: string; role?: 'user' | 'assistant' | 'tool' } {
+  #archiveRef(ref: SourceAck, discovery?: DiscoverySources, publicationEvidence = false): { text: string; role?: 'user' | 'assistant' | 'tool' } {
     check(ref?.schema === 'cli-source-ack@1' && ref.status === 'durable'
       && ref.binding?.ownerId === this.#binding.ownerId && ref.binding.hostId === this.#binding.hostId, 'source-scope-mismatch');
     const source = this.sessionSource(ref.binding);
@@ -6729,7 +6742,7 @@ export class ProbeStore {
       throw new Error('source-evidence-gap', { cause: error });
     }
     check(sha256(result.text) === ref.contentHash, 'source-evidence-gap');
-    if (!this.#auditingSources) check(recoveryAllowsRead(this.#db, ref), 'discovery-not-authorized');
+    if (!this.#auditingSources) check(recoveryAllowsRead(this.#db, ref, publicationEvidence), 'discovery-not-authorized');
     return result;
   }
 
@@ -7626,10 +7639,8 @@ export class ProbeStore {
         for (const item of sources.values()) {
           all.push({ kind: 'session', owner_id: item.binding.sessionId });
           const file = preparation.snapshot.files.find(f => f.role === 'source' && f.source.path === item.source.path);
-          const local = file ? readableSourceHashes(snapshot, item,
-            readFileSync(join(preparation.snapshot.directory.path, file.name)))
-            : readableSourceHashes(this.#db, item, snapshotBytes(item.source));
-          sourceReads[item.binding.sessionId] = local.map(hash => recoveryReadKey(preparation.operationId, item.binding.sessionId, hash));
+          const bytes = file ? readFileSync(join(preparation.snapshot.directory.path, file.name)) : snapshotBytes(item.source);
+          sourceReads[item.binding.sessionId] = freezeSourceReads(preparation.operationId, file ? snapshot : this.#db, this.#db, item, bytes);
         }
         owners = [...new Map(all.map(owner => [`${String(owner.kind)}/${String(owner.owner_id)}`,
           { kind: String(owner.kind) as SnapshotRecoveryPlan['owners'][number]['kind'], ownerId: String(owner.owner_id) }])).values()];
@@ -7667,6 +7678,10 @@ export class ProbeStore {
           const previous = stage.prepare('SELECT * FROM owner_policies WHERE version=?').get(policy.version);
           if (previous) check(this.#policyArtifact(previous).contentHash === policy.contentHash, 'policy-restore-conflict');
           else copy('owner_policies', row);
+        }
+        // Keep surviving archive identities, not post-snapshot tasks, project roots, confirmations or grants.
+        for (const item of plan.sources) if (!stage.prepare('SELECT 1 FROM sessions WHERE session_id=?').get(item.binding.sessionId)) {
+          this.#registerSourceOwner(stage, item.binding, item.source);
         }
         // Files written after the snapshot remain managed even when their request runs do not survive restore.
         for (const row of this.#db.prepare('SELECT * FROM controlled_file_writes').all()) {
@@ -8179,7 +8194,7 @@ export class ProbeStore {
         if (continuation.phase === 'sqlite-maintenance') return status;
         // Recovery originals may own a surviving archive whose session row predates the restored database.
         for (const item of continuation.sources) {
-          if (!this.#db.prepare('SELECT 1 FROM sessions WHERE session_id=?').get(item.binding.sessionId)) this.#insertSession(item.binding, item.source);
+          if (!this.#db.prepare('SELECT 1 FROM sessions WHERE session_id=?').get(item.binding.sessionId)) this.#registerSourceOwner(this.#db, item.binding, item.source);
         }
         const progress: PurgeContinuation = { schema: 'purge-continuation@1', operationId: continuation.operationId,
           phase: 'sqlite-maintenance', carriers: [], backups: [], inventory: [], sources: [] };

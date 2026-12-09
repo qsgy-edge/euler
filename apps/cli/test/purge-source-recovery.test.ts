@@ -1,14 +1,72 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { readFileSync, rmSync } from 'node:fs';
 import test from 'node:test';
 import type { PurgePresentation } from '@euler/core';
 import { openProbe } from '../src/probe.ts';
 import { runBackupCli } from './support/backup-cli.ts';
-import { createSandbox } from '../src/sandbox.ts';
+import { createSandbox, createSessionSandbox, createSandboxSession } from '../src/sandbox.ts';
+import type { Binding } from '@euler/core';
 import { startCli, sendCommand } from '../src/process-driver.ts';
 
-test('restore isolates only unproven archive reads after an unrelated purge re-registers the later session', async t => {
+test('a completed restore registers late archives for scoped reads without rolling forward their task or project authority', () => {
+  const sandbox = createSessionSandbox(randomUUID(), randomUUID());
+  try {
+    const backup = runBackupCli(sandbox.root, 'backup');
+    assert.equal(backup.status, 0, backup.stderr);
+    const snapshot = backup.events.find(event => event.event === 'backup-result').snapshot;
+    const seed = spawnSync(process.execPath, ['apps/cli/test/support/purge-recovered-source-worker.ts', sandbox.root, '{}', 'bind'], { encoding: 'utf8' });
+    assert.equal(seed.status, 0, seed.stderr);
+    const { binding, related, unrelated, bound } = JSON.parse(seed.stdout);
+    assert.notEqual(bound.binding.projectId, null);
+    for (let pass = 0; pass < 2; pass++) {
+      const restore = runBackupCli(sandbox.root, 'restore-snapshot', ['--snapshot', snapshot.id]);
+      assert.equal(restore.status, 0, restore.stderr + restore.stdout);
+    }
+    const reader = openProbe(sandbox, undefined, undefined, binding, undefined, true);
+    try {
+      assert.equal(reader.store.sessionProject(reader.activity), null);
+      assert.ok(reader.store.snapshotSources(reader.activity).some(row => row.binding.sessionId === binding.sessionId));
+      for (const ack of [related, unrelated, bound]) {
+        assert.deepEqual(reader.archive.lookup(ack.eventId), ack);
+        assert.ok(reader.archive.events().some(entry => entry.ack.hash === ack.hash));
+        assert.equal(reader.store.expandSource(reader.activity, { ref: ack, offset: 0, limit: 4096 }).text, reader.archive.read(ack).text);
+      }
+      assert.throws(() => reader.archive.append(randomUUID(), 'No old stream append.'), /recovered-stream-blocked/);
+    } finally { reader.close(); }
+  } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
+});
+
+test('after restore a grant-scoped report is available only through its approved publication', () => {
+  const sandbox = createSandbox();
+  try {
+    const seeded = spawnSync(process.execPath, ['apps/cli/test/support/backup-handoff-worker.ts', sandbox.root, 'seed-granted'], { encoding: 'utf8' });
+    assert.equal(seeded.status, 0, seeded.stderr);
+    const { versions, target } = JSON.parse(seeded.stdout);
+    const saved = runBackupCli(sandbox.root, 'backup');
+    assert.equal(saved.status, 0, saved.stderr);
+    const snapshot = saved.events.find(event => event.event === 'backup-result').snapshot;
+    const restored = runBackupCli(sandbox.root, 'restore-snapshot', ['--snapshot', snapshot.id]);
+    assert.equal(restored.status, 0, restored.stderr + restored.stdout);
+    const next: Binding = { ...target, sessionId: randomUUID(), branchId: randomUUID() };
+    createSandboxSession(sandbox, next);
+    const reader = openProbe(sandbox, undefined, undefined, next, undefined, true), author = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+    try {
+      for (const { report, unit, text } of versions) {
+        assert.equal(author.archive.lookup(report.ref.eventId), null);
+        assert.ok(!author.archive.events().some(event => event.ack.eventId === report.ref.eventId));
+        assert.throws(() => author.archive.read(report.ref), /discovery-not-authorized/);
+        assert.throws(() => author.store.expandSource(author.activity, { ref: report.ref, offset: 0, limit: 1 }), /discovery-not-authorized/);
+        assert.equal(reader.store.expandSource(reader.activity, { unitId: unit.unitId, offset: 0, limit: 4096 }).text, text);
+        const oldRequest = report.evidence[0].request;
+        assert.throws(() => author.store.expandSource(author.activity, oldRequest), /discovery-not-authorized/);
+      }
+    } finally { reader.close(); author.close(); }
+  } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
+});
+
+test('an unrelated purge preserves the restored archive read boundary after cleanup and reopen', async t => {
   const sandbox = createSandbox();
   t.after(() => rmSync(sandbox.root, { recursive: true, force: true }));
   const seed = (worker: string, ...args: string[]) => {
