@@ -48,6 +48,7 @@ const identities: Record<string, readonly string[]> = {
 };
 
 type Row = Record<string, SQLInputValue>;
+type InterruptedTool = { declaration: string; name: string; success: boolean; modelResult: string; source: SourceAck };
 export interface PurgeCarrierEntry { id: string; value: unknown; hash: string; source?: SourceAck; content?: string }
 export interface PurgeCarrier {
   role: 'source' | 'owner-info' | 'receiver' | 'project-output'; file: BoundFile; hash: string; bytes: number;
@@ -758,7 +759,7 @@ function assemblyEventIds(rows: Map<string, Row[]>): Map<Row, SQLInputValue> {
 function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected: Map<string, Row[]>,
   assembliesByDigest: Map<string, Row[]>, evidence: ArchiveEvidence, ruleLines: ReadonlyMap<string, string>,
   guidance: Map<Row, { source: SourceAck; snapshot: InstructionSnapshot }>, fileReads: ReturnType<typeof fileReadDependencies>,
-  interruptedReplies: ReadonlyMap<string, SQLInputValue>, interruptedTools: ReadonlyMap<string, string>, resumePairs: ReadonlyMap<string, string>, retainedCards: RetainedPresentation[], assemblyIds: Map<Row, SQLInputValue>) {
+  interruptedReplies: ReadonlyMap<string, SQLInputValue>, interruptedTools: ReadonlyMap<string, InterruptedTool>, resumePairs: ReadonlyMap<string, string>, retainedCards: RetainedPresentation[], assemblyIds: Map<Row, SQLInputValue>) {
   const revisions = rows.get('memory_revisions')!;
   const locators = new Set<string>(), recordIds = new Set<SQLInputValue>([recordId]);
   const attempts = new Map(rows.get('request_attempts')!.map(row => [row.attempt_id, row]));
@@ -936,7 +937,24 @@ function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected:
         for (const locator of packets.get(hash) ?? []) locators.add(locator);
     }
     for (const [locator, assemblyId] of interruptedReplies) if (producedBy.has(assemblyId)) locators.add(locator);
-    for (const [result, declaration] of interruptedTools) if (locators.has(declaration)) locators.add(result);
+    for (const [locator, tool] of interruptedTools) {
+      if (locators.has(tool.declaration)) { locators.add(locator); continue; }
+      if (!tool.success) continue;
+      if (tool.name === 'source.search' || tool.name === 'source.expand') {
+        if (returnedTargetSource(tool.name, tool.modelResult, evidence, locators, publications, tool.source, 'agent')) locators.add(locator);
+      } else if (tool.name === 'memory.search') {
+        const page = JSON.parse(tool.modelResult);
+        check(Array.isArray(page.results), 'purge-source-evidence-gap');
+        for (const hit of page.results) {
+          if (hit?.kind !== 'memory' || !recordIds.has(hit.unitId) && !revisionIds.has(hit.record?.revisionId)) continue;
+          const record = hit.record, revision = ownedRevisions.find(r => r.revision_id === record?.revisionId);
+          check(revision && hit.unitId === revision.record_id && record.recordId === hit.unitId
+            && record.content === revision.content && record.contentHash === revision.content_hash
+            && exactSource(record.source, evidence.sources)?.locator === revision.source_locator, 'purge-source-evidence-gap');
+          locators.add(locator);
+        }
+      }
+    }
     // Tool results belong to the response that actually declared the call in
     // that run. Identical provider call IDs in two runs are independent.
     const ruleCommands = new Map<string, SourceAck>();
@@ -1161,7 +1179,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
   }
   // A tool can durably append its result before its ledger event. Match the declaration,
   // reserved address, binding, role and envelope, including for reads of unmanaged files.
-  const interruptedTools = new Map<string, string>();
+  const interruptedTools = new Map<string, InterruptedTool>();
   const toolEntries = new Map(carriers.flatMap(c => c.role !== 'source' ? [] : c.entries.filter(e =>
     e.source && (e.value as { role: string }).role === 'tool').map(e => [e.source!.locator, e] as const)));
   for (const row of rows.get('request_events')!) if (row.kind === 'agent/event@v1' && typeof row.payload === 'string') {
@@ -1177,7 +1195,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
         if (!entry?.content) continue;
         const result = JSON.parse(entry.content);
         if (result.callId !== call.callId || typeof result.modelResult !== 'string' || !['success', 'failure'].includes(result.outcome)) continue;
-        interruptedTools.set(ack.locator, declaration.locator);
+        interruptedTools.set(ack.locator, { declaration: declaration.locator, name: call.name, success: result.outcome === 'success', modelResult: result.modelResult, source: ack });
         producers.set(ack.locator, String(row.run_id));
       }
     }

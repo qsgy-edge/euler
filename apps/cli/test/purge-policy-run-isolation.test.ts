@@ -12,6 +12,7 @@ import type { EvolutionProposal, FileCapability, ModelReply, PurgeManifest, Sour
 import { pumpAgent } from '../src/agent-pump.ts';
 import { createFileToolHost } from '../src/file-tools.ts';
 import { backupSandbox } from '../src/backup.ts';
+import { retrievalFixture } from './support/retrieval-fixture.ts';
 import { saveApprovedProposal } from './support/source-publication.ts';
 import { openProbe } from '../src/probe.ts';
 import { cliEntry, sendCommand, startCli } from '../src/process-driver.ts';
@@ -305,6 +306,21 @@ function foregroundRetrieval(probe: Probe, call: ToolCall) {
   const ledger = probe.store.requestStatus(probe.activity, run.runId);
   assert.equal(ledger.assemblies.length, 1);
   return { modelResult: result.modelResult, output, declaration: run.status().responses[0]!.source, runId: run.runId, ledger };
+}
+
+function seedInterruptedSearch(root: string) {
+  const f = retrievalFixture(openSandbox(root));
+  try {
+    const result = f.search();
+    assert.ok(JSON.parse(result.modelResult).results.some((hit: { record?: { revisionId: string } }) => hit.record?.revisionId === f.record.revisionId));
+    const append = f.probe.archive.append.bind(f.probe.archive);
+    f.probe.archive.append = (...args) => { append(...args); throw new Error('interrupted-after-durable-append'); };
+    try { assert.throws(() => f.run.finishTool('find-memory', result.modelResult, result.outcome), /interrupted-after-durable-append/); }
+    finally { f.probe.archive.append = append; }
+    const output = f.probe.archive.lookup(sourceEventId('tool-result', f.run.runId, 'find-memory'))!;
+    assert.ok(output);
+    return { target: f.record, output };
+  } finally { f.disconnect(); }
 }
 
 function seedForegroundRetrieval(root: string, name: 'source.search' | 'source.expand') {
@@ -606,7 +622,7 @@ function seedGuidance(root: string, manualRoot?: string) {
   } finally { probe.close(); }
 }
 
-const seeds = { runs: seedRuns, resume: seedResume, 'unpaired-resume': (root: string) => seedResume(root, false, 'structured'), 'shared-resume': (root: string) => seedResume(root, false, 'shared-text'), 'id-resume': (root: string) => seedResume(root, false, 'target-id'), 'old-resume': (root: string) => seedResume(root, false, 'old-command'), 'nested-resume': (root: string) => seedResume(root, false, 'nested-text'), 'legacy-resume': (root: string) => seedResume(root, true), 'interrupted-reply': seedInterruptedReply,
+const seeds = { 'interrupted-search': seedInterruptedSearch, runs: seedRuns, resume: seedResume, 'unpaired-resume': (root: string) => seedResume(root, false, 'structured'), 'shared-resume': (root: string) => seedResume(root, false, 'shared-text'), 'id-resume': (root: string) => seedResume(root, false, 'target-id'), 'old-resume': (root: string) => seedResume(root, false, 'old-command'), 'nested-resume': (root: string) => seedResume(root, false, 'nested-text'), 'legacy-resume': (root: string) => seedResume(root, true), 'interrupted-reply': seedInterruptedReply,
   'retained-grant': (root: string) => seedInterruptedReply(root, true), 'proposal-search': seedProposalSearch, 'file-readback': seedFileReadback, catalog: seedCatalog, 'catalog-interrupted': (root: string, project: string) => seedCatalog(root, project, 'open'),
   'catalog-terminated': (root: string, project: string) => seedCatalog(root, project, 'terminated'),
   'catalog-overwrite': (root: string, project: string) => seedCatalog(root, project, 'overwrite'),
@@ -880,6 +896,15 @@ if (process.argv[2] === 'capture-queued') {
         assert.deepEqual(b.store.requestStatus(b.activity, independent.runId), independent.ledger);
       } finally { b.close(); }
     } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
+  });
+
+  test('a memory search archived before settlement still includes its returned revision in purge', async t => {
+    const sandbox = createSandbox();
+    t.after(() => rmSync(sandbox.root, { recursive: true, force: true }));
+    const { target, output } = seed(sandbox.root, 'interrupted-search');
+    await approvedPurge(sandbox.root, target.recordId, manifest => {
+      assert.ok(manifest.carriers.some(c => c.entries.some(e => e.id === output.eventId && e.hash === output.hash)));
+    });
   });
 
   test('project search purge follows the returned proposal version and preserves the earlier version', async () => {
