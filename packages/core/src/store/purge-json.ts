@@ -1,4 +1,13 @@
-import { sha256 } from '../contracts.ts';
+import { check, sha256 } from '../contracts.ts';
+
+/** Decode the flat owner command without accepting multiple meanings for a field. */
+export function parseResumeCommand(json: string): { input: string; relatedRunId: string; acceptDuplicateRisk: boolean } {
+  const value = JSON.parse(json);
+  check(value && Object.keys(value).sort().join(',') === 'acceptDuplicateRisk,input,relatedRunId'
+    && typeof value.input === 'string' && typeof value.relatedRunId === 'string' && typeof value.acceptDuplicateRisk === 'boolean'
+    && inspectPurgeJson(json).uniqueKeys, 'invalid-session-resume');
+  return value;
+}
 
 export interface PurgeJsonNode {
   value: unknown;

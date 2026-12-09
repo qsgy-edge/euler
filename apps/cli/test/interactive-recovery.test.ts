@@ -219,6 +219,9 @@ test('session restart reports durable unknown runs without sending and explicit 
   const unavailable = await sendCommand(reopened, '/reconcile ' + before.ledger.attempts[0]!.attemptId, 'session-command-rejected');
   assert.equal(unavailable.reason, 'reconciliation-reader-unavailable');
   const newText = 'new synthetic text';
+  const ambiguous = await sendCommand(reopened, '/resume ' + JSON.stringify({ relatedRunId: runId, acceptDuplicateRisk: false, input: newText })
+    .replace('"input":', '"input":"first draft","input":'), 'session-command-rejected');
+  assert.equal(ambiguous.reason, 'invalid-session-resume');
   const rejected = await sendCommand(reopened, '/resume ' + JSON.stringify({ relatedRunId: runId,
     acceptDuplicateRisk: false, input: newText }), 'session-command-rejected');
   assert.equal(rejected.reason, 'duplicate-risk-approval-required');

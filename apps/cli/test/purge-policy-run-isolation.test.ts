@@ -115,7 +115,7 @@ function seedCandidateReference(root: string, kind: 'payload' | 'assembly' | 'pa
   } finally { a.close(); }
 }
 
-function seedResume(root: string, legacy = false, unpaired: false | 'structured' | 'shared-text' | 'nested-text' = false) {
+function seedResume(root: string, legacy = false, unpaired: false | 'structured' | 'shared-text' | 'nested-text' | 'old-command' = false) {
   const probe = openProbe(openSandbox(root), budget, undefined, undefined, undefined, true);
   try {
     const host = { binding: probe.binding, source: probe.archive };
@@ -129,7 +129,9 @@ function seedResume(root: string, legacy = false, unpaired: false | 'structured'
       else if (unpaired === 'nested-text') input = JSON.stringify({ notes: [{ message: target.content }] });
       else input = JSON.stringify({ recordId: target.recordId, revisionId: target.revisionId, content: target.content });
       if (unpaired === 'shared-text') probe.archive.append(randomUUID(), input);
-      const command = probe.archive.append(sourceEventId('resume-command', randomUUID()), '/resume ' + JSON.stringify({ ...recovery, relatedRunId: randomUUID(), input }));
+      const raw = JSON.stringify({ ...recovery, relatedRunId: randomUUID(), input });
+      const command = probe.archive.append(sourceEventId('resume-command', randomUUID()), '/resume ' +
+        (unpaired === 'old-command' ? raw.slice(0, -1) + ',"input":"unrelated delivery"}' : raw));
       return { command, target, parent: probe.store.requestStatus(probe.activity, parent.runId) };
     }
     const input = 'Check the recovery notes.', id = randomUUID();
@@ -416,7 +418,27 @@ async function seedFileReadback(root: string, projectRoot: string, queued: false
     const target = queued === 'writer' ? capture(probe, queuedInput!, 'The forecast review is pending.')
       : capture(probe, writer.response, 'The cobalt report was prepared.');
     if (queued) assert.ok(independentWriter.ledger.assemblies.every(a => !a.sources.some(s => s.locator === queuedInput!.locator)));
-    return { target, first, nextRecord: queued === 'writer' ? targetMemory(probe).recordId : null, readback: reader.result.source, snapshotSource, independent, otherText };
+    let interrupted: SourceAck | null = null;
+    if (!queued) {
+      const run = new AgentRun(probe.store, probe.activity, { binding: probe.binding, source: probe.archive, files }, route, budget);
+      run.receive(randomUUID(), 'Read the saved report.');
+      const request = run.nextModel()!, attempt = run.startModel(request, request.payload);
+      assert.ok(run.maySend(attempt.attemptId, request.payload)); probe.transport.send(request.payload, attempt);
+      const call = { id: 'read-interrupted', name: 'file.read', arguments: { path } };
+      run.finishModel(attempt.attemptId, { text: '', calls: [call], stop: 'tools' });
+      const context = run.fileContext(call.id), host = createFileToolHost(async () => 'unavailable');
+      const opened = await host.prepareFile!(context.call, context.capability, run.signal);
+      try {
+        run.presentFile(call.id, opened.target); assert.ok(run.startTool(call.id));
+        const receipt = await opened.execute(), append = probe.archive.append.bind(probe.archive);
+        probe.archive.append = (...args) => { append(...args); throw new Error('interrupted-after-durable-append'); };
+        try { assert.throws(() => run.finishFile(call.id, receipt), /interrupted-after-durable-append/); }
+        finally { probe.archive.append = append; }
+        interrupted = probe.archive.lookup(sourceEventId('tool-result', run.runId, call.id));
+        assert.ok(interrupted); assert.ok(!run.status().tools[0]!.result);
+      } finally { opened.close(); }
+    }
+    return { target, first, nextRecord: queued === 'writer' ? targetMemory(probe).recordId : null, interrupted, readback: reader.result.source, snapshotSource, independent, otherText };
   } finally { probe.close(); }
 }
 
@@ -566,7 +588,7 @@ function seedGuidance(root: string, manualRoot?: string) {
   } finally { probe.close(); }
 }
 
-const seeds = { runs: seedRuns, resume: seedResume, 'unpaired-resume': (root: string) => seedResume(root, false, 'structured'), 'shared-resume': (root: string) => seedResume(root, false, 'shared-text'), 'nested-resume': (root: string) => seedResume(root, false, 'nested-text'), 'legacy-resume': (root: string) => seedResume(root, true), 'interrupted-reply': seedInterruptedReply,
+const seeds = { runs: seedRuns, resume: seedResume, 'unpaired-resume': (root: string) => seedResume(root, false, 'structured'), 'shared-resume': (root: string) => seedResume(root, false, 'shared-text'), 'old-resume': (root: string) => seedResume(root, false, 'old-command'), 'nested-resume': (root: string) => seedResume(root, false, 'nested-text'), 'legacy-resume': (root: string) => seedResume(root, true), 'interrupted-reply': seedInterruptedReply,
   'retained-grant': (root: string) => seedInterruptedReply(root, true), 'proposal-search': seedProposalSearch, 'file-readback': seedFileReadback, catalog: seedCatalog, 'catalog-interrupted': (root: string, project: string) => seedCatalog(root, project, 'open'),
   'catalog-terminated': (root: string, project: string) => seedCatalog(root, project, 'terminated'),
   'catalog-before-write': (root: string, project: string) => seedCatalog(root, project, 'before-write'),
@@ -866,7 +888,7 @@ if (process.argv[2] === 'capture-queued') {
     } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
   });
 
-  for (const kind of ['resume', 'legacy-resume', 'unpaired-resume', 'shared-resume', 'nested-resume'] as const) test(`purge resolves only bound command and input archives: ${kind}`, async () => {
+  for (const kind of ['resume', 'legacy-resume', 'unpaired-resume', 'shared-resume', 'nested-resume', 'old-resume'] as const) test(`purge resolves only bound command and input archives: ${kind}`, async () => {
     const sandbox = createSandbox();
     try {
       const { command, target, parent } = seed(sandbox.root, kind);
@@ -994,7 +1016,7 @@ if (process.argv[2] === 'capture-queued') {
   for (const kind of ['file-readback', 'retained-read'] as const) test(`purge of a controlled report includes its later authorized file.read result: ${kind}`, { skip: process.platform !== 'win32' }, async () => {
     const sandbox = createSandbox(), projectRoot = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-inventory-')));
     try {
-      const { target, first, readback, snapshotSource, independent, otherText } = seed(sandbox.root, kind, projectRoot);
+      const { target, first, readback, snapshotSource, independent, otherText, interrupted } = seed(sandbox.root, kind, projectRoot);
       if (first) await approvedPurge(sandbox.root, first.recordId, manifest => {
         assert.ok(!manifest.carriers.some(c => c.entries.some(e => e.id === readback.eventId || e.id === snapshotSource.eventId)));
       });
@@ -1002,7 +1024,7 @@ if (process.argv[2] === 'capture-queued') {
       await approvedPurge(sandbox.root, target.recordId, manifest => {
         assert.deepEqual(manifest.carriers.filter(c => c.role === 'project-output').map(c => c.file.path), [removed]);
         const entries = manifest.carriers.filter(c => c.role === 'source').flatMap(c => c.entries);
-        for (const ack of [readback, snapshotSource]) assert.ok(entries.some(e => e.id === ack.eventId && e.hash === ack.hash), ack.locator);
+        for (const ack of [...(interrupted ? [interrupted] : []), readback, snapshotSource]) assert.ok(entries.some(e => e.id === ack.eventId && e.hash === ack.hash), ack.locator);
         assert.equal(entries.some(e => e.id === independent.result.source.eventId), false);
       });
       const probe = openProbe(sandbox, budget, undefined, undefined, undefined, true);
@@ -1010,7 +1032,7 @@ if (process.argv[2] === 'capture-queued') {
         probe.store.auditStore(probe.activity);
         assert.throws(() => probe.store.readMemory(probe.activity, target.recordId));
         assert.equal(existsSync(removed), false);
-        for (const ack of [readback, snapshotSource]) assert.equal(probe.archive.lookup(ack.eventId), null);
+        for (const ack of [...(interrupted ? [interrupted] : []), readback, snapshotSource]) assert.equal(probe.archive.lookup(ack.eventId), null);
         assert.equal(readFileSync(retained, 'utf8'), otherText);
         assert.deepEqual(fileIdentity(retained), independent.result.file!.identity);
         const archived = JSON.parse(probe.archive.read(independent.result.source).text);

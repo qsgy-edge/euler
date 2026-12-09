@@ -3,7 +3,7 @@ import { lstatSync, mkdtempSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { AgentRun, GuidanceSession, check, fileIdentity, sameFile, sha256, sourceEventId } from '@euler/core';
+import { AgentRun, GuidanceSession, check, parseResumeCommand, fileIdentity, sameFile, sha256, sourceEventId } from '@euler/core';
 import type { Binding, FileCapability, FileDecision, MemoryDiscoveryApproval } from '@euler/core';
 import { createFileToolHost } from './file-tools.ts';
 import filesFixture from '../../../fixtures/controlled-files.json' with { type: 'json' };
@@ -279,11 +279,10 @@ export async function runInteractiveSession(sandbox: Sandbox, options: { binding
         check(configured && route, 'explicit-route-model-auth-budget-required');
         check(await corrections.deliver() && owner.deliver(), 'operation-presentation-recovery-required');
         check(live?.epoch === inputEpoch, 'input-cancelled');
-        const resume = line.startsWith('/resume ') ? JSON.parse(line.slice(8)) as { relatedRunId: string; acceptDuplicateRisk: boolean; input: string } : null;
+        const resume = line.startsWith('/resume ') ? parseResumeCommand(line.slice(8)) : null;
         const eventId = randomUUID();
         if (resume) {
-          check(!pumping && Object.keys(resume).sort().join(',') === 'acceptDuplicateRisk,input,relatedRunId'
-            && typeof resume.input === 'string' && typeof resume.acceptDuplicateRisk === 'boolean', 'invalid-session-resume');
+          check(!pumping, 'invalid-session-resume');
           probe.archive.append(sourceEventId('resume-command', eventId), line);
           probe.store.requestStatus(probe.activity, resume.relatedRunId);
           await capture.close(); await historian?.close();

@@ -964,6 +964,25 @@ export class ProbeStore {
     const store: ProbeStore = new ProbeStore(resources, storeId, binding, false, ref => read(store.sessionSource(ref.binding), ref), appId, undefined, restoreOnly);
     const coordinator = randomUUID();
     try {
+      // A legacy store cannot be opened by the ordinary maintenance entry point.
+      // Resume only an already approved cleanup for this exact backup under its old fence.
+      if (store.#db.prepare('PRAGMA user_version').get()!.user_version === 34) {
+        const approvals = store.#db.prepare('SELECT * FROM store_restores WHERE cleanup IS NOT NULL').all();
+        if (approvals.length) {
+          const pending = approvals[0]!;
+          check(approvals.length === 1 && pending.snapshot_id === snapshotId && pending.original_deleted === 0
+            && (pending.state === 'preparing' || pending.state === 'complete') && store.fence().state !== 'open', 'snapshot-cleanup-in-progress');
+          store.#selectedRecoverySnapshot(snapshotId);
+          store.beginMaintenance(coordinator);
+          check(store.acquireMaintenance(coordinator).acquired, 'maintenance-residuals-or-participants');
+          const manifest = store.recoveryCleanupManifest(coordinator, String(pending.operation_id));
+          const plan = pending.state === 'preparing' ? store.#readRecoveryPreparation(pending) : store.#readRecoveryPlan(pending);
+          check(manifest.recoveryId === plan.operationId && manifest.snapshotId === snapshotId
+            && JSON.stringify(manifest.directory) === JSON.stringify(plan.original)
+            && plan.original.path === join(resources.root.path, 'recovery-' + plan.operationId), 'snapshot-cleanup-evidence-gap');
+          store.discardRecoveryOriginal(coordinator, manifest);
+        }
+      }
       store.beginSnapshotRecovery(coordinator, snapshotId);
       check(store.acquireMaintenance(coordinator).acquired, 'maintenance-residuals-or-participants');
       return await store.restoreSnapshot(coordinator, snapshotId);
@@ -8425,13 +8444,13 @@ export class ProbeStore {
       registered.push({ ...JSON.parse(String(row.binding_json)), runId: null, callId: String(row.publication_id), ruleHash: String(row.rule_hash),
         memoryRefs: JSON.parse(String(row.memory_refs)), responsibility: 'host-project-resource', started: true, state: 'recorded' });
     }
-    const restoredPaths = new Set<string>();
+    const restoredFiles = new Set<string>();
     for (const row of this.#db.prepare("SELECT * FROM store_restores WHERE state IN ('prepared','complete') ORDER BY rowid DESC").all()) {
       const plan = this.#readRecoveryPlan(row);
-      for (const item of plan.snapshot.files) restoredPaths.add(item.source.path);
+      for (const { source } of plan.snapshot.files) restoredFiles.add(source.identity.dev + ':' + source.identity.ino);
       for (const file of plan.controlledFiles) {
         // A displaced rule belongs to the recovery original, never to the current file.
-        if (file.ruleHash && restoredPaths.has(file.path)) continue;
+        if (file.ruleHash && file.identity && restoredFiles.has(file.identity.dev + ':' + file.identity.ino)) continue;
         if (!registered.some(current => current.runId === file.runId && current.callId === file.callId)) registered.push(file);
       }
     }
