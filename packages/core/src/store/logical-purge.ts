@@ -490,7 +490,8 @@ function resumeCommandCopies(rows: Map<string, Row[]>, carriers: PurgeCarrier[])
 // A file receipt names a physical file, not a version. Match the read to a
 // completed registered write before its admission, and verify the delivered bytes.
 function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence: ArchiveEvidence,
-  snapshots: Map<SQLInputValue, { source: SourceAck; snapshot: InstructionSnapshot }>) {
+  snapshots: Map<SQLInputValue, { source: SourceAck; snapshot: InstructionSnapshot }>, assemblyIds: Map<Row, SQLInputValue>,
+  retainedCards: RetainedPresentation[]) {
   const reads: { writers: ControlledFile[]; source: SourceAck | undefined; runId: string; verified: boolean }[] = [];
   const files = carriers.filter(c => c.role === 'project-output').map(carrier => ({ carrier,
     writers: carrier.entries.map(e => e.value as ControlledFile).filter(w => typeof w.runId === 'string') }));
@@ -531,11 +532,10 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
     if (event.kind === 'file-prepared') livePreparations.add(JSON.stringify([row.run_id, event.admission.callId]));
   }
   for (const row of events) {
-    if (typeof row.payload !== 'string') continue;
-    const payload = JSON.parse(row.payload), order = Number(row._rowid), runId = String(row.run_id);
+    const order = Number(row._rowid), runId = String(row.run_id);
     if (row.kind === 'context/assembly@v1') {
-      const frozen = snapshots.get(payload.assemblyId);
-      if (!frozen || payload.runId !== runId) continue;
+      const frozen = snapshots.get(assemblyIds.get(row)!);
+      if (!frozen) continue;
       for (const block of frozen.snapshot.guidance) for (const { carrier, writers } of files) {
         if (carrier.file.path !== block.locator && !writers.some(w => w.path === block.locator)) continue;
         const stamp = block.version.split(':');
@@ -551,8 +551,8 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
       }
       continue;
     }
-    if (row.kind !== 'agent/event@v1') continue;
-    const event = payload.event;
+    if (row.kind !== 'agent/event@v1' || typeof row.payload !== 'string') continue;
+    const event = JSON.parse(row.payload).event;
     if (event.kind === 'response') for (const call of event.calls) {
       const declaration = exactSource(event.source, evidence.sources);
       if (call.name === 'skill.search' && declaration) catalogCalls.set(JSON.stringify([runId, call.callId]), { ...call, runId, declaration });
@@ -620,6 +620,41 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
     const source = archivedPage(call);
     if (source) catalogResult(call.callId, call.runId, source);
   }
+  if (files.length && retainedCards.length) {
+    const orders = new Map(events.map(r => [r.event_id, Number(r._rowid)]));
+    const opened = new Map(events.filter(r => r.kind === 'run-authorized').map(r => [r.run_id, Number(r._rowid)]));
+    const toolEntries = new Map(carriers.flatMap(c => c.role !== 'source' ? [] : c.entries
+      .filter(e => e.source && (e.value as { role: string }).role === 'tool').map(e => [e.source!.locator, e] as const)));
+    for (const { runId, lastEvent, copy, source } of retainedCards) {
+      for (const kind of ['tool-result', 'file-reconciliation']) {
+        const id = sourceEventId(kind, runId, copy.callId);
+        const ack = evidence.sources.get(id)?.find(ref => sameBinding(ref.binding, source.binding)), entry = ack && toolEntries.get(ack.locator);
+        if (!entry?.content || !entry.source) continue;
+        const envelope = JSON.parse(entry.content);
+        const receipt = kind === 'file-reconciliation' ? envelope : envelope.callId === copy.callId && envelope.outcome === 'success'
+          && typeof envelope.modelResult === 'string' && envelope.modelResult.startsWith('{"identity":') ? JSON.parse(envelope.modelResult) : null;
+        if (typeof receipt?.text !== 'string' || !receipt.identity) continue;
+        for (const { carrier, writers } of files) {
+          if (receipt.identity.dev !== carrier.file.identity.dev || receipt.identity.ino !== carrier.file.identity.ino) continue;
+          const possible = writers.filter(writer => {
+            const start = orders.get(writer.writeProof?.startedEventId ?? '');
+            return start === undefined || start <= lastEvent;
+          });
+          if (!possible.length) continue;
+          const writer = possible[0]!, proof = writer.writeProof;
+          const completed = orders.get(proof?.completedEventId ?? '');
+          // The retained card and result identify the reader. Only an already completed, unique
+          // write matching that physical target and the delivered bytes can establish its origin.
+          const verified = possible.length === 1 && proof !== undefined && copy.existingIdentity !== null
+            && completed !== undefined && completed < (opened.get(runId) ?? 0)
+            && writer.ownerId === source.binding.ownerId && writer.projectId === source.binding.projectId
+            && writer.path === copy.path && copy.existingIdentity.dev === receipt.identity.dev && copy.existingIdentity.ino === receipt.identity.ino
+            && receipt.byteLength === Buffer.byteLength(receipt.text) && proof.bytes === receipt.byteLength && proof.hash === sha256(receipt.text);
+          reads.push({ writers: possible, source: entry.source, runId, verified });
+        }
+      }
+    }
+  }
   return reads;
 }
 
@@ -662,10 +697,23 @@ function targetWriter(writer: ControlledFile, calls: Set<string>, grantRuns: Set
 }
 
 type RetainedPresentation = { runId: string; lastEvent: number; copy: FilePresentation; source: SourceAck };
+function assemblyEventIds(rows: Map<string, Row[]>): Map<Row, SQLInputValue> {
+  const groups = new Map<SQLInputValue, Row[]>(), result = new Map<Row, SQLInputValue>();
+  for (const row of rows.get('request_assemblies')!) {
+    const group = groups.get(row.run_id!) ?? [];
+    group.push(row); groups.set(row.run_id!, group);
+  }
+  for (const row of rows.get('request_events')!) if (row.kind === 'context/assembly@v1') {
+    const assembly = groups.get(row.run_id!)?.shift();
+    check(assembly && (typeof row.payload !== 'string' || JSON.parse(row.payload).assemblyId === assembly.assembly_id), 'purge-guidance-evidence-gap');
+    result.set(row, assembly.assembly_id!);
+  }
+  return result;
+}
 function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected: Map<string, Row[]>,
   assembliesByDigest: Map<string, Row[]>, evidence: ArchiveEvidence, ruleLines: ReadonlyMap<string, string>,
   guidance: Map<Row, { source: SourceAck; snapshot: InstructionSnapshot }>, fileReads: ReturnType<typeof fileReadDependencies>,
-  interruptedReplies: ReadonlyMap<string, SQLInputValue>, resumePairs: ReadonlyMap<string, string>, retainedCards: RetainedPresentation[]) {
+  interruptedReplies: ReadonlyMap<string, SQLInputValue>, resumePairs: ReadonlyMap<string, string>, retainedCards: RetainedPresentation[], assemblyIds: Map<Row, SQLInputValue>) {
   const revisions = rows.get('memory_revisions')!;
   const locators = new Set<string>(), recordIds = new Set<SQLInputValue>([recordId]);
   const attempts = new Map(rows.get('request_attempts')!.map(row => [row.attempt_id, row]));
@@ -684,16 +732,11 @@ function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected:
   const eventsById = new Map(events.map(row => [row.event_id, row]));
   const lastSnapshot = new Map<SQLInputValue, number>(), snapshotOrder = new Map<SQLInputValue, { earliest: number | undefined; frozen: number }>();
   const ruleStart = new Map<string, number>(), ruleEnd = new Map<string, number>();
-  const redactedAssemblies = new Map<SQLInputValue, Row[]>();
-  for (const row of rows.get('request_assemblies')!) if (runs.get(row.run_id)?.redacted) {
-    const assemblies = redactedAssemblies.get(row.run_id!) ?? [];
-    assemblies.push(row); redactedAssemblies.set(row.run_id!, assemblies);
-  }
   for (const row of events) {
     const order = Number(row._rowid);
     if (row.kind === 'run-authorized') lastSnapshot.set(row.run_id!, order);
     if (row.kind === 'context/assembly@v1') {
-      const assemblyId = typeof row.payload === 'string' ? JSON.parse(row.payload).assemblyId : redactedAssemblies.get(row.run_id!)?.shift()?.assembly_id;
+      const assemblyId = assemblyIds.get(row)!;
       snapshotOrder.set(assemblyId, { earliest: lastSnapshot.get(row.run_id!), frozen: order });
       lastSnapshot.set(row.run_id!, order);
     }
@@ -1079,8 +1122,10 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     }
   }
   const resume = resumeCommandCopies(rows, carriers);
+  const assemblyIds = assemblyEventIds(rows);
   const fileReads = fileReadDependencies(rows.get('request_events')!, carriers, evidence,
-    new Map([...guidance].map(([row, frozen]) => [row.assembly_id!, frozen])));
+    new Map([...guidance].map(([row, frozen]) => [row.assembly_id!, frozen])), assemblyIds, retainedCards);
+  for (const read of fileReads) if (read.source) producers.set(read.source.locator, read.runId);
   const sourceShapes = new Map<string, Set<string>>(), shapeByLocator = new Map<string, string>();
   for (const [locator, body] of sourceBodies) {
     const shape = structuredBody(body);
@@ -1133,7 +1178,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     ...entry.content === undefined ? [] : dependencyValues(entry.content, qualifiedSources, evidence).map(value => sha256(value)),
   ]));
   let proof: ReturnType<typeof authorizedSources> | undefined;
-  const ownership = () => proof ??= authorizedSources(recordId, rows, selected, assembliesByDigest, evidence, ruleLines, guidance, fileReads, interruptedReplies, resume.pairs, retainedCards);
+  const ownership = () => proof ??= authorizedSources(recordId, rows, selected, assembliesByDigest, evidence, ruleLines, guidance, fileReads, interruptedReplies, resume.pairs, retainedCards, assemblyIds);
   let changed = true;
   while (changed) {
     changed = false;
