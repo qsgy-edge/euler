@@ -10,6 +10,7 @@ import { openMaintenanceStore } from '../src/backup.ts';
 import { readPurgeCarriers } from '../src/purge.ts';
 import { sendCommand, startCli } from '../src/process-driver.ts';
 import { createSandbox } from '../src/sandbox.ts';
+import { runBackupCli } from './support/backup-cli.ts';
 import { WindowsFileRoot } from '../src/windows-files.ts';
 
 function worker(sandboxRoot: string, file: string, ...args: string[]) {
@@ -30,6 +31,28 @@ function seed(writers: number, decision: string, sourceCopy: 'text' | 'qualified
   return { sandbox, root, store, coordinator, carriers, fixture,
     close: () => { store.close(); rmSync(sandbox.root, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); } };
 }
+
+test('restoring a snapshot cannot silently omit a later file.read copy when purging its writer', { skip: process.platform !== 'win32' }, async t => {
+  const sandbox = createSandbox(), root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-restored-output-')));
+  t.after(() => { rmSync(sandbox.root, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); });
+  const fileWorker = 'apps/cli/test/support/backup-file-worker.ts';
+  const content = 'Independently rendered synthetic report.';
+  worker(sandbox.root, fileWorker, root, 'approved', content);
+  const { recordId } = worker(sandbox.root, 'apps/cli/test/support/purge-worker.ts', 'project-output', 'qualified');
+  const saved = runBackupCli(sandbox.root, 'backup');
+  assert.equal(saved.status, 0, saved.stderr);
+  const snapshot = saved.events.find(e => e.event === 'backup-result')!.snapshot;
+  const { readback } = worker(sandbox.root, fileWorker, root, 'approved', content, 'later-read');
+  const restored = runBackupCli(sandbox.root, 'restore-snapshot', ['--snapshot', snapshot.id]);
+  assert.equal(restored.status, 0, restored.stderr + restored.stdout);
+  worker(sandbox.root, 'apps/cli/test/support/backup-worker.ts', 'discard-recovery', restored.events.find(e => e.event === 'snapshot-restored')!.receipt.operationId);
+  const purge = runBackupCli(sandbox.root, 'purge', ['--record', recordId]);
+  assert.equal(purge.events.some(e => e.event === 'purge-preview'), false);
+  assert.equal(purge.events.find(e => e.event === 'purge-rejected')?.reason, 'purge-file-read-ownership-unresolved');
+  assert.equal(readFileSync(join(root, 'result.md'), 'utf8'), content);
+  const archive = join(sandbox.root, 'session-' + readback.binding.sessionId + '.jsonl');
+  assert.ok(readFileSync(archive, 'utf8').includes(readback.eventId));
+});
 
 function setup(writers = 1, decision = 'approved', paths: string[] = []) {
   const f = seed(writers, decision, 'qualified', [], true, paths);

@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { AgentRun, DEFAULT_BUDGET, fileIdentity } from '@euler/core';
 import type { FileCapability } from '@euler/core';
-import { openSandbox, bindingOf } from '../../src/sandbox.ts';
+import { openSandbox, bindingOf, createSandboxSession } from '../../src/sandbox.ts';
 import { backupSandbox } from '../../src/backup.ts';
 import { openProbe } from '../../src/probe.ts';
 import { createFileToolHost } from '../../src/file-tools.ts';
@@ -13,12 +13,14 @@ import { pumpAgent } from '../../src/agent-pump.ts';
 const [sandboxPath, root, decision = 'approved', content = 'EULER-T20 controlled project output', mode, fileName = 'result.md'] = process.argv.slice(2);
 const sandbox = openSandbox(sandboxPath!);
 const budget = { ...DEFAULT_BUDGET, contextLimit: 32000, maxTotalTokens: 128000, maxToolCalls: 8, maxModelAttempts: 3, toolTimeoutMs: 2000, wallClockMs: 30000 };
-const probe = openProbe(sandbox,budget);
+const binding = mode === 'later-read' ? { ...bindingOf(sandbox), sessionId: randomUUID(), branchId: randomUUID() } : bindingOf(sandbox);
+if (mode === 'later-read') createSandboxSession(sandbox, binding);
+const probe = openProbe(sandbox, budget, undefined, binding);
 try {
   const grantText = 'Owner binds this disposable test project for a controlled file write.';
   const source = mode === 'reuse-grant' ? probe.archive.events().find(e => e.role === 'user' && e.text === grantText)!.ack
     : probe.archive.append(randomUUID(), grantText, 'user');
-  const files: FileCapability = { schema: 'file-capability@1', grantId: randomUUID(), binding: bindingOf(sandbox),
+  const files: FileCapability = { schema: 'file-capability@1', grantId: randomUUID(), binding,
     root: { path: root!, identity: fileIdentity(root!) }, source };
   let discoveryGrantId: string | undefined;
   if (mode === 'granted-read') {
@@ -28,8 +30,8 @@ try {
       intentId: intent.intentId, goalEventId: source.eventId, projectIds, targets: {}, maxResults: 8, maxBytes: 131072 }));
     discoveryGrantId = probe.store.authorizeMemoryDiscovery(probe.activity, consent, projectIds, 8).grantId;
   }
-  const read = mode === 'read' || mode === 'granted-read';
-  const run = new AgentRun(probe.store,probe.activity,{ binding: bindingOf(sandbox),source: probe.archive,files, ...(discoveryGrantId ? { discoveryGrantId } : {}) },
+  const read = mode === 'read' || mode === 'granted-read' || mode === 'later-read';
+  const run = new AgentRun(probe.store,probe.activity,{ binding,source: probe.archive,files, ...(discoveryGrantId ? { discoveryGrantId } : {}) },
     { provider: 'fake',model: 'test',route: 'fixture',authNamespace: 'none' },budget);
   run.receive(sandbox.fixture.eventId,sandbox.fixture.text);
   let count = 0;

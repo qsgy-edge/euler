@@ -1491,6 +1491,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
   }
   const writes = db.prepare('SELECT rowid AS _rowid,* FROM controlled_file_writes').all();
   const { writtenCalls, fileGrantRuns, locators } = ownership();
+  const affectedFileVersions = new Set<string>();
   for (const [ci, carrier] of carriers.entries()) if (carrier.role === 'project-output') {
     const ordinary = carrier.entries.map((entry, ei) => ({ writer: entry.value as ControlledFile, ei, entry })).filter(v => v.writer.runId);
     if (!ordinary.length) continue;
@@ -1500,6 +1501,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
       const registration = writes.find(r => r.run_id === writer.runId && r.call_id === writer.callId);
       check(registration && writer.writeProof, 'purge-file-writer-registration-required');
       const proof = writer.writeProof;
+      if (affected.has(writer)) affectedFileVersions.add(JSON.stringify([carrier.file.identity.dev, carrier.file.identity.ino, proof.bytes, proof.hash]));
       if (removeFile || affected.has(writer)) {
         // Retire the target's superseded registration without unlinking an independent current version.
         if (removeFile) selectedEntries.add(`${ci}/${ei}`);
@@ -1533,6 +1535,25 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     check(!rowValues.get(row)!.some(value => qualifiedSources.has(value) && removedSources.has(value)
       && !((table === 'request_events' || table === 'request_attempts') && row.attempt_id === value && sessionAttempts.get(value)?.run_id === row.run_id)),
     'purge-unqualified-source-reference');
+  // Restore can retain a source archive without its producing request ledger. Physical
+  // identity and bytes identify a possible copy, not authority to delete that entry.
+  if (affectedFileVersions.size) {
+    const recovered = new Set(db.prepare("SELECT owner_id FROM store_recovered_owners WHERE kind='session'").all().map(r => r.owner_id));
+    for (const carrier of carriers) if (carrier.role === 'source') for (const entry of carrier.entries) {
+      const source = entry.source;
+      if (!source || !recovered.has(source.binding.sessionId) || producers.has(source.locator) || locators.has(source.locator)
+        || (entry.value as { role: string }).role !== 'tool' || !entry.content?.startsWith('{')) continue;
+      let receipt;
+      try {
+        receipt = JSON.parse(entry.content);
+        if (receipt?.outcome === 'success' && typeof receipt.callId === 'string' && typeof receipt.modelResult === 'string')
+          receipt = JSON.parse(receipt.modelResult);
+      } catch { continue; } // Tool output can contain arbitrary non-JSON text.
+      if (typeof receipt?.text !== 'string' || !receipt.identity || receipt.byteLength !== Buffer.byteLength(receipt.text)) continue;
+      const version = JSON.stringify([receipt.identity.dev, receipt.identity.ino, receipt.byteLength, sha256(receipt.text)]);
+      check(!affectedFileVersions.has(version), 'purge-file-read-ownership-unresolved');
+    }
+  }
   for (const [ci, carrier] of carriers.entries()) for (const [ei] of carrier.entries.entries()) if (!selectedEntries.has(`${ci}/${ei}`))
     check(!entryValues[ci]![ei]!.some(value => qualifiedSources.has(value) && removedSources.has(value)), 'purge-unqualified-source-reference');
   for (const table of PURGE_DATABASE_INVENTORY.backup) {
