@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -115,7 +115,7 @@ function seedCandidateReference(root: string, kind: 'payload' | 'assembly' | 'pa
   } finally { a.close(); }
 }
 
-function seedResume(root: string, legacy = false, unpaired: false | 'structured' | 'shared-text' = false) {
+function seedResume(root: string, legacy = false, unpaired: false | 'structured' | 'shared-text' | 'nested-text' = false) {
   const probe = openProbe(openSandbox(root), budget, undefined, undefined, undefined, true);
   try {
     const host = { binding: probe.binding, source: probe.archive };
@@ -124,8 +124,10 @@ function seedResume(root: string, legacy = false, unpaired: false | 'structured'
     const recovery = { relatedRunId: parent.runId, acceptDuplicateRisk: false };
     if (unpaired) {
       const target = targetMemory(probe);
-      const input = unpaired === 'shared-text' ? probe.archive.read(target.source).text
-        : JSON.stringify({ recordId: target.recordId, revisionId: target.revisionId, content: target.content });
+      let input: string;
+      if (unpaired === 'shared-text') input = probe.archive.read(target.source).text;
+      else if (unpaired === 'nested-text') input = JSON.stringify({ notes: [{ message: target.content }] });
+      else input = JSON.stringify({ recordId: target.recordId, revisionId: target.revisionId, content: target.content });
       if (unpaired === 'shared-text') probe.archive.append(randomUUID(), input);
       const command = probe.archive.append(sourceEventId('resume-command', randomUUID()), '/resume ' + JSON.stringify({ ...recovery, relatedRunId: randomUUID(), input }));
       return { command, target, parent: probe.store.requestStatus(probe.activity, parent.runId) };
@@ -411,23 +413,26 @@ async function seedFileReadback(root: string, projectRoot: string, queued = fals
   } finally { probe.close(); }
 }
 
-async function seedCatalog(root: string, projectRoot: string, interruption: false | 'open' | 'terminated' = false) {
+async function seedCatalog(root: string, projectRoot: string, interruption: false | 'open' | 'terminated' | 'before-write' = false) {
   const probe = openProbe(openSandbox(root), budget, undefined, undefined, undefined, true);
   try {
     const projectId = requireProject(probe.binding), bound = { path: projectRoot, identity: fileIdentity(projectRoot) };
     const files: FileCapability = { schema: 'file-capability@1', grantId: randomUUID(), binding: probe.binding, root: bound,
       source: probe.archive.append(randomUUID(), 'Use the approved skills directory.', 'user') };
-    const writer = new AgentRun(probe.store, probe.activity, { binding: probe.binding, source: probe.archive, files }, route, budget);
     const path = join('.agents', 'skills', 'cobalt', 'SKILL.md'), description = 'Independent cobalt inventory requirements.';
     mkdirSync(join(projectRoot, '.agents', 'skills', 'cobalt'), { recursive: true });
-    writer.receive(randomUUID(), 'Save the cobalt skill.');
     const content = `---\nname: cobalt\ndescription: ${description}\n---\nReview the inventory.\n`;
-    let turn = 0;
-    const written = await pumpAgent(writer, { ...createFileToolHost(async () => 'approved'), async *stream(request, _signal, authorize) {
-      probe.transport.send(request.payload, authorize(request.payload, probe.transport.kind));
-      yield { kind: 'complete', reply: turn++ ? reply : { text: '', calls: [{ id: 'write-cobalt', name: 'file.write', arguments: { path, content } }], stop: 'tools' } };
-    }, async execute() { throw new Error('unexpected-non-file-tool'); } });
-    assert.equal(written.tools[0]?.result?.outcome, 'success');
+    const writeSkill = () => {
+      const writer = new AgentRun(probe.store, probe.activity, { binding: probe.binding, source: probe.archive, files }, route, budget);
+      writer.receive(randomUUID(), 'Save the cobalt skill.');
+      let turn = 0;
+      return pumpAgent(writer, { ...createFileToolHost(async () => 'approved'), async *stream(request, _signal, authorize) {
+        probe.transport.send(request.payload, authorize(request.payload, probe.transport.kind));
+        yield { kind: 'complete', reply: turn++ ? reply : { text: '', calls: [{ id: 'write-cobalt', name: 'file.write', arguments: { path, content } }], stop: 'tools' } };
+      }, async execute() { throw new Error('unexpected-non-file-tool'); } });
+    };
+    if (interruption === 'before-write') writeFileSync(join(projectRoot, path), content);
+    const priorWrite = interruption === 'before-write' ? null : await writeSkill();
     const guidance = new GuidanceSession(probe.store, probe.activity, probe.archive,
       { dataRoot: probe.activity.root, projects: [{ projectId, root: bound }], sources: [], sharedSkills: null });
     const reader = new AgentRun(probe.store, probe.activity, { binding: probe.binding, source: probe.archive,
@@ -442,11 +447,17 @@ async function seedCatalog(root: string, projectRoot: string, interruption: fals
     const source = interruption ? probe.archive.append(sourceEventId('tool-result', reader.runId, 'search'),
       JSON.stringify({ callId: 'search', outcome: 'success', modelResult: result.modelResult }), 'tool')
       : (reader.finishTool('search', result.modelResult), reader.status().tools[0]!.result!.source);
-    if (interruption === 'terminated') {
+    if (interruption === 'terminated' || interruption === 'before-write') {
       reader.fail();
       assert.equal(reader.status().tools[0]!.result!.outcome, 'unknown');
       assert.notEqual(reader.status().tools[0]!.result!.source.eventId, source.eventId);
     }
+    if (interruption === 'before-write') {
+      new AgentRun(probe.store, probe.activity, { binding: probe.binding, source: probe.archive }, route, budget,
+        { recovery: { relatedRunId: reader.runId, acceptDuplicateRisk: true } }).cancel();
+    }
+    const written = priorWrite ?? await writeSkill();
+    assert.equal(written.tools[0]?.result?.outcome, 'success');
     const target = capture(probe, written.responses[0]!.source, 'Store the reviewed skill.');
     return { target, source, content, path: join(projectRoot, path), ledger: probe.store.requestStatus(probe.activity, reader.runId) };
   } finally { probe.close(); }
@@ -548,9 +559,10 @@ function seedGuidance(root: string, manualRoot?: string) {
   } finally { probe.close(); }
 }
 
-const seeds = { runs: seedRuns, resume: seedResume, 'unpaired-resume': (root: string) => seedResume(root, false, 'structured'), 'shared-resume': (root: string) => seedResume(root, false, 'shared-text'), 'legacy-resume': (root: string) => seedResume(root, true), 'interrupted-reply': seedInterruptedReply,
+const seeds = { runs: seedRuns, resume: seedResume, 'unpaired-resume': (root: string) => seedResume(root, false, 'structured'), 'shared-resume': (root: string) => seedResume(root, false, 'shared-text'), 'nested-resume': (root: string) => seedResume(root, false, 'nested-text'), 'legacy-resume': (root: string) => seedResume(root, true), 'interrupted-reply': seedInterruptedReply,
   'retained-grant': (root: string) => seedInterruptedReply(root, true), 'proposal-search': seedProposalSearch, 'file-readback': seedFileReadback, catalog: seedCatalog, 'catalog-interrupted': (root: string, project: string) => seedCatalog(root, project, 'open'),
   'catalog-terminated': (root: string, project: string) => seedCatalog(root, project, 'terminated'),
+  'catalog-before-write': (root: string, project: string) => seedCatalog(root, project, 'before-write'),
   'unbound-file': (root: string, projectRoot: string) => seedFileReadback(root, projectRoot, true),
   'candidate-reference': seedCandidateReference, 'no-claim': seedNoClaimCapture,
   'source.search': (root: string) => seedForegroundRetrieval(root, 'source.search'),
@@ -562,7 +574,8 @@ const seeds = { runs: seedRuns, resume: seedResume, 'unpaired-resume': (root: st
   'active-reference': (root: string) => seedPolicyReference(root, false),
   'historical-reference': (root: string) => seedPolicyReference(root, true) };
 
-function seed<K extends keyof typeof seeds>(root: string, kind: K, ...args: K extends 'file-readback' | 'unbound-file' | 'catalog' | 'catalog-interrupted' | 'catalog-terminated' ? [string] : []): Awaited<ReturnType<(typeof seeds)[K]>> {
+type ProjectSeed = 'file-readback' | 'unbound-file' | 'catalog' | 'catalog-interrupted' | 'catalog-terminated' | 'catalog-before-write';
+function seed<K extends keyof typeof seeds>(root: string, kind: K, ...args: K extends ProjectSeed ? [string] : []): Awaited<ReturnType<(typeof seeds)[K]>> {
   const result = spawnSync(process.execPath, [fileURLToPath(import.meta.url), 'seed', root, kind, ...args],
     { encoding: 'utf8', windowsHide: true, timeout: 30000 });
   assert.equal(result.status, 0, result.stdout + result.stderr);
@@ -609,8 +622,8 @@ if (process.argv[2] === 'capture-queued') {
 } else if (process.argv[2] === 'seed') {
   const root = process.argv[3]!, kind = process.argv[4];
   assert.ok(kind && Object.hasOwn(seeds, kind));
-  console.log(JSON.stringify(kind === 'file-readback' || kind === 'unbound-file' || kind === 'catalog' || kind === 'catalog-interrupted' || kind === 'catalog-terminated' ? await seeds[kind](root, process.argv[5]!)
-    : kind === 'guidance' ? seedGuidance(root, process.argv[5]) : seeds[kind as Exclude<keyof typeof seeds, 'file-readback' | 'unbound-file' | 'catalog' | 'catalog-interrupted' | 'catalog-terminated'>](root)));
+  console.log(JSON.stringify(kind === 'file-readback' || kind === 'unbound-file' || kind === 'catalog' || kind === 'catalog-interrupted' || kind === 'catalog-terminated' || kind === 'catalog-before-write' ? await seeds[kind](root, process.argv[5]!)
+    : kind === 'guidance' ? seedGuidance(root, process.argv[5]) : seeds[kind as Exclude<keyof typeof seeds, ProjectSeed>](root)));
 } else {
   test('purging historical policy A preserves both the independent identical reply and the assembly-only request', async () => {
     const sandbox = createSessionSandbox(randomUUID(), randomUUID());
@@ -844,7 +857,7 @@ if (process.argv[2] === 'capture-queued') {
     } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
   });
 
-  for (const kind of ['resume', 'legacy-resume', 'unpaired-resume', 'shared-resume'] as const) test(`purge resolves only bound command and input archives: ${kind}`, async () => {
+  for (const kind of ['resume', 'legacy-resume', 'unpaired-resume', 'shared-resume', 'nested-resume'] as const) test(`purge resolves only bound command and input archives: ${kind}`, async () => {
     const sandbox = createSandbox();
     try {
       const { command, target, parent } = seed(sandbox.root, kind);
@@ -953,6 +966,19 @@ if (process.argv[2] === 'capture-queued') {
         assert.deepEqual(probe.store.requestStatus(probe.activity, ledger.run.runId), ledger);
         assert.deepEqual(probe.store.readMemory(probe.activity, target.recordId), target);
       } finally { probe.close(); }
+    } finally { rmSync(sandbox.root, { recursive: true, force: true }); rmSync(projectRoot, { recursive: true, force: true }); }
+  });
+
+  test('an interrupted catalog page settled before a controlled write retains its independent entry', { skip: process.platform !== 'win32' }, async () => {
+    const sandbox = createSandbox(), projectRoot = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-catalog-')));
+    try {
+      const { target, source, path } = seed(sandbox.root, 'catalog-before-write', projectRoot);
+      await approvedPurge(sandbox.root, target.recordId, manifest => {
+        assert.ok(manifest.carriers.some(c => c.role === 'project-output' && c.file.path === path));
+        assert.ok(!manifest.carriers.some(c => c.entries.some(e => e.id === source.eventId)));
+      });
+      const probe = openProbe(sandbox, budget, undefined, source.binding, undefined, true);
+      try { assert.deepEqual(probe.archive.lookup(source.eventId), source); } finally { probe.close(); }
     } finally { rmSync(sandbox.root, { recursive: true, force: true }); rmSync(projectRoot, { recursive: true, force: true }); }
   });
 

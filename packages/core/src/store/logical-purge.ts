@@ -494,8 +494,20 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
   const reads: { writers: ControlledFile[]; source: SourceAck | undefined; runId: string; verified: boolean }[] = [];
   const files = carriers.filter(c => c.role === 'project-output').map(carrier => ({ carrier,
     writers: carrier.entries.map(e => e.value as ControlledFile).filter(w => typeof w.runId === 'string') }));
-  const catalogCalls = new Map<string, { callId: string; runId: string; argumentsHash: string; declaration: SourceAck }>();
+  type CatalogCall = { callId: string; runId: string; argumentsHash: string; declaration: SourceAck };
+  const catalogCalls = new Map<string, CatalogCall>();
   const settledCatalogs = new Set<string>();
+  const archivedPage = (call: CatalogCall, before?: SourceAck) => {
+    const id = sourceEventId('tool-result', call.runId, call.callId);
+    for (const carrier of carriers) if (carrier.role === 'source') {
+      const end = before ? carrier.entries.findIndex(e => e.source?.locator === before.locator) : carrier.entries.length;
+      for (let i = 0; i < end; i++) {
+        const entry = carrier.entries[i]!;
+        if (entry.id === id && entry.source && sameBinding(entry.source.binding, call.declaration.binding)
+          && (entry.value as { role: string }).role === 'tool') return entry.source;
+      }
+    }
+  };
   const catalogResult = (callId: string, runId: string, ack: SourceAck) => {
     const raw = evidence.bodies.get(ack.locator);
     check(raw, 'purge-source-evidence-gap');
@@ -547,8 +559,14 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
     }
     if (event.kind === 'tool-result') {
       const key = JSON.stringify([runId, event.result.callId]);
-      if (catalogCalls.get(key)?.argumentsHash === event.result.argumentsHash) {
+      const call = catalogCalls.get(key);
+      if (call && call.argumentsHash === event.result.argumentsHash) {
         if (event.result.source.eventId === sourceEventId('tool-result', runId, event.result.callId)) settledCatalogs.add(key);
+        else {
+          const termination = exactSource(event.result.source, evidence.sources);
+          const prior = termination && archivedPage(call, termination);
+          if (prior) { catalogResult(call.callId, runId, prior); settledCatalogs.add(key); }
+        }
         if (event.result.outcome === 'success') {
           const ack = exactSource(event.result.source, evidence.sources);
           check(ack, 'purge-source-evidence-gap');
@@ -598,11 +616,8 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
   // The archive append precedes the tool-result ledger event. Inspect only the result address
   // reserved by this declaration, in its own session and role, never an arbitrary matching page.
   for (const [key, call] of catalogCalls) if (!settledCatalogs.has(key)) {
-    const id = sourceEventId('tool-result', call.runId, call.callId);
-    for (const carrier of carriers) if (carrier.role === 'source') for (const entry of carrier.entries) {
-      if (entry.id === id && entry.source && sameBinding(entry.source.binding, call.declaration.binding)
-        && (entry.value as { role: string }).role === 'tool') catalogResult(call.callId, call.runId, entry.source);
-    }
+    const source = archivedPage(call);
+    if (source) catalogResult(call.callId, call.runId, source);
   }
   return reads;
 }
@@ -1245,12 +1260,14 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
   // copy referencing a digest shared by selected and retained sources cannot be
   // assigned to either: stop before approval rather than erase or overlook it.
   const mixedDigests = new Set<string>();
+  const erasedContent = new Set((selected.get('memory_revisions') ?? []).map(row => String(row.content_hash)));
   for (const group of allSources.values()) for (const ack of group) if (selectedLocators.has(ack.locator)) {
+    erasedContent.add(ack.contentHash);
     for (const hash of [ack.hash, ack.contentHash]) if (sharedDigests.has(hash) && !tokens.has(hash)) mixedDigests.add(hash);
   }
   for (const input of resume.unpaired) {
     const refs = copyReferences(input, allSources, evidence, true);
-    check(!refs.literals.some(text => mixedDigests.has(text) || mixedDigests.has(sha256(text)))
+    check(!refs.literals.some(text => erasedContent.has(sha256(text)) || mixedDigests.has(text) || mixedDigests.has(sha256(text)))
       && !tokens.has(sha256(input)) && !dependencyValues(input, qualifiedSources, evidence).some(value => tokens.has(value))
       && !intersects(refs.subtrees, ownedShapes) && !intersects(refs.subtrees, unresolvedShapes)
       && !intersects(refs.payloadRefs, erasedInputDigests) && !intersects(refs.policyRefs, removedPolicyRefs),
