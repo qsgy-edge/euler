@@ -546,12 +546,16 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
   const opened = new Map(events.filter(r => r.kind === 'run-authorized').map(r => [r.run_id, Number(r._rowid)]));
   const previousFreeze = new Map(opened);
   // A later nonoverlapping overwrite supersedes an old version only if complete before the read.
+  const liveCompletions = new Map<string, number>();
+  const writerKey = (w: ControlledFile) => JSON.stringify([w.runId, w.callId]);
+  const startOf = (w: ControlledFile) => toolStarts.get(writerKey(w)) ?? orders.get(w.writeProof?.startedEventId ?? '');
+  const endOf = (w: ControlledFile) => liveCompletions.get(writerKey(w)) ?? orders.get(w.writeProof?.completedEventId ?? '');
   const readWriters = (writers: ControlledFile[], earliest: number, latest: number) => {
-    const begun = writers.filter(w => (orders.get(w.writeProof?.startedEventId ?? '') ?? 0) <= latest);
+    const begun = writers.filter(w => (startOf(w) ?? 0) <= latest);
     return begun.filter(w => {
-      const end = orders.get(w.writeProof?.completedEventId ?? '');
+      const end = endOf(w);
       return end === undefined || !begun.some(other => {
-        const start = orders.get(other.writeProof?.startedEventId ?? ''), finish = orders.get(other.writeProof?.completedEventId ?? '');
+        const start = startOf(other), finish = endOf(other);
         return start !== undefined && finish !== undefined && end < start && start < finish && finish < earliest;
       });
     });
@@ -559,9 +563,12 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
   const livePreparations = new Set<string>();
   const prepared = new Map<string, { admission: FileAdmission; order: number }>();
   const writes = new Map<ControlledFile, { order: number; text: string }>();
-  const writerKey = (w: ControlledFile) => JSON.stringify([w.runId, w.callId]);
   for (const row of events) if (row.kind === 'agent/event@v1' && typeof row.payload === 'string') {
     const event = JSON.parse(row.payload).event;
+    const order = Number(row._rowid);
+    if (event.kind === 'tool-started') toolStarts.set(JSON.stringify([row.run_id, event.callId]), order);
+    if (event.kind === 'tool-result' && event.result.file) liveCompletions.set(JSON.stringify([row.run_id, event.result.callId]), order);
+    if (event.kind === 'file-reconciled' && event.receipt) liveCompletions.set(JSON.stringify([row.run_id, event.callId]), order);
     if (event.kind === 'file-prepared') livePreparations.add(JSON.stringify([row.run_id, event.admission.callId]));
   }
   for (const row of events) {
@@ -578,7 +585,7 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
         const possible = readWriters(writers, earliest, order).filter(writer => !livePreparations.has(writerKey(writer)) || prepared.has(writerKey(writer)));
         if (!possible.length) continue;
         const writer = possible[0]!, start = prepared.get(writerKey(writer))?.admission;
-        const version = writer.writeProof, finished = orders.get(version?.completedEventId ?? '');
+        const version = writer.writeProof, finished = endOf(writer);
         const verified = possible.length === 1 && version?.hash === block.hash && version.bytes === block.byteLength && stamp.length === 5 && stamp[2] === String(block.byteLength)
           && block.byteLength === Buffer.byteLength(block.text) && block.hash === sha256(block.text) && writer.ownerId === block.ownerId
           && block.scope.kind === 'project' && block.scope.id === writer.projectId && (finished !== undefined && finished < earliest || writes.has(writer) && start?.target.identity === null);
@@ -588,7 +595,6 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
     }
     if (row.kind !== 'agent/event@v1' || typeof row.payload !== 'string') continue;
     const event = JSON.parse(row.payload).event;
-    if (event.kind === 'tool-started') toolStarts.set(JSON.stringify([runId, event.callId]), order);
     if (event.kind === 'response') for (const call of event.calls) {
       const declaration = exactSource(event.source, evidence.sources);
       if (call.name === 'skill.search' && declaration) catalogCalls.set(JSON.stringify([runId, call.callId]), { ...call, runId, declaration });
@@ -687,7 +693,7 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
           const possible = readWriters(writers, beforeRead, lastEvent);
           if (!possible.length) continue;
           const writer = possible[0]!, proof = writer.writeProof;
-          const completed = orders.get(proof?.completedEventId ?? '');
+          const completed = endOf(writer);
           const content = fileReceiptContent(receipt.text, receipt.byteLength);
           // The retained card and result identify the reader. Only an already completed, unique
           // write matching that physical target and the delivered bytes can establish its origin.
