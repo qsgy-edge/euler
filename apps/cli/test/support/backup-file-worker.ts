@@ -10,7 +10,7 @@ import { openProbe } from '../../src/probe.ts';
 import { createFileToolHost } from '../../src/file-tools.ts';
 import { pumpAgent } from '../../src/agent-pump.ts';
 
-const [sandboxPath, root, decision = 'approved', content = 'EULER-T20 controlled project output', mode] = process.argv.slice(2);
+const [sandboxPath, root, decision = 'approved', content = 'EULER-T20 controlled project output', mode, fileName = 'result.md'] = process.argv.slice(2);
 const sandbox = openSandbox(sandboxPath!);
 const budget = { ...DEFAULT_BUDGET, contextLimit: 32000, maxTotalTokens: 128000, maxToolCalls: 8, maxModelAttempts: 3, toolTimeoutMs: 2000, wallClockMs: 30000 };
 const probe = openProbe(sandbox,budget);
@@ -36,13 +36,13 @@ try {
     send(request.payload);
     if (mode === 'queued' && count === 1) queued = run.receive(randomUUID(), 'Check a separate delivery later.', 'queue');
     const call = mode === 'read' ? { id: 'read-result', name: 'file.read', arguments: { path: 'result.md' } }
-      : { id: 'project-output', name: 'file.write', arguments: { path: 'result.md', content } };
+      : { id: 'project-output', name: 'file.write', arguments: { path: fileName, content } };
     yield { kind: 'complete',reply: ++count === 1
       ? { text: '',stop: 'tools',calls: [call] }
       : { text: 'Done',stop: 'end',calls: [] } };
   },async execute() { throw new Error('unexpected-non-file-tool'); } });
   assert.equal(result.terminal,'completed');
-  if (decision === 'approved') assert.equal(readFileSync(join(root!,'result.md'),'utf8'),content);
+  if (decision === 'approved') assert.equal(readFileSync(join(root!,fileName),'utf8'),content);
   const queuedRecord = queued && probe.store.captureMemory(probe.activity, queued, 'A separate delivery is pending.',
     { type: 'fact', scope: { kind: 'session', id: probe.binding.sessionId, resolved: false }, appliesTo: [] }).record.recordId;
   console.log(JSON.stringify({ runId: run.runId, snapshotId, queuedRecord, readback: mode === 'read' ? result.tools[0]!.result!.source : undefined, controlledFiles: probe.store.maintenanceStatus().controlledFiles }));

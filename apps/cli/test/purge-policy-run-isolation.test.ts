@@ -611,11 +611,12 @@ function assertPurgeRejected(root: string, recordId: string, reason: string) {
 }
 
 if (process.argv[2] === 'capture-queued') {
-  const [, , , root, sessionId, eventId] = process.argv;
+  const [, , , root, sessionId, eventId, gapRunId] = process.argv;
   const sandbox = openSandbox(root!), primary = openProbe(sandbox, budget, undefined, undefined, undefined, true);
   const binding = primary.store.currentBinding(sessionId!); primary.close();
   const probe = openProbe(sandbox, budget, undefined, binding, undefined, true);
   try {
+    if (gapRunId) probe.store.markRequestRecoveryGap(probe.activity, gapRunId);
     const source = probe.archive.lookup(eventId!)!;
     assert.ok(source); console.log(JSON.stringify({ recordId: capture(probe, source, 'A separate follow-up task.').recordId }));
   } finally { probe.close(); }

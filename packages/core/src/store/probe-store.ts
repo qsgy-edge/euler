@@ -7781,7 +7781,23 @@ export class ProbeStore {
   purgeResources(coordinator: string) {
     return this.#transaction(() => {
       check(this.#assertCoordinator(coordinator).state === 'exclusive', 'maintenance-not-exclusive');
-      return { sources: this.#controlledSourceOwners(), outputs: this.#controlledFiles() };
+      const outputs = new Map<string, { file: BoundFile; registrations: ControlledFile[] }>();
+      for (const registration of this.#controlledFiles()) {
+        if (!registration.started || registration.state === 'no_effect') continue;
+        check(registration.state === 'recorded' && registration.identity, 'purge-project-output-evidence-gap');
+        sameFile(registration.path, registration.identity);
+        const path = realpathSync.native(registration.path);
+        sameFile(path, registration.identity);
+        const group = outputs.get(path);
+        if (group) {
+          const first = group.registrations[0]!;
+          check(group.file.identity.dev === registration.identity.dev && group.file.identity.ino === registration.identity.ino
+            && JSON.stringify(first.root) === JSON.stringify(registration.root)
+            && JSON.stringify(first.parent) === JSON.stringify(registration.parent), 'purge-project-owner-mismatch');
+          group.registrations.push(registration);
+        } else outputs.set(path, { file: { path, identity: registration.identity }, registrations: [registration] });
+      }
+      return { sources: this.#controlledSourceOwners(), outputs: [...outputs.values()] };
     });
   }
 
@@ -7793,14 +7809,14 @@ export class ProbeStore {
       const resources = this.purgeResources(coordinator);
       const paths = [...resources.sources.map(item => item.source.path),
         join(this.#resources.root.path, 'owner-info.jsonl'), join(this.#resources.root.path, 'counting-receiver.jsonl'),
-        ...resources.outputs.filter(file => file.started && file.state !== 'no_effect').map(file => file.path)];
+        ...resources.outputs.map(group => group.file.path)];
       check(new Set(carriers.map(carrier => carrier.file.path)).size === carriers.length
         && JSON.stringify([...new Set(paths)].sort()) === JSON.stringify(carriers.map(carrier => carrier.file.path).sort()), 'purge-carrier-inventory-mismatch');
       const ruleLines = new Map<string, string>(), positions = new Map<string, { offset: number; bytes: number }[]>();
       for (const carrier of carriers) {
         const bytes = snapshotBytes(carrier.file);
         check(bytes.length === carrier.bytes && sha256(bytes) === carrier.hash, 'purge-carrier-stale');
-        const outputs = resources.outputs.filter(output => output.path === carrier.file.path && output.started && output.state !== 'no_effect');
+        const outputs = resources.outputs.find(group => group.file.path === carrier.file.path)?.registrations ?? [];
         check(Boolean(outputs.length) === (carrier.role === 'project-output'), 'purge-project-owner-mismatch');
         if (carrier.role === 'project-output') {
           const remaining = new Set(carrier.entries);
@@ -8004,7 +8020,8 @@ export class ProbeStore {
         carriers: manifest.carriers, backups: manifest.backups, inventory: manifest.inventory.carriers, sources: manifest.inventory.sources };
       const receipt: PurgeReceipt = { schema: 'purge/logical-commit@1', operationId, status: 'logical-commit' };
       const survivingPublications = this.#controlledFiles().filter(f => f.runId === null && f.ruleHash
-        && !plan.manifest.carriers.some(c => c.file.path === f.path && c.entries.some(e => e.id === f.callId)));
+        && !plan.manifest.carriers.some(c => c.role === 'project-output' && c.file.identity.dev === f.identity?.dev
+          && c.file.identity.ino === f.identity?.ino && c.entries.some(e => e.id === f.callId)));
       this.#purging = true;
       try {
         applyLogicalPurge(this.#db, plan);

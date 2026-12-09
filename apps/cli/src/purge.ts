@@ -42,19 +42,14 @@ export function readPurgeCarriers(sandbox: Sandbox, store: ProbeStore, coordinat
         ...role === 'owner-info' ? { content: value.payload } : {} };
     }) });
   }
-  for (const output of resources.outputs.filter(file => file.started && file.state !== 'no_effect')) {
-    check(output.state === 'recorded' && output.identity, 'purge-project-output-evidence-gap');
-    const file = { path: output.path, identity: output.identity };
-    const existing = carriers.find(carrier => carrier.file.path === file.path);
+  for (const { file, registrations } of resources.outputs) {
     const captured = capture(file), content = readFileSync(file.path, 'utf8');
-    // Published lines are independent logical copies, even when their physical file is shared.
-    const entry = output.ruleHash ? { id: output.callId, value: { publicationId: output.callId, ruleHash: output.ruleHash, memoryRefs: output.memoryRefs ?? [] }, hash: output.ruleHash }
-      : { id: output.callId, value: { ...output, content }, hash: captured.hash, content };
-    if (existing) {
-      check(existing.role === 'project-output' && existing.hash === captured.hash
-        && JSON.stringify(existing.output) === JSON.stringify({ root: output.root, parent: output.parent }), 'purge-project-output-evidence-gap');
-      existing.entries.push(entry);
-    } else carriers.push({ role: 'project-output', ...captured, output: { root: output.root, parent: output.parent }, entries: [entry] });
+    const { root, parent } = registrations[0]!;
+    // Published lines remain independent logical copies on the same physical file.
+    const entries = registrations.map(output => output.ruleHash
+      ? { id: output.callId, value: { publicationId: output.callId, ruleHash: output.ruleHash, memoryRefs: output.memoryRefs ?? [] }, hash: output.ruleHash }
+      : { id: output.callId, value: { ...output, content }, hash: captured.hash, content });
+    carriers.push({ role: 'project-output', ...captured, output: { root, parent }, entries });
   }
   return carriers;
 }

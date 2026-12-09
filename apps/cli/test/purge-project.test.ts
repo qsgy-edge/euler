@@ -18,10 +18,10 @@ function worker(sandboxRoot: string, file: string, ...args: string[]) {
   return JSON.parse(child.stdout.trim().split('\n').at(-1)!);
 }
 
-function seed(writers: number, decision: string, sourceCopy: 'text' | 'qualified', contents: string[] = [], sharedGrant = false) {
+function seed(writers: number, decision: string, sourceCopy: 'text' | 'qualified', contents: string[] = [], sharedGrant = false, paths: string[] = []) {
   const sandbox = createSandbox(), root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-purge-output-')));
   for (let i = 0; i < writers; i++) worker(sandbox.root, 'apps/cli/test/support/backup-file-worker.ts', root, decision,
-    contents[i] ?? 'EULER-T20 controlled project output', i && sharedGrant ? 'reuse-grant' : '');
+    contents[i] ?? 'EULER-T20 controlled project output', i && sharedGrant ? 'reuse-grant' : '', paths[i] ?? 'result.md');
   const fixture = worker(sandbox.root, 'apps/cli/test/support/purge-worker.ts', 'project-output', sourceCopy);
   const store = openMaintenanceStore(sandbox), coordinator = randomUUID();
   store.beginMaintenance(coordinator); assert.equal(store.acquireMaintenance(coordinator).acquired, true);
@@ -91,6 +91,18 @@ for (const sequence of [['Cobalt', 'Quartz'], ['Cobalt', 'Quartz', 'Cobalt']]) t
       assert.deepEqual(f.store.maintenanceStatus().controlledFiles.filter(w => w.path === path), independent);
     } finally { f.close(); }
   });
+
+test('case spellings of the same physical output share one current writer', { skip: process.platform !== 'win32' }, () => {
+  const f = seed(3, 'approved', 'qualified', ['Cobalt', 'Quartz', 'Cobalt'], false, ['result.md', 'RESULT.md', 'RESULT.md']);
+  try {
+    const outputs = f.carriers.filter(c => c.role === 'project-output');
+    assert.equal(outputs.length, 1);
+    assert.equal(outputs[0]!.entries.length, 3);
+    const preview = f.store.previewPurge(f.coordinator, f.fixture.recordId, f.carriers);
+    assert.ok(!preview.manifest.carriers.some(c => c.role === 'project-output'));
+    assert.equal(preview.manifest.database.find(t => t.table === 'controlled_file_writes')?.count, 1);
+  } finally { f.close(); }
+});
 
 for (const read of [false, true]) test(`retained success with an erased ledger does not prove ${read ? 'a live readback version' : 'an independent overwrite'}`, { skip: process.platform !== 'win32' }, async t => {
   const sandbox = createSandbox(), root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-retained-file-')));

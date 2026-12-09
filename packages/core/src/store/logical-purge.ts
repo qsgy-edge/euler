@@ -516,7 +516,7 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
     if (archive.outcome !== 'success') return;
     const page = JSON.parse(archive.modelResult);
     for (const entry of page.entries) for (const { carrier, writers } of files) {
-      if (entry.ref.entryLocator !== carrier.file.path) continue;
+      if (entry.ref.entryLocator !== carrier.file.path && !writers.some(w => w.path === entry.ref.entryLocator)) continue;
       const possible = writers.filter(w => w.ownerId === entry.ref.ownerId && w.writeProof?.hash === entry.ref.hash
         && (prepared.has(writerKey(w)) || !livePreparations.has(writerKey(w))));
       if (possible.length) reads.push({ writers: possible, source: ack, runId, verified: false });
@@ -537,7 +537,7 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
       const frozen = snapshots.get(payload.assemblyId);
       if (!frozen || payload.runId !== runId) continue;
       for (const block of frozen.snapshot.guidance) for (const { carrier, writers } of files) {
-        if (carrier.file.path !== block.locator) continue;
+        if (carrier.file.path !== block.locator && !writers.some(w => w.path === block.locator)) continue;
         const stamp = block.version.split(':');
         if (stamp[0] !== carrier.file.identity.dev || stamp[1] !== carrier.file.identity.ino) continue;
         const possible = writers.filter(writer => !livePreparations.has(writerKey(writer))
@@ -590,7 +590,7 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
           const raw = evidence.bodies.get(writer.source.locator);
           const copy = raw && JSON.parse(raw);
           if (copy?.kind === 'file-presentation' && copy.token === start.admission.presentationId && copy.callId === callId
-            && copy.path === carrier.file.path && Buffer.byteLength(copy.content) === receipt.byteLength) writes.set(writer, { order, text: copy.content });
+            && copy.path === writer.path && Buffer.byteLength(copy.content) === receipt.byteLength) writes.set(writer, { order, text: copy.content });
         }
         continue;
       }
@@ -607,7 +607,8 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
         : envelope?.outcome === 'success' && envelope.callId === callId && envelope.modelResult === JSON.stringify(receipt);
       const admission = start?.admission;
       const verified = Boolean(candidates.length === 1 && start && admission?.operation === 'file.read' && ack && prior && prior.order < start.order && bytes
-        && admission.target.path === carrier.file.path && JSON.stringify(admission.target.identity) === JSON.stringify(receipt.identity)
+        && (admission.target.path === carrier.file.path || writers.some(w => w.path === admission.target.path))
+        && JSON.stringify(admission.target.identity) === JSON.stringify(receipt.identity)
         && JSON.stringify(admission.root) === JSON.stringify(carrier.output?.root) && JSON.stringify(admission.target.parent) === JSON.stringify(carrier.output?.parent)
         && bytes.length === receipt.byteLength && new TextDecoder('utf-8', { fatal: true }).decode(bytes) === receipt.text && frozen);
       reads.push({ writers: candidates, source: ack, runId, verified });
@@ -1050,7 +1051,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
   // Those envelope IDs survive ledger redaction; never infer a producer from a rule-line digest.
   const retained = carriers.flatMap(c => c.role !== 'source' ? [] : c.entries.filter(e => e.source && e.content?.startsWith('{"schema":"instruction-snapshot@1",')));
   const retainedCards: RetainedPresentation[] = [];
-  const lastEvent = new Map(rows.get('request_events')!.map(r => [r.run_id, Number(r._rowid)]));
+  const lastEvent = new Map(rows.get('request_events')!.filter(r => r.kind === 'agent/event@v1').map(r => [r.run_id, Number(r._rowid)]));
   const previousAssembly = new Map<SQLInputValue, string>();
   const redactedOwners = new Map(rows.get('request_runs')!.filter(r => r.owner_kind === 'session' && r.redacted).map(r => [r.run_id, r.owner_id]));
   for (const carrier of carriers) if (carrier.role === 'source') for (const entry of carrier.entries) {

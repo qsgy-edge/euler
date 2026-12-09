@@ -160,7 +160,7 @@ for (const fault of ['before', 'partial', 'complete']) test(`interrupted rule er
   assert.equal(readFileSync(file, 'utf8'), other + '\r\n' + ' '.repeat(Buffer.byteLength(rule)) + '\r\n');
 });
 
-for (const redact of [false, true]) test(`a rejected independent file proposal predating the rule retains its presentation (redacted=${redact})`, { skip: process.platform !== 'win32' }, async t => {
+for (const redact of [false, true, 'late-gap'] as const) test(`a rejected independent file proposal predating the rule retains its presentation (redacted=${redact})`, { skip: process.platform !== 'win32' }, async t => {
   const { cli, start, sandbox, file, bind, root } = await setup(t);
   writeFileSync(file, '# Manual\n');
   const proposed = '# Manual\n' + rule + '\n';
@@ -180,24 +180,25 @@ for (const redact of [false, true]) test(`a rejected independent file proposal p
   const queued = redact ? await sendCommand(writer, '/queue Check the yellow slip later.', 'session-input') : undefined;
   const declined = await sendCommand(writer, String(proposal.rejectCommand), 'session-result');
   assert.equal(readFileSync(file, 'utf8'), '# Manual\n'); writer.command('/exit'); await writer.exit;
-  if (redact) {
-    cli.command('/exit'); await cli.exit;
+  const eraseQueued = async () => {
     const cap = spawnSync(process.execPath, ['apps/cli/test/purge-policy-run-isolation.test.ts', 'capture-queued',
-      sandbox, session, (queued!.source as { eventId: string }).eventId], { encoding: 'utf8' });
+      sandbox, session, (queued!.source as { eventId: string }).eventId, ...(redact === 'late-gap' ? [String(declined.runId)] : [])], { encoding: 'utf8' });
     assert.equal(cap.status, 0, cap.stderr + cap.stdout);
     const first = start(['purge', '--sandbox', sandbox, '--record', JSON.parse(cap.stdout).recordId]);
     const plan = await first.waitFor('purge-preview');
     assert.ok(!(plan.manifest as PurgeManifest).carriers.some(c => c.entries.some(e => e.id === proposal.token)));
     await sendCommand(first, String(plan.phrase), 'purge-result');
     assert.equal((await sendCommand(first, 'cleanup', 'purge-result')).status, 'controlled-complete'); await first.exit;
-  }
-  const publisher = redact ? start(['session', '--sandbox', sandbox]) : cli;
-  if (redact) await publisher.waitFor('session-ready');
+  };
+  if (redact === true) { cli.command('/exit'); await cli.exit; await eraseQueued(); }
+  const publisher = redact === true ? start(['session', '--sandbox', sandbox]) : cli;
+  if (redact === true) await publisher.waitFor('session-ready');
   await sendCommand(publisher, bind, 'session-bound');
   const mem = await sendCommand(publisher, '记住偏好：' + rule, 'remember-result');
   const offer = await sendCommand(publisher, '设为项目规则：' + rule, 'file-approval');
   assert.equal((await sendCommand(publisher, String(offer.command), 'project-rule-result')).saved, true);
   publisher.command('/exit'); await publisher.exit;
+  if (redact === 'late-gap') await eraseQueued();
   const purge = start(['purge', '--sandbox', sandbox, '--record', String(mem.recordId)]);
   const preview = await purge.waitFor('purge-preview');
   assert.ok(!(preview.manifest as PurgeManifest).carriers.filter(c => c.role === 'source').some(c => c.entries.some(e => e.id === proposal.token)));
@@ -209,7 +210,7 @@ for (const redact of [false, true]) test(`a rejected independent file proposal p
   if (!redact) assert.ok((status.runs as { runId: string }[]).some(r => r.runId === declined.runId));
   const db = new DatabaseSync(resourcesOf(openSandbox(sandbox)).store.path, { readOnly: true });
   try {
-    assert.equal(db.prepare('SELECT redacted FROM request_runs WHERE run_id=?').get(String(declined.runId))?.redacted, Number(redact));
+    assert.equal(db.prepare('SELECT redacted FROM request_runs WHERE run_id=?').get(String(declined.runId))?.redacted, Number(Boolean(redact)));
     const witness = db.prepare('SELECT payload FROM source_appends WHERE source_owner=? AND source_event_id=?').get(session, String(proposal.token));
     const ack = JSON.parse(String(witness?.payload));
     assert.ok(readFileSync(join(sandbox, 'session-' + session + '.jsonl'), 'utf8').split('\n').some(line => sha256(line) === ack.hash));
