@@ -38,6 +38,32 @@ test('a completed restore registers late archives for scoped reads without rolli
   } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
 });
 
+test('restoring a later verified prefix admits a proven new local entry after an earlier restore', () => {
+  const sandbox = createSandbox();
+  try {
+    const worker = (action: string) => {
+      const result = spawnSync(process.execPath, ['apps/cli/test/support/backup-worker.ts', sandbox.root, action], { encoding: 'utf8' });
+      assert.equal(result.status, 0, result.stderr + result.stdout);
+      return JSON.parse(result.stdout);
+    };
+    const early = worker('append-canonical').source;
+    const morning = runBackupCli(sandbox.root, 'backup');
+    assert.equal(morning.status, 0, morning.stderr);
+    const late = worker('append-canonical').source, evening = worker('migration-checkpoint').snapshot;
+    for (const snapshot of [morning.events.find(e => e.event === 'backup-result').snapshot, evening]) {
+      const restored = runBackupCli(sandbox.root, 'restore-snapshot', ['--snapshot', snapshot.id]);
+      assert.equal(restored.status, 0, restored.stdout + restored.stderr);
+    }
+    const reader = openProbe(sandbox, undefined, undefined, early.binding, undefined, true);
+    try {
+      for (const ack of [early, late]) {
+        assert.deepEqual(reader.archive.lookup(ack.eventId), ack);
+        assert.equal(reader.store.expandSource(reader.activity, { ref: ack, offset: 0, limit: 4096 }).text, reader.archive.read(ack).text);
+      }
+    } finally { reader.close(); }
+  } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
+});
+
 test('after restore a grant-scoped report is available only through its approved publication', () => {
   const sandbox = createSandbox();
   try {

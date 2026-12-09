@@ -124,6 +124,10 @@ for (const kind of ['sessioN','job','missing']) test(`a corrupt recovery owner k
     const result = runBackupCli(sandbox.root, 'run');
     assert.equal(result.status, 1, result.stdout + result.stderr);
     assert.match(result.events.find(e => e.event === 'error').reason, /snapshot-recovery-evidence-gap|recovered-stream-blocked/);
+    assert.throws(() => {
+      const probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+      try { probe.archive.events(); } finally { probe.close(); }
+    }, /snapshot-recovery-evidence-gap/);
   } finally { discardFixture(sandbox.root); }
 });
 

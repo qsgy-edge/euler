@@ -18,7 +18,7 @@ import { userInfo } from 'node:os';
 import { DatabaseSync, backup } from 'node:sqlite';
 import { checkSqliteSnapshot, deleteSnapshot, inspectSnapshotFiles, removeSnapshotFiles, snapshotBytes, snapshotDataHash, snapshotDirectoryExists, syncSnapshotDirectory, syncSnapshotFile, verifySnapshot, writeSnapshotFile } from './snapshots.ts';
 import type { SnapshotFile, StoreSnapshot, SnapshotCleanupManifest } from './snapshots.ts';
-import { freezeSourceReads, recoveryAllowsRead, recoveryFileNames, recoveryReadProject, restoreFile, storedRecovery } from './snapshot-recovery.ts';
+import { freezeSourceReads, recoveryAllowsRead, recoveryFileNames, recoveryReadProject, recoveryReceipts, readRecoveryPlanMetadata, restoreFile } from './snapshot-recovery.ts';
 import type { SnapshotRecoveryPlan, SnapshotRecoveryPreparation, SnapshotRecoveryReceipt } from './snapshot-recovery.ts';
 import type { ControlledFile } from '../context/file-contract.ts';
 import { API_VERSION, check, localProjects, localScope, requireProject, sameBinding, sha256, sourceEventId, uuid, validateBudget } from '../contracts.ts';
@@ -1891,47 +1891,8 @@ export class ProbeStore {
     };
   }
 
-  #recoveryReceipts(): Map<string, SnapshotRecoveryReceipt> {
-    const expected = new Map<string, Set<string>>(), receipts = new Map<string, SnapshotRecoveryReceipt>();
-    for (const row of this.#db.prepare(`SELECT r.*,e.receipt AS recovery_receipt,e.digest AS recovery_digest
-      FROM store_restores r JOIN store_recovery_events e ON e.operation_id=r.operation_id`).all()) {
-      const plan = this.#readRecoveryPlanMetadata(row);
-      const saved = storedRecovery(String(row.recovery_receipt), row.recovery_digest);
-      check(JSON.stringify(plan.receipt) === JSON.stringify(saved.receipt) && JSON.stringify(plan.sourceReads) === JSON.stringify(saved.sourceReads),
-        'snapshot-recovery-evidence-gap');
-      receipts.set(plan.operationId, plan.receipt);
-      for (const owner of plan.owners) {
-        const key = `${owner.kind}/${owner.ownerId}`;
-        const operations = expected.get(key) ?? new Set<string>();
-        operations.add(plan.operationId); expected.set(key, operations);
-      }
-    }
-    for (const row of this.#db.prepare(`SELECT * FROM store_recovery_events e WHERE NOT EXISTS
-      (SELECT 1 FROM store_restores r WHERE r.operation_id=e.operation_id)`).all()) {
-      const owners = this.#db.prepare('SELECT kind,owner_id FROM store_recovered_owners WHERE operation_id=? ORDER BY kind,owner_id').all(row.operation_id!);
-      check(row.purged_owners_hash !== null && row.purged_owners_hash === sha256(JSON.stringify(owners))
-        && sha256(String(row.receipt)) === row.digest, 'snapshot-recovery-evidence-gap');
-      const { receipt } = storedRecovery(String(row.receipt), row.digest);
-      check(receipt.schema === 'store/recovered-from-snapshot@v1' && receipt.operationId === row.operation_id
-        && receipt.outcome === 'recovered_with_gap', 'snapshot-recovery-evidence-gap');
-      receipts.set(receipt.operationId, receipt);
-      for (const owner of owners) {
-        const key = `${String(owner.kind)}/${String(owner.owner_id)}`, operations = expected.get(key) ?? new Set<string>();
-        operations.add(receipt.operationId); expected.set(key, operations);
-      }
-    }
-    const result = new Map<string, SnapshotRecoveryReceipt>();
-    for (const row of this.#db.prepare('SELECT * FROM store_recovered_owners').all()) {
-      const key = `${String(row.kind)}/${String(row.owner_id)}`, operationId = String(row.operation_id);
-      check(expected.get(key)?.has(operationId), 'snapshot-recovery-evidence-gap');
-      result.set(key, receipts.get(operationId)!);
-    }
-    check(result.size === expected.size, 'snapshot-recovery-evidence-gap');
-    return result;
-  }
-
   #requestRecoveryStatus(kind: ExecutionStream['ownerKind'], ownerId: string): Pick<RequestStatus, 'recovery'> {
-    const recovery = this.#recoveryReceipts().get(`${kind}/${ownerId}`);
+    const recovery = recoveryReceipts(this.#db).get(`${kind}/${ownerId}`);
     return recovery ? { recovery } : {};
   }
 
@@ -7122,7 +7083,7 @@ export class ProbeStore {
 
   #inspectStoreIntegrity(): 'healthy' | 'projection-failed' {
     const sqliteHealth = checkSqliteSnapshot(this.#db, 'canonical');
-    this.#recoveryReceipts();
+    recoveryReceipts(this.#db);
     for (const row of this.#db.prepare('SELECT * FROM owner_policies ORDER BY version').all()) this.#policyArtifact(row);
     for (const row of this.#db.prepare('SELECT * FROM store_snapshots').all()) this.#snapshotManifest(row);
     for (const row of this.#db.prepare('SELECT * FROM source_query_receipts').all()) this.#readSourceQueryReceipt(row);
@@ -7488,21 +7449,8 @@ export class ProbeStore {
     });
   }
 
-  #readRecoveryPlanMetadata(row: Record<string, unknown>): SnapshotRecoveryPlan {
-    check(sha256(String(row.payload)) === row.digest, 'snapshot-recovery-evidence-gap');
-    const plan = JSON.parse(String(row.payload)) as SnapshotRecoveryPlan;
-    check(plan.operationId === row.operation_id && plan.snapshot.id === row.snapshot_id
-      && plan.receipt.operationId === plan.operationId && plan.receipt.schema === 'store/recovered-from-snapshot@v1'
-      && plan.receipt.outcome === 'recovered_with_gap' && Array.isArray(plan.owners) && Array.isArray(plan.sources), 'snapshot-recovery-evidence-gap');
-    for (const owner of plan.owners) {
-      check(['session', 'job', 'maintenance', 'migration'].includes(owner.kind), 'snapshot-recovery-evidence-gap');
-      uuid(owner.ownerId);
-    }
-    return plan;
-  }
-
   #readRecoveryPlan(row: Record<string, unknown>): SnapshotRecoveryPlan {
-    const plan = this.#readRecoveryPlanMetadata(row);
+    const plan = readRecoveryPlanMetadata(row);
     if (row.original_deleted !== 1 && !row.cleanup) {
       sameFile(plan.original.path, plan.original.identity);
       sameFile(plan.stage.path, plan.stage.identity);
@@ -7779,7 +7727,7 @@ export class ProbeStore {
       source: { path: String(row.source_path), identity: { dev: String(row.source_dev), ino: String(row.source_ino) } } });
     }
     for (const row of this.#db.prepare("SELECT * FROM store_restores WHERE state IN ('prepared','complete') ORDER BY operation_id").all()) {
-      const plan = this.#readRecoveryPlanMetadata(row);
+      const plan = readRecoveryPlanMetadata(row);
       for (const item of plan.sources) {
         check(plan.originals.some(file => file.role === 'source' && file.source.path === item.source.path
           && file.source.identity.dev === item.source.identity.dev && file.source.identity.ino === item.source.identity.ino),

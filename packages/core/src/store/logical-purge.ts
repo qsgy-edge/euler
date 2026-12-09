@@ -1561,7 +1561,7 @@ export function applyLogicalPurge(db: DatabaseSync, plan: PurgePlan): void {
         const erased = new Set(carrier.entries.map(e => recoveryReadKey(String(event.operation_id), owner, e.hash)));
         const keep = (key: string) => !erased.has(key);
         recovery.sourceReads[owner] = Array.isArray(keys) ? keys.filter(keep)
-          : { ...keys, local: keys.local.filter(keep), restricted: keys.restricted.filter(keep) };
+          : { projectId: keys.projectId, local: keys.local.filter(keep), restricted: keys.restricted.filter(keep) };
       }
       const bytes = JSON.stringify(recovery);
       db.prepare('UPDATE store_recovery_events SET receipt=?,digest=? WHERE operation_id=?').run(bytes, sha256(bytes), event.operation_id!);

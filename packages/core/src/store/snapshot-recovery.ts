@@ -6,14 +6,14 @@ import type { StoreSnapshot, SnapshotFile } from './snapshots.ts';
 import { sameFile } from './probe-store.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import { parseAnalysisArtifact } from '../context/analysis-artifacts.ts';
-import { check, sameBinding, sha256 } from '../contracts.ts';
+import { check, sameBinding, sha256, uuid } from '../contracts.ts';
 import type { SourceAck } from '../contracts.ts';
 
 export interface SnapshotRecoveryReceipt {
   schema: 'store/recovered-from-snapshot@v1'; operationId: string; outcome: 'recovered_with_gap'; createdAt: string;
 }
 // These are internal read witnesses, separate from the content-free owner receipt.
-interface SourceReadCoverage { local: string[]; restricted: string[]; projectId: string | null }
+interface SourceReadCoverage { local: string[]; restricted: string[]; projectId: string | null; prefix?: { bytes: number; key: string } }
 // Legacy arrays did not certify report dependencies or the project of a post-bind entry.
 export type RecoverySourceReads = Record<string, SourceReadCoverage | string[]>;
 type StoredRecovery = { receipt: SnapshotRecoveryReceipt; sourceReads?: RecoverySourceReads };
@@ -26,8 +26,64 @@ export function recoveryReadKey(operationId: string, sessionId: string, hash: st
   return sha256(JSON.stringify([operationId, sessionId, hash]));
 }
 
+export function readRecoveryPlanMetadata(row: Record<string, unknown>): SnapshotRecoveryPlan {
+  check(sha256(String(row.payload)) === row.digest, 'snapshot-recovery-evidence-gap');
+  const plan = JSON.parse(String(row.payload)) as SnapshotRecoveryPlan;
+  check(plan.operationId === row.operation_id && plan.snapshot.id === row.snapshot_id
+    && plan.receipt.operationId === plan.operationId && plan.receipt.schema === 'store/recovered-from-snapshot@v1'
+    && plan.receipt.outcome === 'recovered_with_gap' && Array.isArray(plan.owners) && Array.isArray(plan.sources), 'snapshot-recovery-evidence-gap');
+  for (const owner of plan.owners) {
+    check(['session', 'job', 'maintenance', 'migration'].includes(owner.kind), 'snapshot-recovery-evidence-gap');
+    uuid(owner.ownerId);
+  }
+  return plan;
+}
+
+export function recoveryReceipts(db: DatabaseSync): Map<string, SnapshotRecoveryReceipt> {
+  const expected = new Map<string, Set<string>>(), receipts = new Map<string, SnapshotRecoveryReceipt>();
+  for (const row of db.prepare(`SELECT r.*,e.receipt AS recovery_receipt,e.digest AS recovery_digest
+    FROM store_restores r JOIN store_recovery_events e ON e.operation_id=r.operation_id`).all()) {
+    const plan = readRecoveryPlanMetadata(row);
+    const saved = storedRecovery(String(row.recovery_receipt), row.recovery_digest);
+    check(JSON.stringify(plan.receipt) === JSON.stringify(saved.receipt) && JSON.stringify(plan.sourceReads) === JSON.stringify(saved.sourceReads),
+      'snapshot-recovery-evidence-gap');
+    receipts.set(plan.operationId, plan.receipt);
+    for (const owner of plan.owners) {
+      const key = `${owner.kind}/${owner.ownerId}`;
+      const operations = expected.get(key) ?? new Set<string>();
+      operations.add(plan.operationId); expected.set(key, operations);
+    }
+  }
+  for (const row of db.prepare(`SELECT * FROM store_recovery_events e WHERE NOT EXISTS
+    (SELECT 1 FROM store_restores r WHERE r.operation_id=e.operation_id)`).all()) {
+    const owners = db.prepare('SELECT kind,owner_id FROM store_recovered_owners WHERE operation_id=? ORDER BY kind,owner_id').all(row.operation_id!);
+    check(row.purged_owners_hash !== null && row.purged_owners_hash === sha256(JSON.stringify(owners))
+      && sha256(String(row.receipt)) === row.digest, 'snapshot-recovery-evidence-gap');
+    const { receipt } = storedRecovery(String(row.receipt), row.digest);
+    check(receipt.schema === 'store/recovered-from-snapshot@v1' && receipt.operationId === row.operation_id
+      && receipt.outcome === 'recovered_with_gap', 'snapshot-recovery-evidence-gap');
+    receipts.set(receipt.operationId, receipt);
+    for (const owner of owners) {
+      const key = `${String(owner.kind)}/${String(owner.owner_id)}`, operations = expected.get(key) ?? new Set<string>();
+      operations.add(receipt.operationId); expected.set(key, operations);
+    }
+  }
+  const result = new Map<string, SnapshotRecoveryReceipt>();
+  for (const row of db.prepare('SELECT * FROM store_recovered_owners').all()) {
+    const key = `${String(row.kind)}/${String(row.owner_id)}`, operationId = String(row.operation_id);
+    check(expected.get(key)?.has(operationId), 'snapshot-recovery-evidence-gap');
+    result.set(key, receipts.get(operationId)!);
+  }
+  check(result.size === expected.size, 'snapshot-recovery-evidence-gap');
+  return result;
+}
+
 function previousCoverage(db: DatabaseSync, sessionId: string) {
-  if (!db.prepare("SELECT 1 FROM store_recovered_owners WHERE kind='session' AND owner_id=?").get(sessionId)) return null;
+  if (!db.prepare("SELECT 1 FROM store_recovered_owners WHERE kind='session' AND owner_id=?").get(sessionId)) {
+    // A missing marker is not proof of a new session. Check the recorded owner set before using normal reads.
+    if (db.prepare('SELECT 1 FROM store_recovery_events LIMIT 1').get()) recoveryReceipts(db);
+    return null;
+  }
   // Each restore covers every surviving archive. Missing proof in the newest operation cannot fall back to an older grant.
   const row = db.prepare('SELECT operation_id,receipt,digest FROM store_recovery_events ORDER BY rowid DESC LIMIT 1').get();
   const entry = row && storedRecovery(String(row.receipt), row.digest).sourceReads?.[sessionId];
@@ -127,9 +183,10 @@ export function freezeSourceReads(operationId: string, db: DatabaseSync, current
   const empty = { local: [], restricted: [], projectId: null };
   const identity = JSON.parse(header!);
   if (identity.schema !== 'cli-session@1' || !sameBinding(identity.binding, owner.binding)) return empty;
+  const lines = rows.filter(line => line && !/^ +$/u.test(line));
   let coverage: SourceReadCoverage;
   try {
-    coverage = classifyArchive(db, owner, rows.filter(line => line && !/^ +$/u.test(line)));
+    coverage = classifyArchive(db, owner, lines);
   } catch (error) {
     // Malformed historical envelopes or report headers supply no read proof; actual database and I/O failures still surface.
     if (error instanceof SyntaxError || error instanceof TypeError || error instanceof Error
@@ -138,13 +195,26 @@ export function freezeSourceReads(operationId: string, db: DatabaseSync, current
   }
   const prior = db === current ? null : previousCoverage(current, sessionId);
   const key = (hash: string) => recoveryReadKey(operationId, sessionId, hash);
-  if (!prior) return { ...coverage, local: coverage.local.map(key), restricted: coverage.restricted.map(key) };
-  const local = new Set(prior.entry.local), restricted = new Set(prior.entry.restricted);
-  const result: SourceReadCoverage = { ...empty, projectId: coverage.projectId === prior.entry.projectId ? coverage.projectId : null };
+  // Only a byte-identical, fully classified prefix can prove that a later entry did not
+  // exist at the earlier restore. Equal text, or absence from a read list, is not that proof.
+  const prefix = prior?.entry.prefix;
+  const extendsPrefix = prior && prefix && prefix.bytes < bytes.length && bytes[prefix.bytes - 1] === 10
+    && recoveryReadKey(prior.operationId, sessionId, sha256(bytes.subarray(0, prefix.bytes))) === prefix.key;
+  const suffix = new Set(extendsPrefix ? bytes.subarray(prefix.bytes).toString('utf8').split('\n')
+    .filter(line => line && !/^ +$/u.test(line)).map(line => sha256(line)) : []);
+  const result: SourceReadCoverage = { ...empty, projectId: !prior || coverage.projectId === prior.entry.projectId
+    || extendsPrefix && prior.entry.projectId === null ? coverage.projectId : null };
+  const local = new Set(prior?.entry.local), restricted = new Set(prior?.entry.restricted);
   for (const [group, hashes] of [['local', coverage.local], ['restricted', coverage.restricted]] as const) for (const hash of hashes) {
-    const earlier = recoveryReadKey(prior.operationId, sessionId, hash);
-    if (group === 'local' && local.has(earlier)) result.local.push(key(hash));
-    else if (local.has(earlier) || restricted.has(earlier)) result.restricted.push(key(hash));
+    if (!prior || suffix.has(hash)) result[group].push(key(hash));
+    else {
+      const earlier = recoveryReadKey(prior.operationId, sessionId, hash);
+      if (group === 'local' && local.has(earlier)) result.local.push(key(hash));
+      else if (local.has(earlier) || restricted.has(earlier)) result.restricted.push(key(hash));
+    }
+  }
+  if (result.local.length + result.restricted.length === lines.length && bytes.at(-1) === 10) {
+    result.prefix = { bytes: bytes.length, key: key(sha256(bytes)) };
   }
   return result;
 }
