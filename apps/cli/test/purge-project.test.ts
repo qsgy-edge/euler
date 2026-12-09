@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -20,6 +20,7 @@ function worker(sandboxRoot: string, file: string, ...args: string[]) {
 
 function seed(writers: number, decision: string, sourceCopy: 'text' | 'qualified', contents: string[] = [], sharedGrant = false, paths: string[] = []) {
   const sandbox = createSandbox(), root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-purge-output-')));
+  if (paths.some(p => p.includes('/'))) mkdirSync(join(root, 'Receipts'));
   for (let i = 0; i < writers; i++) worker(sandbox.root, 'apps/cli/test/support/backup-file-worker.ts', root, decision,
     contents[i] ?? 'EULER-T20 controlled project output', i && sharedGrant ? 'reuse-grant' : '', paths[i] ?? 'result.md');
   const fixture = worker(sandbox.root, 'apps/cli/test/support/purge-worker.ts', 'project-output', sourceCopy);
@@ -30,8 +31,8 @@ function seed(writers: number, decision: string, sourceCopy: 'text' | 'qualified
     close: () => { store.close(); rmSync(sandbox.root, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); } };
 }
 
-function setup(writers = 1, decision = 'approved') {
-  const f = seed(writers, decision, 'qualified', [], true);
+function setup(writers = 1, decision = 'approved', paths: string[] = []) {
+  const f = seed(writers, decision, 'qualified', [], true, paths);
   try {
     const preview = f.store.previewPurge(f.coordinator, f.fixture.recordId, f.carriers);
     f.store.acknowledgePurgePresentation(f.coordinator, preview.token, preview.digest);
@@ -43,7 +44,7 @@ function setup(writers = 1, decision = 'approved') {
 test('the approved project file retains every writer dependency, then its resource owner removes the actual file', {
   skip: process.platform !== 'win32',
 }, () => {
-  const f = setup(2);
+  const f = setup(2, 'approved', ['receipts/result.md', 'Receipts/RESULT.md']);
   try {
     const selected = f.preview.manifest.carriers.find(carrier => carrier.role === 'project-output')!;
     assert.ok(selected);

@@ -42,9 +42,8 @@ export function readPurgeCarriers(sandbox: Sandbox, store: ProbeStore, coordinat
         ...role === 'owner-info' ? { content: value.payload } : {} };
     }) });
   }
-  for (const { file, registrations } of resources.outputs) {
+  for (const { file, registrations, root, parent } of resources.outputs) {
     const captured = capture(file), content = readFileSync(file.path, 'utf8');
-    const { root, parent } = registrations[0]!;
     // Published lines remain independent logical copies on the same physical file.
     const entries = registrations.map(output => output.ruleHash
       ? { id: output.callId, value: { publicationId: output.callId, ruleHash: output.ruleHash, memoryRefs: output.memoryRefs ?? [] }, hash: output.ruleHash }

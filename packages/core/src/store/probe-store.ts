@@ -1148,12 +1148,14 @@ export class ProbeStore {
     return this.withActivity(activity, () => {
       this.#projectMembership(projectId);
       const [dev, ino] = file.version.split(':');
+      if (!dev || !ino) return [];
       const rows = this.#db.prepare(`SELECT publication_id,rule_hash,binding_json FROM project_rule_publications
-        WHERE json_extract(binding_json,'$.projectId')=? AND json_extract(binding_json,'$.path')=? ORDER BY publication_id`).all(projectId, file.locator);
+        WHERE json_extract(binding_json,'$.projectId')=? AND json_extract(binding_json,'$.identity.dev')=?
+          AND json_extract(binding_json,'$.identity.ino')=? ORDER BY publication_id`).all(projectId, dev, ino);
       const lines = file.text.split(/\r?\n/u).map(line => sha256(line));
       return rows.flatMap(row => {
         const binding = JSON.parse(String(row.binding_json));
-        if (binding.ownerId !== this.#binding.ownerId || binding.identity.dev !== dev || binding.identity.ino !== ino
+        if (binding.ownerId !== this.#binding.ownerId || relative(binding.path, file.locator) !== ''
           || !binding.publicationReceipt || !lines.some(line => sha256(row.publication_id + ':' + line) === row.rule_hash)) return [];
         return [sourceEventId('observed-rule', String(row.publication_id), binding.publicationReceipt.completedEventId, file.version)];
       });
@@ -7582,9 +7584,18 @@ export class ProbeStore {
       write('restore.sqlite', '');
       const stagePath = join(original.path, 'restore.sqlite');
       const snapshot = new DatabaseSync(join(preparation.snapshot.directory.path, 'store.sqlite'), { readOnly: true });
-      let owners: SnapshotRecoveryPlan['owners'];
+      let owners: SnapshotRecoveryPlan['owners'], controlledFiles: ControlledFile[];
       const sourceReads: NonNullable<SnapshotRecoveryPlan['sourceReads']> = {};
       try {
+        const boundary = snapshot.prepare('SELECT event_id FROM request_events ORDER BY rowid DESC LIMIT 1').get();
+        controlledFiles = preparation.controlledFiles.map(file => {
+          const proof = file.publicationReceipt;
+          if (!boundary || !proof) return file;
+          const ordered = this.#db.prepare(`SELECT 1 FROM request_events b, request_events p WHERE b.event_id=? AND
+            ((p.event_id=? AND b.rowid<p.rowid) OR (p.event_id=? AND b.rowid<=p.rowid))`).get(
+            boundary.event_id!, proof.preparedEventId, proof.afterEventId ?? null);
+          return ordered ? { ...file, publicationReceipt: { ...proof, afterEventId: String(boundary.event_id) } } : file;
+        });
         const all = [this.#db, snapshot].flatMap(database => [
           ...database.prepare('SELECT owner_kind AS kind,owner_id FROM execution_streams').all(),
           ...database.prepare("SELECT 'session' AS kind,session_id AS owner_id FROM sessions").all(),
@@ -7609,7 +7620,7 @@ export class ProbeStore {
           { kind: String(owner.kind) as SnapshotRecoveryPlan['owners'][number]['kind'], ownerId: String(owner.owner_id) }])).values()];
       } finally { snapshot.close(); }
       const plan: SnapshotRecoveryPlan = { operationId: preparation.operationId, snapshot: preparation.snapshot, original, originals, owners, sources: preparation.sources,
-        sourceReads, controlledFiles: preparation.controlledFiles, receipt: preparation.receipt, stage: { path: stagePath, identity: fileIdentity(stagePath) } };
+        sourceReads, controlledFiles, receipt: preparation.receipt, stage: { path: stagePath, identity: fileIdentity(stagePath) } };
       syncSnapshotDirectory(original.path);
       const payload = JSON.stringify(plan);
       this.#db.prepare("UPDATE store_restores SET state='prepared',payload=?,digest=? WHERE operation_id=? AND state='preparing'")
@@ -7656,20 +7667,10 @@ export class ProbeStore {
         }
         // A post-snapshot file that is not overwritten by restore still has its actual publications.
         // Install those facts in the table used by both read-time observation and purge attribution.
-        const boundary = stage.prepare('SELECT event_id FROM request_events ORDER BY rowid DESC LIMIT 1').get();
         for (const file of plan.controlledFiles) {
-          if (file.runId !== null || !file.ruleHash || plan.snapshot.files.some(item => item.source.path === file.path)
+          if (file.runId !== null || !file.ruleHash || plan.snapshot.files.some(item => file.identity && item.source.identity.dev === file.identity.dev && item.source.identity.ino === file.identity.ino)
             || stage.prepare('SELECT 1 FROM project_rule_publications WHERE publication_id=?').get(file.callId)) continue;
-          const proof = file.publicationReceipt;
-          let registration = file;
-          if (boundary && proof) {
-            // Only a common ledger event can date the snapshot relative to the real publication.
-            const ordered = this.#db.prepare(`SELECT 1 FROM request_events b, request_events p WHERE b.event_id=? AND
-              ((p.event_id=? AND b.rowid<p.rowid) OR (p.event_id=? AND b.rowid<=p.rowid))`).get(
-              boundary.event_id!, proof.preparedEventId, proof.afterEventId ?? null);
-            if (ordered) registration = { ...file, publicationReceipt: { ...proof, afterEventId: String(boundary.event_id) } };
-          }
-          this.#recordRulePublication(registration, stage);
+          this.#recordRulePublication(file, stage);
         }
         copyRecoveryHistory(this.#db, stage);
         stage.exec('DELETE FROM store_restores');
@@ -7759,21 +7760,23 @@ export class ProbeStore {
   purgeResources(coordinator: string) {
     return this.#transaction(() => {
       check(this.#assertCoordinator(coordinator).state === 'exclusive', 'maintenance-not-exclusive');
-      const outputs = new Map<string, { file: BoundFile; registrations: ControlledFile[] }>();
+      const outputs = new Map<string, { file: BoundFile; root: BoundFile; parent: BoundFile; registrations: ControlledFile[] }>();
       for (const registration of this.#controlledFiles()) {
         if (!registration.started || registration.state === 'no_effect') continue;
         check(registration.state === 'recorded' && registration.identity, 'purge-project-output-evidence-gap');
         sameFile(registration.path, registration.identity);
         const path = realpathSync.native(registration.path);
         sameFile(path, registration.identity);
+        sameFile(registration.parent.path, registration.parent.identity);
+        const parent = { path: realpathSync.native(registration.parent.path), identity: registration.parent.identity };
+        check(parent.path === dirname(path), 'purge-project-owner-mismatch');
         const group = outputs.get(path);
         if (group) {
-          const first = group.registrations[0]!;
           check(group.file.identity.dev === registration.identity.dev && group.file.identity.ino === registration.identity.ino
-            && JSON.stringify(first.root) === JSON.stringify(registration.root)
-            && JSON.stringify(first.parent) === JSON.stringify(registration.parent), 'purge-project-owner-mismatch');
+            && JSON.stringify(group.root) === JSON.stringify(registration.root)
+            && JSON.stringify(group.parent) === JSON.stringify(parent), 'purge-project-owner-mismatch');
           group.registrations.push(registration);
-        } else outputs.set(path, { file: { path, identity: registration.identity }, registrations: [registration] });
+        } else outputs.set(path, { file: { path, identity: registration.identity }, root: registration.root, parent, registrations: [registration] });
       }
       return { sources: this.#controlledSourceOwners(), outputs: [...outputs.values()] };
     });
@@ -7821,8 +7824,8 @@ export class ProbeStore {
             }
             positions.set(output.callId, hits);
           }
-          check(outputs.length > 0 && outputs.every(output => JSON.stringify(carrier.output)
-            === JSON.stringify({ root: output.root, parent: output.parent })), 'purge-project-owner-mismatch');
+          const binding = resources.outputs.find(group => group.file.path === carrier.file.path)!;
+          check(JSON.stringify(carrier.output) === JSON.stringify({ root: binding.root, parent: binding.parent }), 'purge-project-owner-mismatch');
         } else check(!carrier.output, 'purge-project-owner-mismatch');
       }
       const backups = this.#db.prepare("SELECT snapshot_id FROM store_snapshots WHERE state!='deleted' ORDER BY snapshot_id").all()

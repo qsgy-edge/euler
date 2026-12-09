@@ -1,3 +1,4 @@
+import { relative } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue } from 'node:sqlite';
@@ -610,7 +611,8 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
       const verified = Boolean(candidates.length === 1 && start && admission?.operation === 'file.read' && ack && prior && prior.order < start.order && bytes
         && (admission.target.path === carrier.file.path || writers.some(w => w.path === admission.target.path))
         && JSON.stringify(admission.target.identity) === JSON.stringify(receipt.identity)
-        && JSON.stringify(admission.root) === JSON.stringify(carrier.output?.root) && JSON.stringify(admission.target.parent) === JSON.stringify(carrier.output?.parent)
+        && JSON.stringify(admission.root) === JSON.stringify(carrier.output?.root) && relative(admission.target.parent.path, carrier.output!.parent.path) === ''
+        && JSON.stringify(admission.target.parent.identity) === JSON.stringify(carrier.output!.parent.identity)
         && bytes.length === receipt.byteLength && new TextDecoder('utf-8', { fatal: true }).decode(bytes) === receipt.text && frozen);
       reads.push({ writers: candidates, source: ack, runId, verified });
     }
@@ -823,7 +825,7 @@ function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected:
         && p.content_hash === policy.contentHash && p.owner_id === policy.ownerId && p.store_id === policy.storeId && policies.has(p.version))
         || [...snapshot.directives, ...snapshot.resolutions].some(item => attributed(item.source))
         || snapshot.guidance.some(block => block.kind === 'agents' && published.some(rule => {
-          if (rule.ownerId !== block.ownerId || block.scope.kind !== 'project' || rule.projectId !== block.scope.id || rule.path !== block.locator
+          if (rule.ownerId !== block.ownerId || block.scope.kind !== 'project' || rule.projectId !== block.scope.id || relative(rule.path, block.locator) !== ''
             || !block.text.split(/\r?\n/u).some(line => sha256(line) === rule.line)) return false;
           const [dev, ino] = block.version.split(':');
           if (dev !== rule.identity.dev || ino !== rule.identity.ino) return false;

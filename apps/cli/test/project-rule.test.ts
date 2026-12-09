@@ -346,6 +346,8 @@ for (const restore of [false, true]) test(`a snapshot of a handwritten rule pred
   assert.equal((await sendCommand(publisher, String(offer.command), 'project-rule-result')).saved, true);
   publisher.command('/exit'); assert.equal((await publisher.exit).code, 0);
   if (snapshotId) {
+    const interrupted = spawnSync(process.execPath, ['apps/cli/test/support/backup-worker.ts', sandbox, 'restore-crash', 'database'], { encoding: 'utf8' });
+    assert.match(interrupted.stdout, /"point":"database"/u);
     const restored = start(['restore-snapshot', '--sandbox', sandbox, '--snapshot', snapshotId]);
     assert.equal((await restored.exit).code, 0, JSON.stringify(restored.observations));
   }
