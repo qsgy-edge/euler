@@ -271,6 +271,8 @@ test('a post-snapshot publication is observed by a new reader after restore and 
   const reader = start(['session', '--sandbox', sandbox, '--session', session, '--transport-config', route], localEnv);
   await reader.waitFor('session-ready'); await sendCommand(reader, bind, 'session-bound');
   assert.equal((await sendCommand(reader, 'Read the restored local instructions.', 'session-result')).terminal, 'completed');
+  const append = await sendCommand(reader, '设为项目规则：' + other, 'file-approval');
+  assert.equal((await sendCommand(reader, String(append.command), 'project-rule-result')).saved, true);
   reader.command('/exit'); assert.equal((await reader.exit).code, 0);
   const db = new DatabaseSync(resourcesOf(openSandbox(sandbox)).store.path, { readOnly: true });
   let sourceId: string;

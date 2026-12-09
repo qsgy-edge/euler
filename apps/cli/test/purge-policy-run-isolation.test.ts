@@ -399,7 +399,7 @@ async function seedFileReadback(root: string, projectRoot: string, queued: false
     const nested = join(projectRoot, 'cobalt'); mkdirSync(nested);
     const path = join('cobalt', 'AGENTS.md');
     const writer = await write(path, text);
-    const reader = await read(path);
+    const reader = await read(path.toUpperCase());
     assert.deepEqual(reader.result.file, { ...writer.result.file, text });
     const archived = JSON.parse(probe.archive.read(reader.result.source).text);
     assert.deepEqual(JSON.parse(archived.modelResult), reader.result.file);
@@ -424,7 +424,7 @@ async function seedFileReadback(root: string, projectRoot: string, queued: false
       run.receive(randomUUID(), 'Read the saved report.');
       const request = run.nextModel()!, attempt = run.startModel(request, request.payload);
       assert.ok(run.maySend(attempt.attemptId, request.payload)); probe.transport.send(request.payload, attempt);
-      const call = { id: 'read-interrupted', name: 'file.read', arguments: { path } };
+      const call = { id: 'read-interrupted', name: 'file.read', arguments: { path: path.toUpperCase() } };
       run.finishModel(attempt.attemptId, { text: '', calls: [call], stop: 'tools' });
       const context = run.fileContext(call.id), host = createFileToolHost(async () => 'unavailable');
       const opened = await host.prepareFile!(context.call, context.capability, run.signal);
@@ -442,7 +442,7 @@ async function seedFileReadback(root: string, projectRoot: string, queued: false
   } finally { probe.close(); }
 }
 
-async function seedCatalog(root: string, projectRoot: string, interruption: false | 'open' | 'terminated' | 'before-write' = false) {
+async function seedCatalog(root: string, projectRoot: string, interruption: false | 'open' | 'terminated' | 'before-write' | 'redacted' | 'overwrite' = false) {
   const probe = openProbe(openSandbox(root), budget, undefined, undefined, undefined, true);
   try {
     const projectId = requireProject(probe.binding), bound = { path: projectRoot, identity: fileIdentity(projectRoot) };
@@ -451,21 +451,28 @@ async function seedCatalog(root: string, projectRoot: string, interruption: fals
     const path = join('.agents', 'skills', 'cobalt', 'SKILL.md'), description = 'Independent cobalt inventory requirements.';
     mkdirSync(join(projectRoot, '.agents', 'skills', 'cobalt'), { recursive: true });
     const content = `---\nname: cobalt\ndescription: ${description}\n---\nReview the inventory.\n`;
-    const writeSkill = () => {
-      const writer = new AgentRun(probe.store, probe.activity, { binding: probe.binding, source: probe.archive, files }, route, budget);
+    const writeSkill = (bytes = content, capability = files) => {
+      const writer = new AgentRun(probe.store, probe.activity, { binding: probe.binding, source: probe.archive, files: capability }, route, budget);
       writer.receive(randomUUID(), 'Save the cobalt skill.');
       let turn = 0;
       return pumpAgent(writer, { ...createFileToolHost(async () => 'approved'), async *stream(request, _signal, authorize) {
         probe.transport.send(request.payload, authorize(request.payload, probe.transport.kind));
-        yield { kind: 'complete', reply: turn++ ? reply : { text: '', calls: [{ id: 'write-cobalt', name: 'file.write', arguments: { path, content } }], stop: 'tools' } };
+        yield { kind: 'complete', reply: turn++ ? reply : { text: '', calls: [{ id: 'write-cobalt', name: 'file.write', arguments: { path, content: bytes } }], stop: 'tools' } };
       }, async execute() { throw new Error('unexpected-non-file-tool'); } });
     };
     if (interruption === 'before-write') writeFileSync(join(projectRoot, path), content);
     const priorWrite = interruption === 'before-write' ? null : await writeSkill();
+    if (interruption === 'overwrite') {
+      const independent = { ...files, grantId: randomUUID(), source: probe.archive.append(randomUUID(), 'Publish the independent catalog revision.') };
+      for (const bytes of [content.replace('Review the inventory.', 'Count the inventory.'), content]) {
+        assert.equal((await writeSkill(bytes, independent)).tools[0]!.result!.outcome, 'success');
+      }
+    }
     const guidance = new GuidanceSession(probe.store, probe.activity, probe.archive,
       { dataRoot: probe.activity.root, projects: [{ projectId, root: bound }], sources: [], sharedSkills: null });
     const reader = new AgentRun(probe.store, probe.activity, { binding: probe.binding, source: probe.archive,
       guidance: { session: guidance, targets: [{ projectId, path: projectRoot }], operation: { name: 'synthetic.read', targets: [projectRoot] } } }, route, budget);
+    if (interruption === 'overwrite') guidance.activate(guidance.select('cobalt', projectId).selected, projectId, 'owner-explicit');
     reader.receive(randomUUID(), 'List the inventory skills.');
     const request = reader.nextModel()!, attempt = reader.startModel(request, request.payload);
     assert.ok(reader.maySend(attempt.attemptId, request.payload));
@@ -473,7 +480,7 @@ async function seedCatalog(root: string, projectRoot: string, interruption: fals
     assert.ok(reader.startTool('search')); const result = reader.coreToolResult('search')!;
     assert.equal(result.outcome, 'success', result.modelResult);
     assert.equal(JSON.parse(result.modelResult).entries[0].description, description);
-    const source = interruption ? probe.archive.append(sourceEventId('tool-result', reader.runId, 'search'),
+    const source = interruption && interruption !== 'redacted' && interruption !== 'overwrite' ? probe.archive.append(sourceEventId('tool-result', reader.runId, 'search'),
       JSON.stringify({ callId: 'search', outcome: 'success', modelResult: result.modelResult }), 'tool')
       : (reader.finishTool('search', result.modelResult), reader.status().tools[0]!.result!.source);
     if (interruption === 'terminated' || interruption === 'before-write') {
@@ -485,10 +492,14 @@ async function seedCatalog(root: string, projectRoot: string, interruption: fals
       new AgentRun(probe.store, probe.activity, { binding: probe.binding, source: probe.archive }, route, budget,
         { recovery: { relatedRunId: reader.runId, acceptDuplicateRisk: true } }).cancel();
     }
+    let queued: SourceAck | undefined;
+    if (interruption === 'redacted') {
+      queued = reader.receive(randomUUID(), 'Review the separate forecast later.', 'queue'); reader.cancel();
+    }
     const written = priorWrite ?? await writeSkill();
     assert.equal(written.tools[0]?.result?.outcome, 'success');
-    const target = capture(probe, written.responses[0]!.source, 'Store the reviewed skill.');
-    return { target, source, content, path: join(projectRoot, path), ledger: probe.store.requestStatus(probe.activity, reader.runId) };
+    const target = capture(probe, interruption === 'overwrite' ? files.source : written.responses[0]!.source, 'Store the reviewed skill.');
+    return { target, first: queued && capture(probe, queued, 'A forecast review is pending.'), source, content, path: join(projectRoot, path), ledger: probe.store.requestStatus(probe.activity, reader.runId) };
   } finally { probe.close(); }
 }
 
@@ -591,6 +602,8 @@ function seedGuidance(root: string, manualRoot?: string) {
 const seeds = { runs: seedRuns, resume: seedResume, 'unpaired-resume': (root: string) => seedResume(root, false, 'structured'), 'shared-resume': (root: string) => seedResume(root, false, 'shared-text'), 'old-resume': (root: string) => seedResume(root, false, 'old-command'), 'nested-resume': (root: string) => seedResume(root, false, 'nested-text'), 'legacy-resume': (root: string) => seedResume(root, true), 'interrupted-reply': seedInterruptedReply,
   'retained-grant': (root: string) => seedInterruptedReply(root, true), 'proposal-search': seedProposalSearch, 'file-readback': seedFileReadback, catalog: seedCatalog, 'catalog-interrupted': (root: string, project: string) => seedCatalog(root, project, 'open'),
   'catalog-terminated': (root: string, project: string) => seedCatalog(root, project, 'terminated'),
+  'catalog-overwrite': (root: string, project: string) => seedCatalog(root, project, 'overwrite'),
+  'catalog-redacted': (root: string, project: string) => seedCatalog(root, project, 'redacted'),
   'catalog-before-write': (root: string, project: string) => seedCatalog(root, project, 'before-write'),
   'unbound-file': (root: string, projectRoot: string) => seedFileReadback(root, projectRoot, 'writer'),
   'retained-read': (root: string, projectRoot: string) => seedFileReadback(root, projectRoot, 'reader'),
@@ -604,7 +617,7 @@ const seeds = { runs: seedRuns, resume: seedResume, 'unpaired-resume': (root: st
   'active-reference': (root: string) => seedPolicyReference(root, false),
   'historical-reference': (root: string) => seedPolicyReference(root, true) };
 
-type ProjectSeed = 'file-readback' | 'retained-read' | 'unbound-file' | 'catalog' | 'catalog-interrupted' | 'catalog-terminated' | 'catalog-before-write';
+type ProjectSeed = 'file-readback' | 'retained-read' | 'unbound-file' | 'catalog' | 'catalog-interrupted' | 'catalog-terminated' | 'catalog-before-write' | 'catalog-redacted' | 'catalog-overwrite';
 function seed<K extends keyof typeof seeds>(root: string, kind: K, ...args: K extends ProjectSeed ? [string] : []): Awaited<ReturnType<(typeof seeds)[K]>> {
   const result = spawnSync(process.execPath, [fileURLToPath(import.meta.url), 'seed', root, kind, ...args],
     { encoding: 'utf8', windowsHide: true, timeout: 30000 });
@@ -653,7 +666,7 @@ if (process.argv[2] === 'capture-queued') {
 } else if (process.argv[2] === 'seed') {
   const root = process.argv[3]!, kind = process.argv[4];
   assert.ok(kind && Object.hasOwn(seeds, kind));
-  console.log(JSON.stringify(kind === 'file-readback' || kind === 'retained-read' || kind === 'unbound-file' || kind === 'catalog' || kind === 'catalog-interrupted' || kind === 'catalog-terminated' || kind === 'catalog-before-write' ? await seeds[kind](root, process.argv[5]!)
+  console.log(JSON.stringify(kind === 'file-readback' || kind === 'retained-read' || kind === 'unbound-file' || kind === 'catalog' || kind === 'catalog-interrupted' || kind === 'catalog-terminated' || kind === 'catalog-before-write' || kind === 'catalog-redacted' || kind === 'catalog-overwrite' ? await seeds[kind](root, process.argv[5]!)
     : kind === 'guidance' ? seedGuidance(root, process.argv[5]) : seeds[kind as Exclude<keyof typeof seeds, ProjectSeed>](root)));
 } else {
   test('purging historical policy A preserves both the independent identical reply and the assembly-only request', async () => {
@@ -985,18 +998,32 @@ if (process.argv[2] === 'capture-queued') {
     }
   });
 
-  for (const kind of ['catalog', 'catalog-interrupted', 'catalog-terminated'] as const) test(`a returned SKILL.md entry blocks cleanup without a physical read witness: ${kind}`,  { skip: process.platform !== 'win32' }, () => {
+  for (const kind of ['catalog', 'catalog-interrupted', 'catalog-terminated', 'catalog-redacted'] as const) test(`a returned SKILL.md entry blocks cleanup without a physical read witness: ${kind}`,  { skip: process.platform !== 'win32' }, async () => {
     const sandbox = createSandbox(), projectRoot = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-catalog-')));
     try {
-      const { target, source, content, path, ledger } = seed(sandbox.root, kind, projectRoot);
+      const { target, first, source, content, path, ledger } = seed(sandbox.root, kind, projectRoot);
+      if (first) await approvedPurge(sandbox.root, first.recordId, () => {});
       assertPurgeRejected(sandbox.root, target.recordId, 'purge-file-read-ownership-unresolved');
       const probe = openProbe(sandbox, budget, undefined, undefined, undefined, true);
       try {
         assert.deepEqual(probe.archive.lookup(source.eventId), source);
         assert.equal(readFileSync(path, 'utf8'), content);
-        assert.deepEqual(probe.store.requestStatus(probe.activity, ledger.run.runId), ledger);
+        if (!first) assert.deepEqual(probe.store.requestStatus(probe.activity, ledger.run.runId), ledger);
         assert.deepEqual(probe.store.readMemory(probe.activity, target.recordId), target);
       } finally { probe.close(); }
+    } finally { rmSync(sandbox.root, { recursive: true, force: true }); rmSync(projectRoot, { recursive: true, force: true }); }
+  });
+
+  test('a skill activation after independent X-Y-X overwrites retains the current catalog page and skill', { skip: process.platform !== 'win32' }, async () => {
+    const sandbox = createSandbox(), projectRoot = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-catalog-')));
+    try {
+      const { target, source, path, content } = seed(sandbox.root, 'catalog-overwrite', projectRoot);
+      await approvedPurge(sandbox.root, target.recordId, manifest => {
+        assert.ok(!manifest.carriers.some(c => c.role === 'project-output' || c.entries.some(e => e.id === source.eventId)));
+      });
+      assert.equal(readFileSync(path, 'utf8'), content);
+      const reader = openProbe(sandbox, budget, undefined, source.binding, undefined, true);
+      try { assert.deepEqual(reader.archive.lookup(source.eventId), source); } finally { reader.close(); }
     } finally { rmSync(sandbox.root, { recursive: true, force: true }); rmSync(projectRoot, { recursive: true, force: true }); }
   });
 
