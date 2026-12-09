@@ -64,6 +64,30 @@ for (const point of ['carrier', 'database']) test(`a real process interrupted du
   } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
 });
 
+test('prepared restore with a missing receiver original stops before replacing live evidence', () => {
+  const sandbox = createSandbox();
+  try {
+    cli(sandbox.root, 'run');
+    const snapshot = cli(sandbox.root, 'backup').find(e => e.event === 'backup-result').snapshot;
+    const later = child('apps/cli/test/support/backup-worker.ts', [sandbox.root, 'unknown']);
+    assert.equal(later.status, 0, later.stderr);
+    const interrupted = child('apps/cli/test/support/backup-worker.ts', [sandbox.root, 'restore-crash', 'carrier']);
+    assert.equal(interrupted.events[0]?.point, 'carrier');
+    const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'), { readOnly: true });
+    let plan;
+    try { plan = JSON.parse(String(db.prepare("SELECT payload FROM store_restores WHERE state='prepared'").get()!.payload)); }
+    finally { db.close(); }
+    const receiver = plan.originals.find((file: { role: string }) => file.role === 'receiver');
+    const before = readFileSync(receiver.source.path);
+    assert.ok(before.toString().includes(later.events[0].attemptId));
+    rmSync(join(plan.original.path, receiver.name));
+    const resumed = child('apps/cli/src/main.ts', ['restore-snapshot', '--sandbox', sandbox.root, '--snapshot', snapshot.id]);
+    assert.equal(resumed.events.some(e => e.event === 'snapshot-restored'), false);
+    assert.match(resumed.stdout + resumed.stderr, /snapshot-content-mismatch/);
+    assert.deepEqual(readFileSync(receiver.source.path), before);
+  } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
+});
+
 for (const code of ['ENOSPC', 'EROFS']) test(`${code} stops optional backup without removing history and permits a later verified backup`, () => {
   const sandbox = createSandbox();
   try {

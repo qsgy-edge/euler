@@ -7681,8 +7681,7 @@ export class ProbeStore {
 
   // A legacy prepared operation already froze both database generations. Reopen its
   // pre-restore database (including its WAL) on the private stage, never on the originals.
-  #completeLegacyPlan(plan: SnapshotRecoveryPlan): void {
-    const inventory = inspectSnapshotFiles(plan.original, recoveryFileNames(plan));
+  #completeLegacyPlan(plan: SnapshotRecoveryPlan, inventory: SnapshotCleanupManifest['files']): void {
     const originalBytes = (file: SnapshotFile) => {
       const entry = inventory.find(item => item.name === file.name);
       check(entry && entry.bytes === file.bytes && entry.hash === file.hash, 'snapshot-content-mismatch');
@@ -7730,7 +7729,13 @@ export class ProbeStore {
       check(this.#assertCoordinator(coordinator).state === 'exclusive', 'maintenance-not-exclusive');
       verifySnapshot(plan.snapshot);
       const legacyPrepared = plan.sourceReads === undefined;
-      if (legacyPrepared) this.#completeLegacyPlan(plan);
+      const inventory = inspectSnapshotFiles(plan.original, recoveryFileNames(plan));
+      const byName = new Map(inventory.map(entry => [entry.name, entry]));
+      for (const original of plan.originals) {
+        const entry = byName.get(original.name);
+        check(entry && entry.bytes === original.bytes && entry.hash === original.hash, 'snapshot-content-mismatch');
+      }
+      if (legacyPrepared) this.#completeLegacyPlan(plan, inventory);
       restoreFile(plan.stage, readFileSync(join(plan.snapshot.directory.path, 'store.sqlite')));
       const stage = new DatabaseSync(plan.stage.path);
       try {
