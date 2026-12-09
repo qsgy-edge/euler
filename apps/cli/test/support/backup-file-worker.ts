@@ -20,7 +20,16 @@ try {
     : probe.archive.append(randomUUID(), grantText, 'user');
   const files: FileCapability = { schema: 'file-capability@1', grantId: randomUUID(), binding: bindingOf(sandbox),
     root: { path: root!, identity: fileIdentity(root!) }, source };
-  const run = new AgentRun(probe.store,probe.activity,{ binding: bindingOf(sandbox),source: probe.archive,files },
+  let discoveryGrantId: string | undefined;
+  if (mode === 'granted-read') {
+    const projectIds = [sandbox.fixture.projectId!];
+    const intent = probe.store.transitionIntent(probe.activity, null, source, { status: 'active', step: 'read' }, grantText);
+    const consent = probe.archive.append(randomUUID(), JSON.stringify({ schema: 'memory-discovery-approval@1',
+      intentId: intent.intentId, goalEventId: source.eventId, projectIds, targets: {}, maxResults: 8, maxBytes: 131072 }));
+    discoveryGrantId = probe.store.authorizeMemoryDiscovery(probe.activity, consent, projectIds, 8).grantId;
+  }
+  const read = mode === 'read' || mode === 'granted-read';
+  const run = new AgentRun(probe.store,probe.activity,{ binding: bindingOf(sandbox),source: probe.archive,files, ...(discoveryGrantId ? { discoveryGrantId } : {}) },
     { provider: 'fake',model: 'test',route: 'fixture',authNamespace: 'none' },budget);
   run.receive(sandbox.fixture.eventId,sandbox.fixture.text);
   let count = 0;
@@ -35,7 +44,7 @@ try {
   }), async *stream(request,_signal,send) {
     send(request.payload);
     if (mode === 'queued' && count === 1) queued = run.receive(randomUUID(), 'Check a separate delivery later.', 'queue');
-    const call = mode === 'read' ? { id: 'read-result', name: 'file.read', arguments: { path: 'result.md' } }
+    const call = read ? { id: 'read-result', name: 'file.read', arguments: { path: 'result.md' } }
       : { id: 'project-output', name: 'file.write', arguments: { path: fileName, content } };
     yield { kind: 'complete',reply: ++count === 1
       ? { text: '',stop: 'tools',calls: [call] }
@@ -45,5 +54,5 @@ try {
   if (decision === 'approved') assert.equal(readFileSync(join(root!,fileName),'utf8'),content);
   const queuedRecord = queued && probe.store.captureMemory(probe.activity, queued, 'A separate delivery is pending.',
     { type: 'fact', scope: { kind: 'session', id: probe.binding.sessionId, resolved: false }, appliesTo: [] }).record.recordId;
-  console.log(JSON.stringify({ runId: run.runId, snapshotId, queuedRecord, readback: mode === 'read' ? result.tools[0]!.result!.source : undefined, controlledFiles: probe.store.maintenanceStatus().controlledFiles }));
+  console.log(JSON.stringify({ runId: run.runId, snapshotId, queuedRecord, readback: read ? result.tools[0]!.result!.source : undefined, controlledFiles: probe.store.maintenanceStatus().controlledFiles }));
 } finally { probe.close(); }

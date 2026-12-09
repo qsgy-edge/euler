@@ -41,6 +41,8 @@ Recovery validates the selected snapshot again, restores source carriers through
 
 The immutable `store/recovered-from-snapshot@v1` receipt contains only schema, operation ID, `recovered_with_gap` and timestamp. Read evidence is stored separately: purging covered source entries lists the affected evidence rows in the approval manifest and narrows them without rewriting the receipt. The prepared recovery plan freezes the owner union from the snapshot and current session/job/stream inventory, including unclaimed capture jobs that never acquired an execution stream. Recovery markers are checked against that frozen union and its receipts; missing or changed markers block request creation and dispatch. Their reconciliation also remains blocked, and unfinished recovered capture jobs are excluded from drain.
 
+Recovered request and agent status retain delivery, tool outcomes and the recovery gap. Inline file text is returned only when the same receipt can still be read from its authorized source. Otherwise the status omits the text; the event’s `hash` covers the displayed payload and `storedHash` identifies the unchanged ledger entry.
+
 Historical attempts retain their exact outcomes. A pre-snapshot `unknown-sent` stays unknown. A later attempt absent from the snapshot stays absent, with the original receipt retained and its old job blocked. Recovery never reconstructs a success or `not-sent` outcome from missing history. Fresh sessions/jobs receive new identities and pass normal admission; they do not replay old attempts.
 
 ## Maintenance and schema

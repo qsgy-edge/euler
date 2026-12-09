@@ -2521,7 +2521,42 @@ export class ProbeStore {
   }
 
   requestStatus(activity: Activity, runId: string): RequestStatus {
-    return this.withActivity(activity, () => this.#readRequestLedger(this.#requestRun(activity, runId)));
+    return this.withActivity(activity, () => {
+      const ledger = this.#readRequestLedger(this.#requestRun(activity, runId));
+      if (!ledger.recovery) return ledger;
+      for (const row of ledger.events) {
+        if (row.kind !== 'agent/event@v1') continue;
+        const payload = JSON.parse(row.payload) as { runId: string; event: AgentEvent };
+        const event = payload.event;
+        if (event.kind !== 'tool-result' && event.kind !== 'file-reconciled') continue;
+        const receipt = event.kind === 'tool-result' ? event.result.file : event.receipt;
+        if (receipt?.text === undefined) continue;
+        const source = event.kind === 'tool-result' ? event.result.source : event.source;
+        const body = JSON.stringify(receipt);
+        const archived = event.kind === 'tool-result'
+          ? JSON.stringify({ callId: event.result.callId, outcome: event.result.outcome, modelResult: body }) : body;
+        if (this.#recoveredStatusBodyReadable(source, archived)) continue;
+        delete receipt.text;
+        row.storedHash = row.hash;
+        row.payload = JSON.stringify(payload);
+        row.hash = sha256(row.payload);
+      }
+      return ledger;
+    });
+  }
+
+  #recoveredStatusBodyReadable(source: SourceAck, archived: string): boolean {
+    if (!this.#sessionReadScope(source) || !recoveryAllowsRead(this.#db, source)
+      || !this.#readSource || source.contentHash !== sha256(archived)) return false;
+    try {
+      const original = this.#archiveRef(source);
+      return original.role === 'tool' && original.text === archived;
+    } catch (error) {
+      if (error instanceof Error && (error.message === 'source-evidence-gap' || error.message === 'file-identity-changed'
+        || error.message === 'archive-append-pending' || error.message.startsWith('archive-integrity')
+        || (error as NodeJS.ErrnoException).code === 'ENOENT')) return false;
+      throw error;
+    }
   }
 
   #readProjectRequestLedger(runId: string, binding: Binding = this.#binding): RequestStatus {

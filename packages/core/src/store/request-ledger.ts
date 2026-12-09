@@ -72,6 +72,8 @@ export interface RequestEvent {
   eventId: string; runId: string; seq: number; kind: RequestEventKind;
   attemptId: string | null; activityId: string; createdAt: string;
   payload: string; hash: string;
+  /** Original ledger hash when recovered status omits unreadable file text. */
+  storedHash?: string;
 }
 export interface RequestStatus {
   run: RequestRun;
