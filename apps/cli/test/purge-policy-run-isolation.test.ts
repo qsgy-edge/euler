@@ -363,7 +363,7 @@ function seedProposalSearch(root: string) {
   } finally { probe.close(); }
 }
 
-async function seedFileReadback(root: string, projectRoot: string, queued: false | 'writer' | 'reader' = false) {
+async function seedFileReadback(root: string, projectRoot: string, queued: false | 'writer' | 'reader' | 'external' = false) {
   const probe = openProbe(openSandbox(root), budget, undefined, undefined, undefined, true);
   try {
     const files: FileCapability = { schema: 'file-capability@1', grantId: randomUUID(), binding: probe.binding,
@@ -418,14 +418,19 @@ async function seedFileReadback(root: string, projectRoot: string, queued: false
     const snapshotSource = probe.store.requestStatus(probe.activity, guidance.runId).assemblies.at(-1)!.sources[1]!;
     const target = queued === 'writer' ? capture(probe, queuedInput!, 'The forecast review is pending.')
       : capture(probe, writer.response, 'The cobalt report was prepared.');
-    if (queued) assert.ok(independentWriter.ledger.assemblies.every(a => !a.sources.some(s => s.locator === queuedInput!.locator)));
+    if (queued === 'writer' || queued === 'reader') assert.ok(independentWriter.ledger.assemblies.every(a => !a.sources.some(s => s.locator === queuedInput!.locator)));
     let interrupted: SourceAck | null = null;
-    if (!queued) {
+    if (!queued || queued === 'external') {
+      const readPath = queued === 'external' ? 'external.txt' : path.toUpperCase();
+      if (queued === 'external') {
+        writeFileSync(join(projectRoot, readPath), 'Unmanaged file, independent of the target.');
+        probe.store.activatePolicy(probe.activity, probe.binding.ownerId, archivedPolicyCopy(probe, target));
+      }
       const run = new AgentRun(probe.store, probe.activity, { binding: probe.binding, source: probe.archive, files }, route, budget);
       run.receive(randomUUID(), 'Read the saved report.');
       const request = run.nextModel()!, attempt = run.startModel(request, request.payload);
       assert.ok(run.maySend(attempt.attemptId, request.payload)); probe.transport.send(request.payload, attempt);
-      const call = { id: 'read-interrupted', name: 'file.read', arguments: { path: path.toUpperCase() } };
+      const call = { id: 'read-interrupted', name: 'file.read', arguments: { path: readPath } };
       run.finishModel(attempt.attemptId, { text: '', calls: [call], stop: 'tools' });
       const context = run.fileContext(call.id), host = createFileToolHost(async () => 'unavailable');
       const opened = await host.prepareFile!(context.call, context.capability, run.signal);
@@ -438,6 +443,7 @@ async function seedFileReadback(root: string, projectRoot: string, queued: false
         interrupted = probe.archive.lookup(sourceEventId('tool-result', run.runId, call.id));
         assert.ok(interrupted); assert.ok(!run.status().tools[0]!.result);
       } finally { opened.close(); }
+      if (queued === 'external') probe.store.activatePolicy(probe.activity, probe.binding.ownerId, 'Use the local inventory.');
     }
     return { target, first, nextRecord: queued === 'writer' ? targetMemory(probe).recordId : null, interrupted, readback: reader.result.source, snapshotSource, independent, otherText };
   } finally { probe.close(); }
@@ -607,6 +613,7 @@ const seeds = { runs: seedRuns, resume: seedResume, 'unpaired-resume': (root: st
   'catalog-redacted': (root: string, project: string) => seedCatalog(root, project, 'redacted'),
   'catalog-before-write': (root: string, project: string) => seedCatalog(root, project, 'before-write'),
   'unbound-file': (root: string, projectRoot: string) => seedFileReadback(root, projectRoot, 'writer'),
+  'external-read': (root: string, projectRoot: string) => seedFileReadback(root, projectRoot, 'external'),
   'retained-read': (root: string, projectRoot: string) => seedFileReadback(root, projectRoot, 'reader'),
   'candidate-reference': seedCandidateReference, 'no-claim': seedNoClaimCapture,
   'source.search': (root: string) => seedForegroundRetrieval(root, 'source.search'),
@@ -618,7 +625,7 @@ const seeds = { runs: seedRuns, resume: seedResume, 'unpaired-resume': (root: st
   'active-reference': (root: string) => seedPolicyReference(root, false),
   'historical-reference': (root: string) => seedPolicyReference(root, true) };
 
-type ProjectSeed = 'file-readback' | 'retained-read' | 'unbound-file' | 'catalog' | 'catalog-interrupted' | 'catalog-terminated' | 'catalog-before-write' | 'catalog-redacted' | 'catalog-overwrite';
+type ProjectSeed = 'external-read' | 'file-readback' | 'retained-read' | 'unbound-file' | 'catalog' | 'catalog-interrupted' | 'catalog-terminated' | 'catalog-before-write' | 'catalog-redacted' | 'catalog-overwrite';
 function seed<K extends keyof typeof seeds>(root: string, kind: K, ...args: K extends ProjectSeed ? [string] : []): Awaited<ReturnType<(typeof seeds)[K]>> {
   const result = spawnSync(process.execPath, [fileURLToPath(import.meta.url), 'seed', root, kind, ...args],
     { encoding: 'utf8', windowsHide: true, timeout: 30000 });
@@ -667,7 +674,7 @@ if (process.argv[2] === 'capture-queued') {
 } else if (process.argv[2] === 'seed') {
   const root = process.argv[3]!, kind = process.argv[4];
   assert.ok(kind && Object.hasOwn(seeds, kind));
-  console.log(JSON.stringify(kind === 'file-readback' || kind === 'retained-read' || kind === 'unbound-file' || kind === 'catalog' || kind === 'catalog-interrupted' || kind === 'catalog-terminated' || kind === 'catalog-before-write' || kind === 'catalog-redacted' || kind === 'catalog-overwrite' ? await seeds[kind](root, process.argv[5]!)
+  console.log(JSON.stringify(kind === 'external-read' || kind === 'file-readback' || kind === 'retained-read' || kind === 'unbound-file' || kind === 'catalog' || kind === 'catalog-interrupted' || kind === 'catalog-terminated' || kind === 'catalog-before-write' || kind === 'catalog-redacted' || kind === 'catalog-overwrite' ? await seeds[kind](root, process.argv[5]!)
     : kind === 'guidance' ? seedGuidance(root, process.argv[5]) : seeds[kind as Exclude<keyof typeof seeds, ProjectSeed>](root)));
 } else {
   test('purging historical policy A preserves both the independent identical reply and the assembly-only request', async () => {
@@ -1041,7 +1048,7 @@ if (process.argv[2] === 'capture-queued') {
     } finally { rmSync(sandbox.root, { recursive: true, force: true }); rmSync(projectRoot, { recursive: true, force: true }); }
   });
 
-  for (const kind of ['file-readback', 'retained-read'] as const) test(`purge of a controlled report includes its later authorized file.read result: ${kind}`, { skip: process.platform !== 'win32' }, async () => {
+  for (const kind of ['external-read', 'file-readback', 'retained-read'] as const) test(`purge of a controlled report includes its later authorized file.read result: ${kind}`, { skip: process.platform !== 'win32' }, async () => {
     const sandbox = createSandbox(), projectRoot = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-inventory-')));
     try {
       const { target, first, readback, snapshotSource, independent, otherText, interrupted } = seed(sandbox.root, kind, projectRoot);
@@ -1060,6 +1067,7 @@ if (process.argv[2] === 'capture-queued') {
         probe.store.auditStore(probe.activity);
         assert.throws(() => probe.store.readMemory(probe.activity, target.recordId));
         assert.equal(existsSync(removed), false);
+        if (kind === 'external-read') assert.equal(readFileSync(join(projectRoot, 'external.txt'), 'utf8'), 'Unmanaged file, independent of the target.');
         for (const ack of [...(interrupted ? [interrupted] : []), readback, snapshotSource]) assert.equal(probe.archive.lookup(ack.eventId), null);
         assert.equal(readFileSync(retained, 'utf8'), otherText);
         assert.deepEqual(fileIdentity(retained), independent.result.file!.identity);
