@@ -495,6 +495,14 @@ function resumeCommandCopies(rows: Map<string, Row[]>, carriers: PurgeCarrier[])
   return { pairs, unresolved, unpaired };
 }
 
+// A UTF-8 read can omit its leading BOM from text while counting its three bytes.
+function fileReceiptContent(text: string, byteLength: number): string | undefined {
+  const delivered = Buffer.byteLength(text);
+  if (delivered === byteLength) return text;
+  if (delivered + 3 === byteLength) return '\uFEFF' + text;
+  return undefined;
+}
+
 // A file receipt names a physical file, not a version. Match the read to a
 // completed registered write before its admission, and verify the delivered bytes.
 function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence: ArchiveEvidence,
@@ -628,14 +636,14 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
       const raw = ack && evidence.bodies.get(ack.locator), envelope = raw && JSON.parse(raw);
       const frozen = event.kind === 'file-reconciled' ? raw === JSON.stringify(receipt)
         : envelope?.outcome === 'success' && envelope.callId === callId && envelope.modelResult === JSON.stringify(receipt);
-      const admission = start?.admission;
+      const admission = start?.admission, content = fileReceiptContent(receipt.text, receipt.byteLength);
       const verified = Boolean(candidates.length === 1 && start && admission?.operation === 'file.read' && ack && version && completed && completed.order < start.order
-        && completed.text === receipt.text
+        && content !== undefined && completed.text === content
         && relative(admission.target.path, carrier.file.path) === ''
         && JSON.stringify(admission.target.identity) === JSON.stringify(receipt.identity)
         && JSON.stringify(admission.root) === JSON.stringify(carrier.output?.root) && relative(admission.target.parent.path, carrier.output!.parent.path) === ''
         && JSON.stringify(admission.target.parent.identity) === JSON.stringify(carrier.output!.parent.identity)
-        && version.bytes === receipt.byteLength && Buffer.byteLength(receipt.text) === receipt.byteLength && version.hash === sha256(receipt.text) && frozen);
+        && version.bytes === receipt.byteLength && version.hash === sha256(content) && frozen);
       reads.push({ writers: candidates, source: ack, runId, verified });
     }
   }
@@ -679,13 +687,14 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
           if (!possible.length) continue;
           const writer = possible[0]!, proof = writer.writeProof;
           const completed = orders.get(proof?.completedEventId ?? '');
+          const content = fileReceiptContent(receipt.text, receipt.byteLength);
           // The retained card and result identify the reader. Only an already completed, unique
           // write matching that physical target and the delivered bytes can establish its origin.
           const verified = possible.length === 1 && proof !== undefined && copy.existingIdentity !== null
             && completed !== undefined && completed < beforeRead
             && writer.ownerId === source.binding.ownerId && writer.projectId === source.binding.projectId
             && relative(writer.path, copy.path) === '' && copy.existingIdentity.dev === receipt.identity.dev && copy.existingIdentity.ino === receipt.identity.ino
-            && receipt.byteLength === Buffer.byteLength(receipt.text) && proof.bytes === receipt.byteLength && proof.hash === sha256(receipt.text);
+            && content !== undefined && proof.bytes === receipt.byteLength && proof.hash === sha256(content);
           reads.push({ writers: possible, source: entry.source, runId, verified });
         }
       }
@@ -1550,8 +1559,10 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
         if (receipt?.outcome === 'success' && typeof receipt.callId === 'string' && typeof receipt.modelResult === 'string')
           receipt = JSON.parse(receipt.modelResult);
       } catch { continue; } // Tool output can contain arbitrary non-JSON text.
-      if (typeof receipt?.text !== 'string' || !receipt.identity || receipt.byteLength !== Buffer.byteLength(receipt.text)) continue;
-      const version = JSON.stringify([receipt.identity.dev, receipt.identity.ino, receipt.byteLength, sha256(receipt.text)]);
+      if (typeof receipt?.text !== 'string' || !receipt.identity) continue;
+      const content = fileReceiptContent(receipt.text, receipt.byteLength);
+      check(content !== undefined, 'purge-file-read-ownership-unresolved');
+      const version = JSON.stringify([receipt.identity.dev, receipt.identity.ino, receipt.byteLength, sha256(content)]);
       check(!affectedFileVersions.has(version), 'purge-file-read-ownership-unresolved');
     }
   }

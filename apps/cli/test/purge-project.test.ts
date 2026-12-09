@@ -32,11 +32,11 @@ function seed(writers: number, decision: string, sourceCopy: 'text' | 'qualified
     close: () => { store.close(); rmSync(sandbox.root, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); } };
 }
 
-test('restoring a snapshot cannot silently omit a later file.read copy when purging its writer', { skip: process.platform !== 'win32' }, async t => {
+for (const bom of [false, true]) test(`restoring a snapshot cannot silently omit a later file.read copy when purging its writer, BOM=${bom}`, { skip: process.platform !== 'win32' }, async t => {
   const sandbox = createSandbox(), root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-restored-output-')));
   t.after(() => { rmSync(sandbox.root, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); });
   const fileWorker = 'apps/cli/test/support/backup-file-worker.ts';
-  const content = 'Independently rendered synthetic report.';
+  const content = (bom ? '\uFEFF' : '') + 'Independently rendered synthetic report.';
   worker(sandbox.root, fileWorker, root, 'approved', content);
   const { recordId } = worker(sandbox.root, 'apps/cli/test/support/purge-worker.ts', 'project-output', 'qualified');
   const saved = runBackupCli(sandbox.root, 'backup');
