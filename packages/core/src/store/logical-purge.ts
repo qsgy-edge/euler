@@ -60,7 +60,7 @@ export interface PurgeCarrierSelection {
 }
 export interface PurgeManifest {
   schema: 'purge-manifest@1'; recordId: string; records: MemoryRecord[];
-  database: { table: string; count: number; rows: { rowid: number; hash: string; action: 'delete' | 'redact-ledger' | 'rotate-attempt' | 'redact-and-rotate-attempt' | 'detach-batch' | 'narrow-recovery-reads' | 'seal-recovery-owners' }[] }[];
+  database: { table: string; count: number; rows: { rowid: number; hash: string; action: 'delete' | 'redact-ledger' | 'rotate-attempt' | 'redact-and-rotate-attempt' | 'detach-batch' | 'narrow-recovery-reads' | 'seal-recovery-owners' | 'purge-task-content' | 'redact-stream' | 'rotate-owner' | 'retain-owner-receipt' }[] }[];
   inventory: { tables: string[]; sources: BoundSource[]; carriers: { role: PurgeCarrier['role']; file: BoundFile; hash: string; bytes: number }[] };
   carriers: PurgeCarrierSelection[]; backups: SnapshotCleanupManifest[];
   ownerPolicyVersions?: { ownerId: string; storeId: string; version: number; contentHash: string }[];
@@ -485,7 +485,7 @@ function resumeCommandCopies(rows: Map<string, Row[]>, carriers: PurgeCarrier[])
       if (input?.source && sameBinding(command.source!.binding, input.source.binding) && input.content === parsed.input) {
         pairs.set(locator, input.source.locator); pairs.set(input.source.locator, locator);
       } else {
-        unpaired.push(parsed.input);
+        unpaired.push(command.content!.slice(8), parsed.input);
         for (const { parent, source } of firstInputs.values())
           if (parent === parsed.relatedRunId && sameBinding(command.source!.binding, source.binding) && source.contentHash === sha256(parsed.input))
             unresolved.push([locator, source.locator]);
@@ -1544,9 +1544,23 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     const value = JSON.stringify(reads);
     if (value !== row.coverage) recoveryUpdates.push({ table: 'store_recovery_reads', row, value });
   }
+  const changedTasks = new Set((selected.get('intent_events') ?? []).map(row => row.intent_id));
+  const changedStreams = new Map((selected.get('request_runs') ?? []).map(row => [row.stream_id, row]));
   const database: PurgeManifest['database'] = [...selected].map(([table, chosen]) => ({ table, count: chosen.length,
     rows: chosen.map(row => ({ rowid: Number(row._rowid), hash: sha256(JSON.stringify(row)),
-      action: (PURGE_DATABASE_INVENTORY.ledger as readonly string[]).includes(table) ? 'redact-ledger' as const : 'delete' as const })) }));
+      action: (PURGE_DATABASE_INVENTORY.ledger as readonly string[]).includes(table) ? 'redact-ledger' as const
+        : table === 'memory_events' && safeOwnerReceipt(row) ? 'retain-owner-receipt' as const : 'delete' as const })) }));
+  const taskRows = db.prepare("SELECT rowid AS _rowid,* FROM intent_tasks WHERE content_state='intact' ORDER BY rowid").all().filter(row => changedTasks.has(row.task_id));
+  const streamRows = db.prepare('SELECT rowid AS _rowid,* FROM execution_streams ORDER BY rowid').all().filter(row => changedStreams.has(row.stream_id));
+  for (const [table, changed, action] of [['intent_tasks', taskRows, 'purge-task-content'], ['execution_streams', streamRows, 'redact-stream']] as const) {
+    if (changed.length) database.push({ table, count: changed.length, rows: changed.map(row => ({ rowid: Number(row._rowid), hash: sha256(JSON.stringify(row)), action })) });
+  }
+  for (const stream of streamRows) if (stream.owner_kind === 'job' && tokens.has(String(stream.owner_id))) {
+    const item = database.find(t => t.table === 'request_runs')!;
+    for (const row of rows.get('request_runs')!) if (row.stream_id === stream.stream_id && row.redacted && !item.rows.some(r => r.rowid === row._rowid))
+      item.rows.push({ rowid: Number(row._rowid), hash: sha256(JSON.stringify(row)), action: 'rotate-owner' });
+    item.count = item.rows.length;
+  }
   for (const table of ['request_attempts', 'execution_events', 'request_events']) {
     const rotating = rotateAttempts.flatMap(id => db.prepare(`SELECT rowid AS _rowid,* FROM ${table} WHERE attempt_id=? ORDER BY rowid`).all(id));
     if (!rotating.length) continue;

@@ -115,7 +115,7 @@ function seedCandidateReference(root: string, kind: 'payload' | 'assembly' | 'pa
   } finally { a.close(); }
 }
 
-function seedResume(root: string, legacy = false, unpaired: false | 'structured' | 'shared-text' | 'nested-text' | 'old-command' = false) {
+function seedResume(root: string, legacy = false, unpaired: false | 'structured' | 'shared-text' | 'nested-text' | 'target-id' | 'old-command' = false) {
   const probe = openProbe(openSandbox(root), budget, undefined, undefined, undefined, true);
   try {
     const host = { binding: probe.binding, source: probe.archive };
@@ -126,10 +126,11 @@ function seedResume(root: string, legacy = false, unpaired: false | 'structured'
       const target = targetMemory(probe);
       let input: string;
       if (unpaired === 'shared-text') input = probe.archive.read(target.source).text;
+      else if (unpaired === 'target-id') input = 'Continue the unrelated request.';
       else if (unpaired === 'nested-text') input = JSON.stringify({ notes: [{ message: target.content }] });
       else input = JSON.stringify({ recordId: target.recordId, revisionId: target.revisionId, content: target.content });
       if (unpaired === 'shared-text') probe.archive.append(randomUUID(), input);
-      const raw = JSON.stringify({ ...recovery, relatedRunId: randomUUID(), input });
+      const raw = JSON.stringify({ ...recovery, relatedRunId: unpaired === 'target-id' ? target.recordId : randomUUID(), input });
       const command = probe.archive.append(sourceEventId('resume-command', randomUUID()), '/resume ' +
         (unpaired === 'old-command' ? raw.slice(0, -1) + ',"input":"unrelated delivery"}' : raw));
       return { command, target, parent: probe.store.requestStatus(probe.activity, parent.runId) };
@@ -599,7 +600,7 @@ function seedGuidance(root: string, manualRoot?: string) {
   } finally { probe.close(); }
 }
 
-const seeds = { runs: seedRuns, resume: seedResume, 'unpaired-resume': (root: string) => seedResume(root, false, 'structured'), 'shared-resume': (root: string) => seedResume(root, false, 'shared-text'), 'old-resume': (root: string) => seedResume(root, false, 'old-command'), 'nested-resume': (root: string) => seedResume(root, false, 'nested-text'), 'legacy-resume': (root: string) => seedResume(root, true), 'interrupted-reply': seedInterruptedReply,
+const seeds = { runs: seedRuns, resume: seedResume, 'unpaired-resume': (root: string) => seedResume(root, false, 'structured'), 'shared-resume': (root: string) => seedResume(root, false, 'shared-text'), 'id-resume': (root: string) => seedResume(root, false, 'target-id'), 'old-resume': (root: string) => seedResume(root, false, 'old-command'), 'nested-resume': (root: string) => seedResume(root, false, 'nested-text'), 'legacy-resume': (root: string) => seedResume(root, true), 'interrupted-reply': seedInterruptedReply,
   'retained-grant': (root: string) => seedInterruptedReply(root, true), 'proposal-search': seedProposalSearch, 'file-readback': seedFileReadback, catalog: seedCatalog, 'catalog-interrupted': (root: string, project: string) => seedCatalog(root, project, 'open'),
   'catalog-terminated': (root: string, project: string) => seedCatalog(root, project, 'terminated'),
   'catalog-overwrite': (root: string, project: string) => seedCatalog(root, project, 'overwrite'),
@@ -901,7 +902,7 @@ if (process.argv[2] === 'capture-queued') {
     } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
   });
 
-  for (const kind of ['resume', 'legacy-resume', 'unpaired-resume', 'shared-resume', 'nested-resume', 'old-resume'] as const) test(`purge resolves only bound command and input archives: ${kind}`, async () => {
+  for (const kind of ['resume', 'legacy-resume', 'unpaired-resume', 'shared-resume', 'nested-resume', 'old-resume', 'id-resume'] as const) test(`purge resolves only bound command and input archives: ${kind}`, async () => {
     const sandbox = createSandbox();
     try {
       const { command, target, parent } = seed(sandbox.root, kind);
