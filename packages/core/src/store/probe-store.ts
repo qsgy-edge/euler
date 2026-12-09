@@ -7642,15 +7642,7 @@ export class ProbeStore {
       let owners: SnapshotRecoveryPlan['owners'], controlledFiles: ControlledFile[];
       const sourceReads: NonNullable<SnapshotRecoveryPlan['sourceReads']> = {};
       try {
-        const boundary = snapshot.prepare('SELECT event_id FROM request_events ORDER BY rowid DESC LIMIT 1').get();
-        controlledFiles = preparation.controlledFiles.map(file => {
-          const proof = file.publicationReceipt;
-          if (!boundary || !proof) return file;
-          const ordered = this.#db.prepare(`SELECT 1 FROM request_events b, request_events p WHERE b.event_id=? AND
-            ((p.event_id=? AND b.rowid<p.rowid) OR (p.event_id=? AND b.rowid<=p.rowid))`).get(
-            boundary.event_id!, proof.preparedEventId, proof.afterEventId ?? null);
-          return ordered ? { ...file, publicationReceipt: { ...proof, afterEventId: String(boundary.event_id) } } : file;
-        });
+        controlledFiles = this.#recoveryPublications(preparation.controlledFiles, snapshot, this.#db);
         const all = [this.#db, snapshot].flatMap(database => [
           ...database.prepare('SELECT owner_kind AS kind,owner_id FROM execution_streams').all(),
           ...database.prepare("SELECT 'session' AS kind,session_id AS owner_id FROM sessions").all(),
@@ -7675,9 +7667,21 @@ export class ProbeStore {
     });
   }
 
+  #recoveryPublications(files: ControlledFile[], snapshot: DatabaseSync, current: DatabaseSync): ControlledFile[] {
+    const boundary = snapshot.prepare('SELECT event_id FROM request_events ORDER BY rowid DESC LIMIT 1').get();
+    return files.map(file => {
+      const proof = file.publicationReceipt;
+      if (!boundary || !proof) return file;
+      const ordered = current.prepare(`SELECT 1 FROM request_events b, request_events p WHERE b.event_id=? AND
+        ((p.event_id=? AND b.rowid<p.rowid) OR (p.event_id=? AND b.rowid<=p.rowid))`).get(
+        boundary.event_id!, proof.preparedEventId, proof.afterEventId ?? null);
+      return ordered ? { ...file, publicationReceipt: { ...proof, afterEventId: String(boundary.event_id) } } : file;
+    });
+  }
+
   // A legacy prepared operation already froze both database generations. Reopen its
   // pre-restore database (including its WAL) on the private stage, never on the originals.
-  #legacyPreparedReads(plan: SnapshotRecoveryPlan): NonNullable<SnapshotRecoveryPlan['sourceReads']> {
+  #completeLegacyPlan(plan: SnapshotRecoveryPlan): void {
     const inventory = inspectSnapshotFiles(plan.original, recoveryFileNames(plan));
     const originalBytes = (file: SnapshotFile) => {
       const entry = inventory.find(item => item.name === file.name);
@@ -7713,7 +7717,8 @@ export class ProbeStore {
           const bytes = selected ? readFileSync(join(plan.snapshot.directory.path, selected.name)) : originalBytes(original!);
           reads[owner.binding.sessionId] = freezeSourceReads(plan.operationId, selected ? snapshot : current, current, owner, bytes);
         }
-        return reads;
+        plan.sourceReads = reads;
+        plan.controlledFiles = this.#recoveryPublications(plan.controlledFiles, snapshot, current);
       } finally { snapshot.close(); }
     } finally { current.close(); resetSidecars(); }
   }
@@ -7725,7 +7730,7 @@ export class ProbeStore {
       check(this.#assertCoordinator(coordinator).state === 'exclusive', 'maintenance-not-exclusive');
       verifySnapshot(plan.snapshot);
       const legacyPrepared = plan.sourceReads === undefined;
-      if (legacyPrepared) plan.sourceReads = this.#legacyPreparedReads(plan);
+      if (legacyPrepared) this.#completeLegacyPlan(plan);
       restoreFile(plan.stage, readFileSync(join(plan.snapshot.directory.path, 'store.sqlite')));
       const stage = new DatabaseSync(plan.stage.path);
       try {

@@ -1,6 +1,6 @@
 import { types } from 'node:util';
 import { randomUUID } from 'node:crypto';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { DEFAULT_BUDGET, check, sha256, sourceEventId } from '../contracts.ts';
 import type { SourceAck } from '../contracts.ts';
 import type { Activity, BoundFile, ProbeStore } from '../store/probe-store.ts';
@@ -209,7 +209,7 @@ export class GuidanceSession {
         try {
           const file = this.#files.read(path, root, true);
           if (file) {
-            if (scope.kind === 'project' && file.locator === join(root, 'AGENTS.md')) {
+            if (scope.kind === 'project' && relative(file.locator, join(root, 'AGENTS.md')) === '') {
               observedPublications.push(...this.#store.observedRulePublications(this.#activity, scope.id, file));
             }
             guidance.push({ ...file, kind: 'agents', ownerId: membership.ownerId, scope, targets: appliesTo, depth });

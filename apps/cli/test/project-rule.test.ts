@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -267,10 +267,17 @@ test('a post-snapshot publication is observed by a new reader after restore and 
   assert.equal((await recovered.exit).code, 0, JSON.stringify(recovered.observations));
   const created = start(['session-create', '--sandbox', sandbox]); assert.equal((await created.exit).code, 0);
   const session = (created.observations.find(o => o.event === 'session-created')!.binding as { sessionId: string }).sessionId;
+  renameSync(file, join(root, 'agents.md'));
   const route = await modelRoute(t, root, () => done);
   const reader = start(['session', '--sandbox', sandbox, '--session', session, '--transport-config', route], localEnv);
   await reader.waitFor('session-ready'); await sendCommand(reader, bind, 'session-bound');
   assert.equal((await sendCommand(reader, 'Read the restored local instructions.', 'session-result')).terminal, 'completed');
+  const archive = readFileSync(join(sandbox, 'session-' + session + '.jsonl'), 'utf8');
+  assert.ok(archive.trimEnd().split('\n').some(line => {
+    const body = JSON.parse(line).text;
+    return body?.startsWith('{"schema":"instruction-snapshot@1",') && JSON.parse(body).observedPublications?.length === 1;
+  }));
+  renameSync(join(root, 'agents.md'), file);
   const append = await sendCommand(reader, '设为项目规则：' + other, 'file-approval');
   assert.equal((await sendCommand(reader, String(append.command), 'project-rule-result')).saved, true);
   reader.command('/exit'); assert.equal((await reader.exit).code, 0);
