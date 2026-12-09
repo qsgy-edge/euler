@@ -1,0 +1,86 @@
+import type { DatabaseSync } from 'node:sqlite';
+import { relative } from 'node:path';
+import { check, sha256 } from '../contracts.ts';
+import type { ControlledFile, FileAdmission, FileReceipt } from '../context/file-contract.ts';
+
+// Membership alone controls physical inventory. A historical version can explain a surviving
+// delivery after its file is gone, but is never a reason to open or unlink a path.
+export const fileProvenanceDDL = `
+CREATE TABLE file_versions (
+  run_id TEXT NOT NULL, call_id TEXT NOT NULL, registration TEXT NOT NULL, digest TEXT NOT NULL,
+  PRIMARY KEY(run_id,call_id)
+) STRICT;
+CREATE TABLE controlled_file_writes (
+  run_id TEXT NOT NULL, call_id TEXT NOT NULL, PRIMARY KEY(run_id,call_id),
+  FOREIGN KEY(run_id,call_id) REFERENCES file_versions(run_id,call_id)
+) STRICT;
+CREATE TABLE file_version_reads (
+  session_id TEXT NOT NULL, event_id TEXT NOT NULL, reader_run TEXT NOT NULL, call_id TEXT NOT NULL,
+  result_hash TEXT NOT NULL, writer_run TEXT NOT NULL, writer_call TEXT NOT NULL,
+  PRIMARY KEY(session_id,event_id),
+  FOREIGN KEY(writer_run,writer_call) REFERENCES file_versions(run_id,call_id)
+) STRICT;
+` + ['file_versions','controlled_file_writes','file_version_reads'].map(table => `
+CREATE TRIGGER owned_${table}_insert BEFORE INSERT ON ${table}
+WHEN euler_store_writer()!=1 BEGIN SELECT RAISE(ABORT,'store-owned-identity'); END;
+CREATE TRIGGER immutable_${table}_update BEFORE UPDATE ON ${table} BEGIN SELECT RAISE(ABORT,'append-only'); END;
+CREATE TRIGGER immutable_${table}_delete BEFORE DELETE ON ${table}
+WHEN euler_purge_writer()!=1 BEGIN SELECT RAISE(ABORT,'append-only'); END;
+`).join('');
+
+export function fileReceiptContent(text: string, byteLength: number): string | undefined {
+  const delivered = Buffer.byteLength(text);
+  if (delivered === byteLength) return text;
+  if (delivered + 3 === byteLength) return '\uFEFF' + text;
+  return undefined;
+}
+
+export function fileVersion(row: Record<string, unknown>) {
+  check(typeof row.registration === 'string' && sha256(row.registration) === row.digest, 'file-cleanup-evidence-gap');
+  const version: ControlledFile = JSON.parse(row.registration);
+  const proof = version.writeProof;
+  check(version.runId === row.run_id && version.callId === row.call_id && version.identity && version.source
+    && version.state === 'recorded' && version.started && proof && typeof proof.grantLocator === 'string'
+    && typeof proof.responseLocator === 'string' && /^[a-f0-9]{64}$/u.test(proof.hash)
+    && Number.isSafeInteger(proof.bytes) && proof.bytes >= 0, 'file-cleanup-evidence-gap');
+  return { ...version, writeProof: proof };
+}
+
+export function physicalVersions(db: DatabaseSync) {
+  return db.prepare('SELECT v.* FROM file_versions v JOIN controlled_file_writes w USING(run_id,call_id) ORDER BY v.run_id,v.call_id').all();
+}
+
+// Reserve the address and digest of this delivery before appending it. A reservation without
+// matching archive bytes is not a delivery. Missing or overlapping intervals prove no edge.
+export function reserveFileRead(db: DatabaseSync, sessionId: string, runId: string, eventId: string, resultHash: string,
+  admission: FileAdmission, admissionId: string, receipt: FileReceipt) {
+  check(admission.target.identity && admission.target.identity.dev === receipt.identity.dev
+    && admission.target.identity.ino === receipt.identity.ino, 'file-receipt-mismatch');
+  if (typeof receipt.text !== 'string') return;
+  const content = fileReceiptContent(receipt.text, receipt.byteLength);
+  if (content === undefined) return;
+  const order = db.prepare('SELECT rowid AS ordinal FROM request_events WHERE event_id=? AND run_id=?');
+  const beforeRead = order.get(admissionId,runId)?.ordinal;
+  if (typeof beforeRead !== 'number') return;
+  const prior = db.prepare('SELECT * FROM file_version_reads WHERE session_id=? AND event_id=?').get(sessionId,eventId);
+  if (prior) {
+    check(prior.reader_run === runId && prior.call_id === admission.callId && prior.result_hash === resultHash, 'file-receipt-mismatch');
+    return;
+  }
+  const candidates = physicalVersions(db).map(fileVersion).filter(w => w.identity!.dev === receipt.identity.dev && w.identity!.ino === receipt.identity.ino);
+  const intervals = candidates.map(w => ({ w, start: order.get(w.writeProof!.startedEventId ?? '', w.runId)?.ordinal,
+    end: order.get(w.writeProof!.completedEventId ?? '', w.runId)?.ordinal }));
+  const current = intervals.find(i => typeof i.start === 'number' && typeof i.end === 'number' && i.start < i.end && i.end < beforeRead
+    && intervals.every(j => j === i || typeof j.end === 'number' && j.end < Number(i.start)));
+  if (!current) return;
+  const w = current.w;
+  if (w.ownerId !== admission.source.binding.ownerId || w.projectId !== admission.source.binding.projectId
+    || relative(w.path, admission.target.path) !== '' || relative(w.root.path, admission.root.path) !== ''
+    || w.root.identity.dev !== admission.root.identity.dev || w.root.identity.ino !== admission.root.identity.ino
+    || relative(w.parent.path, admission.target.parent.path) !== '' || JSON.stringify(w.parent.identity) !== JSON.stringify(admission.target.parent.identity)
+    || w.writeProof!.hash !== sha256(content) || w.writeProof!.bytes !== receipt.byteLength) return;
+  const live = db.prepare('SELECT redacted FROM request_runs WHERE run_id=?').get(w.runId);
+  if (live?.redacted !== 0) return;
+  db.prepare('INSERT INTO file_version_reads VALUES (?,?,?,?,?,?,?)')
+    .run(sessionId,eventId,runId,admission.callId,resultHash,w.runId,w.callId);
+}

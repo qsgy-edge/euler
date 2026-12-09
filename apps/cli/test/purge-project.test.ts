@@ -50,11 +50,54 @@ for (const mode of ['file.read', 'BOM', 'later-catalog', 'later-activation']) te
   assert.equal(restored.status, 0, restored.stderr + restored.stdout);
   worker(sandbox.root, 'apps/cli/test/support/backup-worker.ts', 'discard-recovery', restored.events.find(e => e.event === 'snapshot-restored')!.receipt.operationId);
   const purge = runBackupCli(sandbox.root, 'purge', ['--record', recordId]);
-  assert.equal(purge.events.some(e => e.event === 'purge-preview'), false);
-  assert.equal(purge.events.find(e => e.event === 'purge-rejected')?.reason, 'purge-file-read-ownership-unresolved');
+  const preview = purge.events.find(e => e.event === 'purge-preview');
+  if (skill) {
+    assert.equal(preview, undefined);
+    assert.equal(purge.events.find(e => e.event === 'purge-rejected')?.reason, 'purge-file-read-ownership-unresolved');
+  } else {
+    assert.ok(preview, purge.stdout);
+    const manifest = preview.manifest as import('@euler/core').PurgeManifest;
+    assert.ok(manifest.carriers.some(c => c.entries.some(e => e.id === readback.eventId && e.hash === readback.hash)));
+    assert.equal(manifest.database.find(t => t.table === 'file_version_reads')?.count, 1);
+  }
   assert.equal(readFileSync(join(root, name), 'utf8'), content);
   const archive = join(sandbox.root, 'session-' + readback.binding.sessionId + '.jsonl');
   assert.ok(readFileSync(archive, 'utf8').includes(readback.eventId));
+});
+
+test('a read of a retired file version remains attributable without giving it deletion authority', { skip: process.platform !== 'win32' }, async t => {
+  const sandbox = createSandbox(), root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-retired-version-')));
+  t.after(() => { rmSync(sandbox.root, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); });
+  const operate = (text: string, mode: string) => worker(sandbox.root, 'apps/cli/test/support/backup-file-worker.ts', root, 'approved', text, mode);
+  const a = operate('First version.', 'remember-grant'), reader = operate('First version.', 'later-read');
+  const b = operate('Second version.', 'remember-grant'), file = join(root, 'result.md');
+  const purge = async (id: string, removesFile: boolean, removesRead: boolean) => {
+    const cli = startCli(['purge', '--sandbox', sandbox.root, '--record', id]);
+    try {
+      const plan = await cli.waitFor('purge-preview');
+      const manifest = plan.manifest as import('@euler/core').PurgeManifest;
+      assert.equal(manifest.carriers.some(c => c.file.path === file), removesFile);
+      assert.equal(manifest.database.find(t => t.table === 'file_versions')?.count, 1);
+      assert.equal(manifest.database.find(t => t.table === 'file_version_reads')?.count ?? 0, removesRead ? 1 : 0);
+      assert.equal(manifest.carriers.some(c => c.entries.some(e => e.id === reader.readback.eventId && e.hash === reader.readback.hash)), removesRead);
+      await sendCommand(cli, String(plan.phrase), 'purge-result');
+      assert.equal((await sendCommand(cli, 'cleanup', 'purge-result')).status, 'controlled-complete');
+    } finally { cli.child.stdin.end(); await cli.exit; }
+  };
+  await purge(b.target, true, false);
+  assert.equal(existsSync(file), false);
+  const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'), { readOnly: true });
+  try {
+    assert.equal(db.prepare('SELECT count(*) AS n FROM controlled_file_writes').get()!.n, 0);
+    const versions = db.prepare('SELECT * FROM file_versions').all(), reads = db.prepare('SELECT * FROM file_version_reads').all();
+    assert.deepEqual(versions.map(v => v.run_id), [a.runId]);
+    assert.deepEqual(reads.map(r => [r.reader_run,r.event_id,r.writer_run]), [[reader.runId,reader.readback.eventId,a.runId]]);
+    assert.ok(!JSON.stringify([versions,reads]).includes('First version.'));
+  } finally { db.close(); }
+  writeFileSync(file, 'Independently created replacement.');
+  await purge(a.target, false, true);
+  assert.equal(readFileSync(file, 'utf8'), 'Independently created replacement.');
+  assert.ok(!readFileSync(join(sandbox.root, 'session-' + reader.readback.binding.sessionId + '.jsonl'), 'utf8').includes(reader.readback.eventId));
 });
 
 function setup(writers = 1, decision = 'approved', paths: string[] = []) {

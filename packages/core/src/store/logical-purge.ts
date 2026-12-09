@@ -7,6 +7,7 @@ import type { SourceAck } from '../contracts.ts';
 import { recoveryReadKey, readRecoveryCoverage } from './snapshot-recovery.ts';
 import type { BoundFile, BoundSource, MemoryRecord, SourceSearchHit, SourceUnitExcerpt } from './probe-store.ts';
 import type { ControlledFile, FileAdmission, FilePresentation, FileReceipt } from '../context/file-contract.ts';
+import { fileReceiptContent, fileVersion } from './file-provenance.ts';
 import type { InstructionSnapshot } from '../context/guidance-session.ts';
 import type { SnapshotCleanupManifest } from './snapshots.ts';
 import { parseAnalysisArtifact } from '../context/analysis-artifacts.ts';
@@ -17,7 +18,7 @@ import { inspectPurgeJson, type PurgeJsonNode } from './purge-json.ts';
 export const PURGE_DATABASE_INVENTORY = {
   control: ['intent_tasks', 'schema_meta', 'owner_fences', 'maintenance_residuals', 'owner_activities', 'sessions', 'projects',
     'project_resources', 'workspaces', 'workspace_projects', 'memory_scopes', 'source_projection_health',
-    'store_recovery_events', 'store_recovery_reads', 'store_recovered_owners', 'execution_streams', 'execution_events', 'controlled_file_writes'],
+    'store_recovery_events', 'store_recovery_reads', 'store_recovered_owners', 'execution_streams', 'execution_events', 'controlled_file_writes', 'file_versions', 'file_version_reads'],
   content: ['owner_policies', 'project_rule_publications', 'session_project_bindings', 'intent_events', 'intent_heads', 'memory_discovery_grants', 'memory_discovery_projects',
     'memory_discovery_targets', 'source_query_receipts', 'memory_records', 'memory_revisions', 'memory_applicability',
     'capture_scope_sources', 'capture_scope_resolutions', 'capture_jobs', 'compartments', 'capture_work', 'provenance_refs', 'memory_heads', 'memory_events',
@@ -496,22 +497,21 @@ function resumeCommandCopies(rows: Map<string, Row[]>, carriers: PurgeCarrier[])
   return { pairs, unresolved, unpaired };
 }
 
-// A UTF-8 read can omit its leading BOM from text while counting its three bytes.
-function fileReceiptContent(text: string, byteLength: number): string | undefined {
-  const delivered = Buffer.byteLength(text);
-  if (delivered === byteLength) return text;
-  if (delivered + 3 === byteLength) return '\uFEFF' + text;
-  return undefined;
-}
-
 // A file receipt names a physical file, not a version. Match the read to a
 // completed registered write before its admission, and verify the delivered bytes.
 function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence: ArchiveEvidence,
   snapshots: Map<SQLInputValue, { source: SourceAck; snapshot: InstructionSnapshot }>, assemblyIds: Map<Row, SQLInputValue>,
-  retainedCards: RetainedPresentation[], recordedReads: ReadonlySet<string>, retainedAttempts: ReadonlyMap<string, Record<string, SQLInputValue>>) {
+  retainedCards: RetainedPresentation[], recordedReads: ReadonlySet<string>, retainedAttempts: ReadonlyMap<string, Record<string, SQLInputValue>>,
+  versions: ControlledFile[]) {
   const reads: { writers: ControlledFile[]; source: SourceAck | undefined; runId: string; verified: boolean }[] = [];
-  const files = carriers.filter(c => c.role === 'project-output').map(carrier => ({ carrier,
-    writers: carrier.entries.map(e => e.value as ControlledFile).filter(w => typeof w.runId === 'string') }));
+  const groups = new Map<string, { carrier: Pick<PurgeCarrier,'file' | 'output'>; writers: ControlledFile[] }>();
+  for (const writer of versions) {
+    const key = JSON.stringify([writer.identity!.dev, writer.identity!.ino]);
+    const group = groups.get(key) ?? { carrier: { file: { path: writer.path, identity: writer.identity! },
+      output: { root: writer.root, parent: writer.parent } }, writers: [] };
+    group.writers.push(writer); groups.set(key, group);
+  }
+  const files = [...groups.values()];
   type CatalogCall = { callId: string; runId: string; argumentsHash: string; declaration: SourceAck };
   const catalogCalls = new Map<string, CatalogCall>();
   const settledCatalogs = new Set<string>();
@@ -1262,8 +1262,32 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
   }
   const resume = resumeCommandCopies(rows, carriers);
   const assemblyIds = assemblyEventIds(rows);
+  const versions = db.prepare('SELECT rowid AS _rowid,* FROM file_versions ORDER BY rowid').all().map(row => ({ row, writer: fileVersion(row) }));
+  const edges = db.prepare('SELECT rowid AS _rowid,* FROM file_version_reads ORDER BY rowid').all();
+  const archivedTools = new Map(carriers.flatMap(c => c.role !== 'source' ? [] : c.entries
+    .filter(e => e.source && (e.value as { role: string }).role === 'tool').map(e => [e.source!.locator, e] as const)));
+  const delivery = (row: Row) => evidence.sources.get(String(row.event_id))?.find(s => s.binding.sessionId === row.session_id);
+  const witnessed = new Map<string, { writers: ControlledFile[]; source: SourceAck; runId: string; verified: boolean }>();
+  for (const edge of edges) {
+    const source = delivery(edge);
+    if (!source) continue; // Reserved address whose archive append did not complete.
+    const writer = versions.find(v => v.writer.runId === edge.writer_run && v.writer.callId === edge.writer_call)?.writer;
+    const body = evidence.bodies.get(source.locator), run = String(edge.reader_run), call = String(edge.call_id);
+    check(writer && body && archivedTools.has(source.locator) && source.contentHash === edge.result_hash
+      && sha256(body) === edge.result_hash, 'purge-file-read-ownership-unresolved');
+    const envelope = JSON.parse(body), reconciled = source.eventId === sourceEventId('file-reconciliation',run,call);
+    check(reconciled || source.eventId === sourceEventId('tool-result',run,call) && envelope.callId === call && envelope.outcome === 'success',
+      'purge-file-read-ownership-unresolved');
+    const receipt: FileReceipt = reconciled ? envelope : JSON.parse(envelope.modelResult);
+    const content = typeof receipt.text === 'string' ? fileReceiptContent(receipt.text,receipt.byteLength) : undefined;
+    check(content !== undefined && receipt.identity.dev === writer.identity!.dev && receipt.identity.ino === writer.identity!.ino
+      && receipt.byteLength === writer.writeProof!.bytes && sha256(content) === writer.writeProof!.hash, 'purge-file-read-ownership-unresolved');
+    witnessed.set(source.locator, { writers: [writer], source, runId: run, verified: true });
+  }
   const fileReads = fileReadDependencies(rows.get('request_events')!, carriers, evidence,
-    new Map([...guidance].map(([row, frozen]) => [row.assembly_id!, frozen])), assemblyIds, retainedCards, recordedReads, sessionAttempts);
+    new Map([...guidance].map(([row, frozen]) => [row.assembly_id!, frozen])), assemblyIds, retainedCards, recordedReads, sessionAttempts, versions.map(v => v.writer))
+    .filter(read => !read.source || !witnessed.has(read.source.locator));
+  fileReads.push(...witnessed.values());
   for (const read of fileReads) if (read.source) producers.set(read.source.locator, read.runId);
   const sourceShapes = new Map<string, Set<string>>(), shapeByLocator = new Map<string, string>();
   for (const [locator, body] of sourceBodies) {
@@ -1527,6 +1551,21 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
   const { writtenCalls, fileGrantRuns, locators } = ownership();
   const affectedFileVersions = new Set<string>();
   const affectedPaths = new Map<string, ControlledFile[]>();
+  for (const { row, writer } of versions) {
+    if (!targetWriter(writer, writtenCalls, fileGrantRuns, locators)) continue;
+    (selected.get('file_versions') ?? selected.set('file_versions', []).get('file_versions')!).push(row);
+    const proof = writer.writeProof!;
+    affectedFileVersions.add(JSON.stringify([writer.identity!.dev, writer.identity!.ino, proof.bytes, proof.hash]));
+    const paths = affectedPaths.get(proof.hash) ?? [];
+    paths.push(writer); affectedPaths.set(proof.hash, paths);
+  }
+  for (const edge of edges) {
+    const source = delivery(edge);
+    const erasedWriter = selected.get('file_versions')?.some(row => row.run_id === edge.writer_run && row.call_id === edge.writer_call);
+    if (erasedWriter) check(!source || selectedLocators.has(source.locator), 'purge-file-read-ownership-unresolved');
+    if (erasedWriter || source && selectedLocators.has(source.locator))
+      (selected.get('file_version_reads') ?? selected.set('file_version_reads', []).get('file_version_reads')!).push(edge);
+  }
   for (const [ci, carrier] of carriers.entries()) if (carrier.role === 'project-output') {
     const ordinary = carrier.entries.map((entry, ei) => ({ writer: entry.value as ControlledFile, ei, entry })).filter(v => v.writer.runId);
     if (!ordinary.length) continue;
@@ -1536,11 +1575,6 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
       const registration = writes.find(r => r.run_id === writer.runId && r.call_id === writer.callId);
       check(registration && writer.writeProof, 'purge-file-writer-registration-required');
       const proof = writer.writeProof;
-      if (affected.has(writer)) {
-        affectedFileVersions.add(JSON.stringify([carrier.file.identity.dev, carrier.file.identity.ino, proof.bytes, proof.hash]));
-        const paths = affectedPaths.get(proof.hash) ?? [];
-        paths.push(writer); affectedPaths.set(proof.hash, paths);
-      }
       if (removeFile || affected.has(writer)) {
         // Retire the target's superseded registration without unlinking an independent current version.
         if (removeFile) selectedEntries.add(`${ci}/${ei}`);

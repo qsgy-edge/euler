@@ -806,7 +806,9 @@ export class AgentRun {
       && (!file.admission.target.identity || JSON.stringify(file.admission.target.identity) === JSON.stringify(receipt.identity)), 'file-receipt-mismatch');
     const text = JSON.stringify(receipt);
     if (this.status().terminal) {
-      const source = this.#appendOutput(sourceEventId('file-reconciliation', this.runId, callId), text, 'tool');
+      const id = sourceEventId('file-reconciliation', this.runId, callId);
+      if (typeof receipt.text === 'string') this.#store.reserveFileDelivery(this.#activity, this.runId, callId, id, text, receipt);
+      const source = this.#appendOutput(id, text, 'tool');
       this.#event({ kind: 'file-reconciled', callId, source, receipt: structuredClone(receipt) });
     } else this.#result(callId, 'success', text, null, receipt);
   }
@@ -845,7 +847,9 @@ export class AgentRun {
       resultHash: sha256(archivedResult), trace: retrieved.trace,
       returned: archivedOutcome === 'success' ? retrieved.trace.candidates.filter(candidate => candidate.decision === 'returned')
         .sort((a, b) => a.returnedOrdinal! - b.returnedOrdinal!).map(candidate => candidate.ordinal) : [] } : undefined;
-    const source = this.#appendOutput(sourceEventId(kind, this.runId, callId), encode(archivedResult, archivedOutcome), 'tool');
+    const id = sourceEventId(kind, this.runId, callId), bytes = encode(archivedResult, archivedOutcome);
+    if (file && typeof file.text === 'string' && archivedOutcome === 'success') this.#store.reserveFileDelivery(this.#activity, this.runId, callId, id, bytes, file);
+    const source = this.#appendOutput(id, bytes, 'tool');
     this.#store.withActivity(this.#activity, () => {
       this.#event({ kind: 'tool-result', result: { callId, executionState: tool.started ? 'started' : 'not_started',
         outcome: archivedOutcome, argumentsHash: tool.argumentsHash, errorClass: archivedErrorClass, source,

@@ -18,10 +18,11 @@ import { userInfo } from 'node:os';
 import { DatabaseSync, backup } from 'node:sqlite';
 import { checkSqliteSnapshot, deleteSnapshot, inspectSnapshotFiles, removeSnapshotFiles, snapshotBytes, snapshotDataHash, snapshotDirectoryExists, syncSnapshotDirectory, syncSnapshotFile, verifySnapshot, writeSnapshotFile } from './snapshots.ts';
 import type { SnapshotFile, StoreSnapshot, SnapshotCleanupManifest } from './snapshots.ts';
+import { fileProvenanceDDL, fileVersion, physicalVersions, reserveFileRead } from './file-provenance.ts';
 import { checkStoreSchema, convertRecoveryStage, recoveryReadDDL } from './recovery-schema.ts';
 import { copyRecoveryHistory, writeRecoveryReads, freezeSourceReads, recoverySourceOwners, recoveryAllowsRead, recoveryFileNames, recoveryReadProject, recoveryReceipts, readRecoveryPlanMetadata, restoreFile } from './snapshot-recovery.ts';
 import type { SnapshotRecoveryPlan, SnapshotRecoveryPreparation, SnapshotRecoveryReceipt } from './snapshot-recovery.ts';
-import type { ControlledFile } from '../context/file-contract.ts';
+import type { ControlledFile, FileReceipt } from '../context/file-contract.ts';
 import { API_VERSION, check, localProjects, localScope, requireProject, sameBinding, sha256, sourceEventId, uuid, validateBudget } from '../contracts.ts';
 import type { Binding, ProbeBudget, SourceAck, SourceExcerpt } from '../contracts.ts';
 import { REQUEST_POLICY_HASH, REQUEST_ENCODING, REQUEST_HASH_ALGORITHM, assemblyIdentityHash, chargedRequestTokens, deriveAssemblyState, freezeRequestPayload } from './request-ledger.ts';
@@ -279,7 +280,7 @@ interface Fence {
 const DDL = `
 CREATE TABLE schema_meta (
   singleton INTEGER PRIMARY KEY CHECK(singleton=1), store_id TEXT NOT NULL REFERENCES owner_fences(store_id),
-  schema_version INTEGER NOT NULL CHECK(schema_version=35), ddl_hash TEXT NOT NULL,
+  schema_version INTEGER NOT NULL CHECK(schema_version=36), ddl_hash TEXT NOT NULL,
   app_id TEXT NOT NULL, os_user TEXT NOT NULL
 ) STRICT;
 CREATE TABLE owner_fences (
@@ -465,10 +466,7 @@ CREATE TABLE request_attempts (
   UNIQUE(assembly_id,ordinal)
 ) STRICT;
 CREATE TABLE projects (project_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL) STRICT;
-CREATE TABLE controlled_file_writes (
-  run_id TEXT NOT NULL, call_id TEXT NOT NULL, registration TEXT NOT NULL, digest TEXT NOT NULL,
-  PRIMARY KEY(run_id,call_id)
-) STRICT;
+${fileProvenanceDDL}
 CREATE TABLE project_rule_publications (
   publication_id TEXT PRIMARY KEY, rule_hash TEXT NOT NULL, binding_json TEXT NOT NULL, memory_refs TEXT NOT NULL
 ) STRICT;
@@ -865,11 +863,11 @@ CREATE TRIGGER immutable_evolution_proposals_delete BEFORE DELETE ON evolution_p
 CREATE TRIGGER immutable_search_projection_jobs_update BEFORE UPDATE ON search_projection_jobs BEGIN SELECT RAISE(ABORT,'append-only'); END;
 CREATE TRIGGER immutable_search_projection_jobs_delete BEFORE DELETE ON search_projection_jobs WHEN euler_purge_writer()!=1 BEGIN SELECT RAISE(ABORT,'append-only'); END;
 CREATE INDEX memory_heads_eligibility ON memory_heads(lifecycle, verification, scope_kind, scope_id, scope_resolved);
-PRAGMA user_version=35;
-` + ['controlled_file_writes','project_rule_publications','capture_scope_sources','capture_scope_resolutions','session_project_bindings','workspaces','workspace_projects','memory_discovery_projects','memory_discovery_targets','presentation_targets','activation_batches','schema_meta','sessions','execution_streams','execution_events','memory_applicability','request_events','projects','project_resources','memory_scopes','conflict_sets','conflict_members','verification_evidence','proposal_evidence','proposal_source_units','projection_jobs','feedback_events','source_query_receipts','store_recovery_events','store_recovered_owners'].map(table => `
+PRAGMA user_version=36;
+` + ['project_rule_publications','capture_scope_sources','capture_scope_resolutions','session_project_bindings','workspaces','workspace_projects','memory_discovery_projects','memory_discovery_targets','presentation_targets','activation_batches','schema_meta','sessions','execution_streams','execution_events','memory_applicability','request_events','projects','project_resources','memory_scopes','conflict_sets','conflict_members','verification_evidence','proposal_evidence','proposal_source_units','projection_jobs','feedback_events','source_query_receipts','store_recovery_events','store_recovered_owners'].map(table => `
 CREATE TRIGGER immutable_${table}_update BEFORE UPDATE ON ${table} ${['request_events','execution_events','execution_streams','store_recovery_events'].includes(table) ? 'WHEN euler_purge_writer()!=1 ' : ''}BEGIN SELECT RAISE(ABORT,'append-only'); END;
 CREATE TRIGGER immutable_${table}_delete BEFORE DELETE ON ${table} WHEN euler_purge_writer()!=1 BEGIN SELECT RAISE(ABORT,'append-only'); END;
-`).join('') + ['owner_policies','controlled_file_writes','project_rule_publications','capture_scope_sources','intent_tasks','capture_scope_resolutions','session_project_bindings','memory_heads','intent_heads','owner_fences','host_operation_delivery','workspaces','workspace_projects','host_presentations','pending_operations','presentation_targets','activation_batches','schema_meta','sessions','intent_events','owner_activities','maintenance_residuals','execution_streams','execution_events','request_runs','request_events','request_assemblies','request_attempts','memory_records','memory_revisions','memory_events','memory_applicability','capture_jobs','provenance_refs',
+`).join('') + ['owner_policies','project_rule_publications','capture_scope_sources','intent_tasks','capture_scope_resolutions','session_project_bindings','memory_heads','intent_heads','owner_fences','host_operation_delivery','workspaces','workspace_projects','host_presentations','pending_operations','presentation_targets','activation_batches','schema_meta','sessions','intent_events','owner_activities','maintenance_residuals','execution_streams','execution_events','request_runs','request_events','request_assemblies','request_attempts','memory_records','memory_revisions','memory_events','memory_applicability','capture_jobs','provenance_refs',
   'verification_runs','verification_evidence','proposal_evidence','proposal_source_units','projection_jobs','feedback_events','search_projection_jobs','source_projection_jobs','conflict_sets','conflict_members','evolution_proposals','memory_discovery_grants','memory_discovery_targets','source_appends','source_units','source_query_receipts','host_info_batches','capture_work','compartments','store_snapshots','store_restores','store_recovery_events','store_recovered_owners'].map(table => `
 CREATE TRIGGER owned_${table}_insert BEFORE INSERT ON ${table}
 WHEN euler_store_writer()!=1 BEGIN SELECT RAISE(ABORT,'store-owned-identity'); END;
@@ -944,7 +942,7 @@ export class ProbeStore {
             .run(storeId, binding.ownerId, binding.hostId, resources.root.path, resources.root.identity.dev, resources.root.identity.ino,
               resources.store.path, resources.store.identity.dev, resources.store.identity.ino);
           this.#insertSession(binding, resources.source);
-          this.#db.prepare('INSERT INTO schema_meta VALUES (1,?,35,?,?,?)')
+          this.#db.prepare('INSERT INTO schema_meta VALUES (1,?,36,?,?,?)')
             .run(storeId, probeSchemaDigest, appId, userInfo().username);
         });
       } else {
@@ -966,7 +964,7 @@ export class ProbeStore {
     try {
       // A legacy store cannot be opened by the ordinary maintenance entry point.
       // Resume only an already approved cleanup for this exact backup under its old fence.
-      if (store.#db.prepare('PRAGMA user_version').get()!.user_version === 34) {
+      if (store.#db.prepare('PRAGMA user_version').get()!.user_version !== 36) {
         const approvals = store.#db.prepare('SELECT * FROM store_restores WHERE cleanup IS NOT NULL').all();
         if (approvals.length) {
           const pending = approvals[0]!;
@@ -2690,6 +2688,23 @@ export class ProbeStore {
       check(Date.now() - Date.parse(ledger.run.authorizedAt) < ledger.run.budget.wallClockMs, 'run-deadline');
     });
   }
+  reserveFileDelivery(activity: Activity, runId: string, callId: string, eventId: string, bytes: string, receipt: FileReceipt): void {
+    this.withActivity(activity, () => {
+      const status = this.requestStatus(activity, runId);
+      check(status.run.activityId === activity.id, 'agent-owner-mismatch');
+      const events = status.events.filter(e => e.kind === 'agent/event@v1').map(e => ({ id: e.eventId, event: JSON.parse(e.payload).event as AgentEvent }));
+      const declaration = events.find(e => e.event.kind === 'file-prepared' && e.event.admission.callId === callId);
+      if (declaration?.event.kind !== 'file-prepared' || declaration.event.admission.operation !== 'file.read') return;
+      check(events.some(e => e.event.kind === 'tool-started' && e.event.callId === callId), 'file-not-started');
+      const reconciled = eventId === sourceEventId('file-reconciliation', runId, callId);
+      check(reconciled || eventId === sourceEventId('tool-result', runId, callId), 'file-receipt-mismatch');
+      const envelope = JSON.parse(bytes);
+      check(reconciled ? bytes === JSON.stringify(receipt) : envelope.callId === callId && envelope.outcome === 'success'
+        && envelope.modelResult === JSON.stringify(receipt), 'file-receipt-mismatch');
+      reserveFileRead(this.#db, this.#binding.sessionId, runId, eventId, sha256(bytes), declaration.event.admission, declaration.id, receipt);
+    });
+  }
+
   appendAgentEvent(activity: Activity, runId: string, event: AgentEvent): AgentStatus {
     return this.withActivity(activity, () => {
       const ledger = this.requestStatus(activity, runId);
@@ -2762,7 +2777,8 @@ export class ProbeStore {
             started: true, state: 'recorded', writeProof: { grantLocator: opened.files.source.locator, responseLocator: response.source.locator,
               bytes: receipt.byteLength, hash: sha256(presentation.content), startedEventId: started.eventId, completedEventId: recorded.eventId } };
           const bytes = JSON.stringify(registration);
-          this.#db.prepare('INSERT INTO controlled_file_writes VALUES (?,?,?,?)').run(runId, callId, bytes, sha256(bytes));
+          this.#db.prepare('INSERT INTO file_versions VALUES (?,?,?,?)').run(runId, callId, bytes, sha256(bytes));
+          this.#db.prepare('INSERT INTO controlled_file_writes VALUES (?,?)').run(runId, callId);
         }
       }
       if (event.kind === 'terminal') this.#recordTaskMemoryOutcome(activity, runId, event.terminal);
@@ -7742,7 +7758,7 @@ export class ProbeStore {
         stage.function('euler_store_writer', () => 1);
         stage.function('euler_purge_writer', () => 0);
         stage.exec('PRAGMA foreign_keys=ON; BEGIN IMMEDIATE; PRAGMA defer_foreign_keys=ON;');
-        if (checkStoreSchema(stage, probeSchemaDigest, this.#storeId, this.#appId, userInfo().username, true) === 34)
+        if (checkStoreSchema(stage, probeSchemaDigest, this.#storeId, this.#appId, userInfo().username, true) !== 36)
           convertRecoveryStage(stage, probeSchemaDigest);
         const copy = (table: string, row: Record<string, unknown>) => {
           const columns = Object.keys(row);
@@ -7761,10 +7777,24 @@ export class ProbeStore {
           this.#registerSourceOwner(stage, item.binding, item.source);
         }
         // Files written after the snapshot remain managed even when their request runs do not survive restore.
-        for (const row of this.#db.prepare('SELECT * FROM controlled_file_writes').all()) {
-          const prior = stage.prepare('SELECT registration,digest FROM controlled_file_writes WHERE run_id=? AND call_id=?').get(row.run_id!, row.call_id!);
+        const hasVersions = this.#db.prepare('PRAGMA user_version').get()!.user_version === 36;
+        for (const row of this.#db.prepare(hasVersions ? 'SELECT * FROM file_versions' : 'SELECT * FROM controlled_file_writes').all()) {
+          const prior = stage.prepare('SELECT registration,digest FROM file_versions WHERE run_id=? AND call_id=?').get(row.run_id!, row.call_id!);
           check(!prior || prior.registration === row.registration && prior.digest === row.digest, 'file-cleanup-evidence-gap');
-          if (!prior) copy('controlled_file_writes', row);
+          if (!prior) copy('file_versions', row);
+        }
+        for (const row of this.#db.prepare('SELECT run_id,call_id FROM controlled_file_writes').all()) copy('controlled_file_writes', row);
+        if (hasVersions) {
+          // The stage already has the selected archives' own read witnesses. For archives kept
+          // in place, bring their witnesses from the live database, including after takeover.
+          const replaced = new Set(plan.sources.filter(owner => plan.snapshot.files.some(f => f.role === 'source'
+            && f.source.path === owner.source.path && f.source.identity.dev === owner.source.identity.dev
+            && f.source.identity.ino === owner.source.identity.ino)).map(owner => owner.binding.sessionId));
+          for (const row of this.#db.prepare('SELECT * FROM file_version_reads').all()) if (!replaced.has(String(row.session_id))) {
+            const prior = stage.prepare('SELECT * FROM file_version_reads WHERE session_id=? AND event_id=?').get(row.session_id!,row.event_id!);
+            check(!prior || JSON.stringify(prior) === JSON.stringify(row), 'file-cleanup-evidence-gap');
+            if (!prior) copy('file_version_reads', row);
+          }
         }
         // A post-snapshot file that is not overwritten by restore still has its actual publications.
         // Install those facts in the table used by both read-time observation and purge attribution.
@@ -8495,14 +8525,10 @@ export class ProbeStore {
             : tool.started ? 'unknown' : 'not_started' };
       });
     });
-    for (const row of this.#db.prepare('SELECT * FROM controlled_file_writes ORDER BY run_id,call_id').all()) {
-      check(sha256(String(row.registration)) === row.digest, 'file-cleanup-evidence-gap');
-      const registration: ControlledFile = JSON.parse(String(row.registration));
+    for (const row of (this.#db.prepare('PRAGMA user_version').get()!.user_version === 36 ? physicalVersions(this.#db)
+      : this.#db.prepare('SELECT * FROM controlled_file_writes ORDER BY run_id,call_id').all())) {
+      const registration = fileVersion(row);
       const { writeProof, ...replayed } = registration;
-      check(writeProof && registration.runId === row.run_id && registration.callId === row.call_id && registration.identity
-        && registration.started && registration.state === 'recorded' && typeof writeProof.grantLocator === 'string'
-        && typeof writeProof.responseLocator === 'string' && /^[a-f0-9]{64}$/.test(writeProof.hash)
-        && Number.isSafeInteger(writeProof.bytes) && writeProof.bytes >= 0, 'file-cleanup-evidence-gap');
       const index = files.findIndex(f => f.runId === registration.runId && f.callId === registration.callId);
       if (index < 0) files.push(registration);
       else {

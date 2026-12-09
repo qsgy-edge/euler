@@ -89,5 +89,7 @@ async function ordinaryFileRun() {
   if (decision === 'approved') assert.equal(readFileSync(join(root!,fileName),'utf8'),content);
   const queuedRecord = queued && probe.store.captureMemory(probe.activity, queued, 'A separate delivery is pending.',
     { type: 'fact', scope: { kind: 'session', id: probe.binding.sessionId, resolved: false }, appliesTo: [] }).record.recordId;
-  console.log(JSON.stringify({ runId: run.runId, snapshotId, queuedRecord, readback: read ? result.tools[0]!.result!.source : undefined, controlledFiles: probe.store.maintenanceStatus().controlledFiles }));
+  const target = mode === 'remember-grant' ? probe.store.captureMemory(probe.activity, source, randomUUID(),
+    { type: 'fact', scope: { kind: 'session', id: binding.sessionId, resolved: false }, appliesTo: [] }).record.recordId : undefined;
+  console.log(JSON.stringify({ runId: run.runId, snapshotId, queuedRecord, target, readback: read ? result.tools[0]!.result!.source : undefined, controlledFiles: probe.store.maintenanceStatus().controlledFiles }));
 }
