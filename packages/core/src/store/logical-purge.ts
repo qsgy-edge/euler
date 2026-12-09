@@ -624,12 +624,13 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
       if (typeof receipt.text !== 'string') continue;
       const candidates = readWriters(writers, start?.order ?? 0, order).filter(w => prepared.has(writerKey(w)) || !livePreparations.has(writerKey(w)));
       if (!candidates.length) continue;
-      const version = candidates[0]!.writeProof, finished = orders.get(version?.completedEventId ?? '');
+      const writer = candidates[0]!, version = writer.writeProof, completed = writes.get(writer);
       const raw = ack && evidence.bodies.get(ack.locator), envelope = raw && JSON.parse(raw);
       const frozen = event.kind === 'file-reconciled' ? raw === JSON.stringify(receipt)
         : envelope?.outcome === 'success' && envelope.callId === callId && envelope.modelResult === JSON.stringify(receipt);
       const admission = start?.admission;
-      const verified = Boolean(candidates.length === 1 && start && admission?.operation === 'file.read' && ack && version && finished !== undefined && finished < start.order
+      const verified = Boolean(candidates.length === 1 && start && admission?.operation === 'file.read' && ack && version && completed && completed.order < start.order
+        && completed.text === receipt.text
         && relative(admission.target.path, carrier.file.path) === ''
         && JSON.stringify(admission.target.identity) === JSON.stringify(receipt.identity)
         && JSON.stringify(admission.root) === JSON.stringify(carrier.output?.root) && relative(admission.target.parent.path, carrier.output!.parent.path) === ''
