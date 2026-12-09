@@ -320,7 +320,7 @@ test('restoring a managed AGENTS file does not republish a displaced registratio
   }
 });
 
-test('a snapshot of a handwritten rule predating publication keeps its archive and ledger', { skip: process.platform !== 'win32' }, async t => {
+for (const restore of [false, true]) test(`a snapshot of a handwritten rule predating publication keeps its archive and ledger (restore=${restore})`, { skip: process.platform !== 'win32' }, async t => {
   const { cli, start, sandbox, file, root, bind } = await setup(t);
   writeFileSync(file, 'Original manual rule:\n' + rule + '\n');
   const route = await modelRoute(t, root, () => done);
@@ -335,18 +335,28 @@ test('a snapshot of a handwritten rule predating publication keeps its archive a
   writeFileSync(file, 'Revised instructions:\n');
   await sendCommand(cli, bind, 'session-bound');
   const mem = await sendCommand(cli, '记住偏好：' + rule, 'remember-result');
-  const offer = await sendCommand(cli, '设为项目规则：' + rule, 'file-approval');
-  assert.equal((await sendCommand(cli, String(offer.command), 'project-rule-result')).saved, true);
-  cli.command('/exit'); assert.equal((await cli.exit).code, 0);
+  let publisher = cli, snapshotId: string | undefined;
+  if (restore) {
+    cli.command('/exit'); await cli.exit;
+    const backup = start(['backup', '--sandbox', sandbox]); assert.equal((await backup.exit).code, 0);
+    snapshotId = (backup.observations.find(o => o.event === 'backup-result')!.snapshot as { id: string }).id;
+    publisher = start(['session', '--sandbox', sandbox]); await publisher.waitFor('session-ready');
+  }
+  const offer = await sendCommand(publisher, '设为项目规则：' + rule, 'file-approval');
+  assert.equal((await sendCommand(publisher, String(offer.command), 'project-rule-result')).saved, true);
+  publisher.command('/exit'); assert.equal((await publisher.exit).code, 0);
+  if (snapshotId) {
+    const restored = start(['restore-snapshot', '--sandbox', sandbox, '--snapshot', snapshotId]);
+    assert.equal((await restored.exit).code, 0, JSON.stringify(restored.observations));
+  }
   const purge = start(['purge', '--sandbox', sandbox, '--record', String(mem.recordId)]);
   const preview = await purge.waitFor('purge-preview');
   await sendCommand(purge, String(preview.phrase), 'purge-result');
   assert.equal((await sendCommand(purge, 'cleanup', 'purge-result')).status, 'controlled-complete');
   assert.equal((await purge.exit).code, 0);
-  const old = start(['session', '--sandbox', sandbox, '--session', session]); await old.waitFor('session-ready');
-  const status = await sendCommand(old, '/status', 'session-status');
-  assert.ok((status.runs as { runId: string }[]).some(r => r.runId === result.runId));
-  old.command('/exit'); await old.exit;
+  const db = new DatabaseSync(resourcesOf(openSandbox(sandbox)).store.path, { readOnly: true });
+  try { assert.equal(db.prepare('SELECT redacted FROM request_runs WHERE run_id=?').get(String(result.runId))?.redacted, 0); }
+  finally { db.close(); }
   assert.ok(readdirSync(sandbox).filter(name => name.endsWith('.jsonl')).some(name => readFileSync(join(sandbox, name), 'utf8').includes('Original manual rule:')));
   assert.ok(!readFileSync(file, 'utf8').includes(rule));
 });

@@ -7272,7 +7272,7 @@ export class ProbeStore {
       AND state IN ('ready','retired','deleted') AND json_extract(manifest,'$.state')='ready'`).get(day);
   }
 
-  async createSnapshot(activity: Activity, host: { files: { file: BoundFile; role: 'owner-info' | 'receiver' }[]; validate: () => void },
+  async createSnapshot(activity: Activity, host: { files: { file: BoundFile; role: 'owner-info' | 'receiver' }[]; validate: (sources: BoundSource[]) => void },
     kind: StoreSnapshot['kind'] = 'daily'): Promise<{ status: 'created' | 'unchanged' | 'daily-limit'; snapshot: StoreSnapshot | null }> {
     this.auditStore(activity);
     const createdAt = new Date().toISOString(), day = createdAt.slice(0, 10);
@@ -7283,11 +7283,11 @@ export class ProbeStore {
       check(['daily','migration'].includes(kind), 'invalid-snapshot-kind');
       check(!this.#db.prepare("SELECT 1 FROM source_appends WHERE status='pending' LIMIT 1").get(), 'archive-append-pending');
       check(this.#checkStoreIntegrity() === 'healthy', 'projection-integrity-failed');
-      host.validate();
+      const sources = this.#controlledSourceOwners();
+      host.validate(sources);
       check(host.files.length === 2 && new Set(host.files.map(item => item.role)).size === 2
         && host.files.every(item => item.file.path === join(this.#resources.root.path,
           item.role === 'receiver' ? 'counting-receiver.jsonl' : 'owner-info.jsonl')), 'snapshot-host-carriers-required');
-      const sources = this.#controlledSourceOwners();
       const inventory: { file: BoundFile; role: SnapshotFile['role'] }[] = [
         ...sources.map(item => ({ file: item.source, role: 'source' as const })), ...host.files,
       ];
@@ -7691,8 +7691,21 @@ export class ProbeStore {
         }
         // A post-snapshot file that is not overwritten by restore still has its actual publications.
         // Install those facts in the table used by both read-time observation and purge attribution.
-        for (const file of plan.controlledFiles) if (file.runId === null && file.ruleHash
-          && !plan.snapshot.files.some(item => item.source.path === file.path)) this.#recordRulePublication(file, stage);
+        const boundary = stage.prepare('SELECT event_id FROM request_events ORDER BY rowid DESC LIMIT 1').get();
+        for (const file of plan.controlledFiles) {
+          if (file.runId !== null || !file.ruleHash || plan.snapshot.files.some(item => item.source.path === file.path)
+            || stage.prepare('SELECT 1 FROM project_rule_publications WHERE publication_id=?').get(file.callId)) continue;
+          const proof = file.publicationReceipt;
+          let registration = file;
+          if (boundary && proof) {
+            // Only a common ledger event can date the snapshot relative to the real publication.
+            const ordered = this.#db.prepare(`SELECT 1 FROM request_events b, request_events p WHERE b.event_id=? AND
+              ((p.event_id=? AND b.rowid<p.rowid) OR (p.event_id=? AND b.rowid<=p.rowid))`).get(
+              boundary.event_id!, proof.preparedEventId, proof.afterEventId ?? null);
+            if (ordered) registration = { ...file, publicationReceipt: { ...proof, afterEventId: String(boundary.event_id) } };
+          }
+          this.#recordRulePublication(registration, stage);
+        }
         stage.exec('DELETE FROM store_restores');
         for (const table of ['store_recovery_events', 'store_recovered_owners', 'store_restores']) {
           for (const row of this.#db.prepare(`SELECT * FROM ${table}`).all()) copy(table, row);

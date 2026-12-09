@@ -721,6 +721,11 @@ function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected:
     if (runs.get(start.run_id)?.redacted !== 1 || start.payload !== null || end.payload !== null) continue;
     ruleStart.set(String(id), Number(start._rowid)); ruleEnd.set(String(id), Number(end._rowid));
   }
+  const predatesRule = (order: number, rule: { publicationId: string; publicationReceipt?: ControlledFile['publicationReceipt'] }) => {
+    const first = ruleStart.get(rule.publicationId);
+    const boundary = rule.publicationReceipt?.afterEventId && eventsById.get(rule.publicationReceipt.afterEventId);
+    return first !== undefined && order < first || Boolean(boundary && order <= Number(boundary._rowid));
+  };
   const attributed = (ack: unknown) => {
     const source = exactSource(ack, evidence.sources);
     return source !== undefined && locators.has(source.locator);
@@ -752,8 +757,7 @@ function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected:
           || !copy.content.split(/\r?\n/u).some(line => sha256(line) === rule.line)) continue;
         if (sourceEventId('rule-publication', runId, copy.callId) === rule.publicationId) dependentReceipts.add(source.locator);
         else {
-          const first = ruleStart.get(rule.publicationId);
-          check(first !== undefined && lastEvent < first, 'purge-rule-presentation-ownership-unresolved');
+          check(predatesRule(lastEvent, rule), 'purge-rule-presentation-ownership-unresolved');
         }
       }
     }
@@ -779,8 +783,8 @@ function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected:
             || !block.text.split(/\r?\n/u).some(line => sha256(line) === rule.line)) return false;
           const [dev, ino] = block.version.split(':');
           if (dev !== rule.identity.dev || ino !== rule.identity.ino) return false;
-          const freeze = snapshotOrder.get(row.assembly_id!), start = ruleStart.get(rule.publicationId), end = ruleEnd.get(rule.publicationId);
-          if (freeze && start !== undefined && freeze.frozen < start) return false;
+          const freeze = snapshotOrder.get(row.assembly_id!), end = ruleEnd.get(rule.publicationId);
+          if (freeze && predatesRule(freeze.frozen, rule)) return false;
           // The file is read before the assembly is appended. If publication falls
           // inside that interval, the later assembly alone cannot date the bytes.
           const observed = rule.publicationReceipt && snapshot.observedPublications?.includes(sourceEventId('observed-rule',
@@ -922,9 +926,7 @@ function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected:
           && copy.path === admission.target.path && published.some(rule => {
             if (rule.path !== copy.path || rule.ownerId !== ack!.binding.ownerId || rule.projectId !== ack!.binding.projectId
               || !copy.content.split(/\r?\n/u).some((line: string) => sha256(line) === rule.line)) return false;
-            const start = ruleStart.get(rule.publicationId);
-            // This archived proposal existed before the target publication could supply any of its lines.
-            if (start !== undefined && Number(row._rowid) < start) return false;
+            if (predatesRule(Number(row._rowid), rule)) return false;
             if (sourceEventId('rule-publication', String(row.run_id), admission.callId) === rule.publicationId) return true;
             const end = ruleEnd.get(rule.publicationId);
             check(end !== undefined && Number(row._rowid) > end && admission.ruleHash && admission.ruleHash !== rule.line

@@ -18,8 +18,8 @@ export async function backupSandbox(input: Sandbox, kind: StoreSnapshot['kind'] 
         { file: { path: join(sandbox.root, OWNER_INFO_FILE), identity: sandbox.ownerInfoIdentity }, role: 'owner-info' },
         { file: { path: join(sandbox.root, 'counting-receiver.jsonl'), identity: sandbox.receiverIdentity }, role: 'receiver' },
       ],
-      validate: () => {
-        for (const item of probe.store.snapshotSources(probe.activity)) {
+      validate: sources => {
+        for (const item of sources) {
           const archive = new CliArchive({ ...sandbox, sourceName: basename(item.source.path), archiveIdentity: item.source.identity,
             fixture: { ...sandbox.fixture, ...item.binding } }, action => action());
           archive.inspect();
