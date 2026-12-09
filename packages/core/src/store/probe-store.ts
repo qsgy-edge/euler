@@ -19,7 +19,7 @@ import { DatabaseSync, backup } from 'node:sqlite';
 import { checkSqliteSnapshot, deleteSnapshot, inspectSnapshotFiles, removeSnapshotFiles, snapshotBytes, snapshotDataHash, snapshotDirectoryExists, syncSnapshotDirectory, syncSnapshotFile, verifySnapshot, writeSnapshotFile } from './snapshots.ts';
 import type { SnapshotFile, StoreSnapshot, SnapshotCleanupManifest } from './snapshots.ts';
 import { checkStoreSchema, convertRecoveryStage, recoveryReadDDL } from './recovery-schema.ts';
-import { copyRecoveryHistory, writeRecoveryReads, freezeSourceReads, recoveryAllowsRead, recoveryFileNames, recoveryReadProject, recoveryReceipts, readRecoveryPlanMetadata, restoreFile } from './snapshot-recovery.ts';
+import { copyRecoveryHistory, writeRecoveryReads, freezeSourceReads, recoverySourceOwners, recoveryAllowsRead, recoveryFileNames, recoveryReadProject, recoveryReceipts, readRecoveryPlanMetadata, restoreFile } from './snapshot-recovery.ts';
 import type { SnapshotRecoveryPlan, SnapshotRecoveryPreparation, SnapshotRecoveryReceipt } from './snapshot-recovery.ts';
 import type { ControlledFile } from '../context/file-contract.ts';
 import { API_VERSION, check, localProjects, localScope, requireProject, sameBinding, sha256, sourceEventId, uuid, validateBudget } from '../contracts.ts';
@@ -1194,6 +1194,7 @@ export class ProbeStore {
   authorizeMemoryDiscovery(activity: Activity, consent: SourceAck, projectIds: string[], maxResults: number,
     targets: Record<string, SearchTarget> = {}, maxBytes = 131072): { grantId: string } {
     return this.withActivity(activity, () => {
+      check(!this.#requestRecoveryStatus('session', this.#binding.sessionId).recovery, 'discovery-not-authorized');
       const intent = this.readIntent(activity);
       check(intent?.status === 'active' && !this.#discoveryTaskCompleted(intent.intentId), 'discovery-consent-required');
       const approval = this.#readDiscoveryApproval(consent, intent);
@@ -1331,7 +1332,7 @@ export class ProbeStore {
     uuid(grantId);
     const row = this.#db.prepare('SELECT * FROM memory_discovery_grants WHERE grant_id=? AND owner_id=? AND session_id=?')
       .get(grantId, this.#binding.ownerId, this.#binding.sessionId);
-    check(row?.state === 'active', 'discovery-not-authorized');
+    check(row?.state === 'active' && !this.#requestRecoveryStatus('session', this.#binding.sessionId).recovery, 'discovery-not-authorized');
     const intent = this.readIntent(activity);
     check(intent?.status === 'active' && intent.intentId === row.intent_id
       && !this.#discoveryTaskCompleted(intent.intentId), 'discovery-not-authorized');
@@ -7620,16 +7621,7 @@ export class ProbeStore {
           ...database.prepare("SELECT 'session' AS kind,session_id AS owner_id FROM sessions").all(),
           ...database.prepare("SELECT 'job' AS kind,job_id AS owner_id FROM capture_jobs").all(),
         ]);
-        const sources = new Map(preparation.sources.map(item => [item.binding.sessionId, item]));
-        for (const row of snapshot.prepare('SELECT * FROM sessions').all()) {
-          const sessionId = String(row.session_id);
-          if (!sources.has(sessionId)) sources.set(sessionId, {
-            binding: { sessionId, branchId: String(row.branch_id), ownerId: String(row.owner_id), hostId: String(row.host_id),
-              projectId: row.project_id === null ? null : String(row.project_id) },
-            source: { path: String(row.source_path), identity: { dev: String(row.source_dev), ino: String(row.source_ino) } },
-          });
-        }
-        for (const item of sources.values()) {
+        for (const item of recoverySourceOwners(snapshot, preparation.sources)) {
           all.push({ kind: 'session', owner_id: item.binding.sessionId });
           const file = preparation.snapshot.files.find(f => f.role === 'source' && f.source.path === item.source.path);
           const bytes = file ? readFileSync(join(preparation.snapshot.directory.path, file.name)) : snapshotBytes(item.source);
@@ -7648,12 +7640,57 @@ export class ProbeStore {
     });
   }
 
+  // A legacy prepared operation already froze both database generations. Reopen its
+  // pre-restore database (including its WAL) on the private stage, never on the originals.
+  #legacyPreparedReads(plan: SnapshotRecoveryPlan): NonNullable<SnapshotRecoveryPlan['sourceReads']> {
+    const inventory = inspectSnapshotFiles(plan.original, recoveryFileNames(plan));
+    const originalBytes = (file: SnapshotFile) => {
+      const entry = inventory.find(item => item.name === file.name);
+      check(entry && entry.bytes === file.bytes && entry.hash === file.hash, 'snapshot-content-mismatch');
+      const bytes = snapshotBytes(entry.file);
+      check(sha256(bytes) === file.hash, 'snapshot-content-mismatch');
+      return bytes;
+    };
+    const store = plan.originals.find(file => file.name === 'store.sqlite');
+    check(store && plan.stage.path === join(plan.original.path, 'restore.sqlite'), 'snapshot-recovery-evidence-gap');
+    const resetSidecars = () => {
+      for (const ext of ['-wal', '-shm', '-journal']) {
+        const path = plan.stage.path + ext;
+        if (existsSync(path)) { fileIdentity(path); unlinkSync(path); }
+      }
+    };
+    resetSidecars();
+    restoreFile(plan.stage, originalBytes(store));
+    const wal = plan.originals.find(file => file.name === 'store.sqlite-wal');
+    if (wal) writeSnapshotFile(plan.stage.path + '-wal', originalBytes(wal));
+    const current = new DatabaseSync(plan.stage.path, { readOnly: true });
+    try {
+      check(checkStoreSchema(current, probeSchemaDigest, this.#storeId, this.#appId, userInfo().username, true) === 34,
+        'snapshot-recovery-evidence-gap');
+      const snapshot = new DatabaseSync(join(plan.snapshot.directory.path, 'store.sqlite'), { readOnly: true });
+      try {
+        const reads: NonNullable<SnapshotRecoveryPlan['sourceReads']> = {};
+        for (const owner of recoverySourceOwners(snapshot, plan.sources)) {
+          const matches = (file: SnapshotFile) => file.role === 'source' && file.source.path === owner.source.path
+            && file.source.identity.dev === owner.source.identity.dev && file.source.identity.ino === owner.source.identity.ino;
+          const selected = plan.snapshot.files.find(matches), original = plan.originals.find(matches);
+          check(selected || original, 'snapshot-recovery-evidence-gap');
+          const bytes = selected ? readFileSync(join(plan.snapshot.directory.path, selected.name)) : originalBytes(original!);
+          reads[owner.binding.sessionId] = freezeSourceReads(plan.operationId, selected ? snapshot : current, current, owner, bytes);
+        }
+        return reads;
+      } finally { snapshot.close(); }
+    } finally { current.close(); resetSidecars(); }
+  }
+
   async restoreSnapshot(coordinator: string, snapshotId: string): Promise<{ receipt: SnapshotRecoveryReceipt; original: BoundFile }> {
     uuid(snapshotId);
     const plan = this.#prepareRecovery(coordinator, snapshotId);
     this.#transaction(() => {
       check(this.#assertCoordinator(coordinator).state === 'exclusive', 'maintenance-not-exclusive');
       verifySnapshot(plan.snapshot);
+      const legacyPrepared = plan.sourceReads === undefined;
+      if (legacyPrepared) plan.sourceReads = this.#legacyPreparedReads(plan);
       restoreFile(plan.stage, readFileSync(join(plan.snapshot.directory.path, 'store.sqlite')));
       const stage = new DatabaseSync(plan.stage.path);
       try {
@@ -7694,6 +7731,11 @@ export class ProbeStore {
         copyRecoveryHistory(this.#db, stage);
         stage.exec('DELETE FROM store_restores');
         for (const row of this.#db.prepare('SELECT * FROM store_restores').all()) copy('store_restores', row);
+        if (legacyPrepared) {
+          const payload = JSON.stringify(plan);
+          stage.prepare("UPDATE store_restores SET payload=?,digest=? WHERE operation_id=? AND state='prepared'")
+            .run(payload, sha256(payload), plan.operationId);
+        }
         const currentFence = this.#db.prepare('SELECT * FROM owner_fences WHERE store_id=?').get(this.#storeId)!;
         const snapshotRows = this.#db.prepare('SELECT * FROM store_snapshots').all();
         const activityIds = new Set([...snapshotRows.map(row => String(row.activity_id)), String(currentFence.coordinator_activity)]);

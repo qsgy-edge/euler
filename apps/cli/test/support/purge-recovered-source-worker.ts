@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { appendFileSync } from 'node:fs';
-import { AgentRun, DEFAULT_BUDGET, requireProject } from '@euler/core';
+import { AgentRun, AnalysisArtifacts, DEFAULT_BUDGET, requireProject } from '@euler/core';
 import { bindingOf, createSandboxSession, openSandbox } from '../../src/sandbox.ts';
 import { openProbe } from '../../src/probe.ts';
 
@@ -33,12 +33,18 @@ try {
     run.finishModel(sent.attemptId, { text: 'Synthetic restricted output.', calls: [], stop: 'end' });
     restricted = run.status().responses[0]!.source;
   }
-  let bound;
+  let bound, report;
   if (mode === 'bind') {
+    const goal = 'Inspect this local project.';
+    probe.store.transitionIntent(probe.activity, null, probe.archive.append(randomUUID(), goal), { status: 'active', step: 'analysis' }, goal);
     const projectId = randomUUID(), cmd = '/bind ' + JSON.stringify({ projectId, root: null });
     probe.store.confirmSessionProject(probe.activity, probe.archive.append(randomUUID(), cmd), projectId, null);
     const writer = openProbe(sandbox, undefined, undefined, binding, undefined, true);
-    try { bound = writer.archive.append(randomUUID(), 'Local note after binding.'); } finally { writer.close(); }
+    try {
+      bound = writer.archive.append(randomUUID(), 'Local note after binding.');
+      report = new AnalysisArtifacts(writer.store, writer.activity, writer.archive).saveReport({ eventId: randomUUID(),
+        title: 'Local findings', facts: 'No external sources.', inferences: 'Local only.', recommendations: 'Retain findings.', unresolved: 'None.', evidence: [] }).ref;
+    } finally { writer.close(); }
   }
-  console.log(JSON.stringify({ binding, related, unrelated, source, restricted, grantId, bound }));
+  console.log(JSON.stringify({ binding, related, unrelated, source, restricted, grantId, bound, report }));
 } finally { probe.close(); }

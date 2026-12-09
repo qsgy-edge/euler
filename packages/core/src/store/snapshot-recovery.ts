@@ -175,7 +175,7 @@ function classifyArchive(db: DatabaseSync, owner: BoundSource, lines: string[]):
     }
   }
   let sawConfirmation = false;
-  const local = new Set<string>(), restricted: string[] = [];
+  const local = new Map<string, string>(), restricted: string[] = [];
   for (const [index, row] of witnesses.entries()) {
     if (sha256(String(row.payload)) !== row.payload_hash) return empty;
     const ack = JSON.parse(String(row.payload)) as SourceAck;
@@ -203,15 +203,30 @@ function classifyArchive(db: DatabaseSync, owner: BoundSource, lines: string[]):
       const artifact = parseAnalysisArtifact(event.text);
       if (artifact) {
         const { task, evidence, supersedes } = artifact.header;
-        const localRef = (ref: SourceAck) => sameBinding(ref.binding, ack.binding) && local.has(ref.hash);
+        const localRef = (ref: SourceAck) => local.get(ref.hash) === JSON.stringify(ref);
+        // The original task ACK may precede the confirmed null → project binding cut.
+        // Only already classified, exact ACKs from this same archive are in local.
         isLocal = localRef(task) && (!supersedes || localRef(supersedes)) && evidence.every(item =>
           item.projectId === expectedProject && ('ref' in item.request ? localRef(item.request.ref) : !item.request.grantId));
       }
     }
-    if (isLocal) local.add(ack.hash);
+    if (isLocal) local.set(ack.hash, String(row.payload));
     else restricted.push(ack.hash);
   }
-  return confirmed && !sawConfirmation ? empty : { local: [...local], restricted, projectId };
+  return confirmed && !sawConfirmation ? empty : { local: [...local.keys()], restricted, projectId };
+}
+
+export function recoverySourceOwners(snapshot: DatabaseSync, current: BoundSource[]): Iterable<BoundSource> {
+  const sources = new Map(current.map(item => [item.binding.sessionId, item]));
+  for (const row of snapshot.prepare('SELECT * FROM sessions').all()) {
+    const sessionId = String(row.session_id);
+    if (!sources.has(sessionId)) sources.set(sessionId, {
+      binding: { sessionId, branchId: String(row.branch_id), ownerId: String(row.owner_id), hostId: String(row.host_id),
+        projectId: row.project_id === null ? null : String(row.project_id) },
+      source: { path: String(row.source_path), identity: { dev: String(row.source_dev), ino: String(row.source_ino) } },
+    });
+  }
+  return sources.values();
 }
 
 export function freezeSourceReads(operationId: string, db: DatabaseSync, current: DatabaseSync, owner: BoundSource, bytes: Buffer): SourceReadCoverage {

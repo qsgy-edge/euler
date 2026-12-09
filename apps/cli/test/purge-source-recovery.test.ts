@@ -21,7 +21,7 @@ test('a completed restore registers late archives for scoped reads without rolli
     const snapshot = backup.events.find(event => event.event === 'backup-result').snapshot;
     const seed = spawnSync(process.execPath, ['apps/cli/test/support/purge-recovered-source-worker.ts', sandbox.root, '{}', 'bind'], { encoding: 'utf8' });
     assert.equal(seed.status, 0, seed.stderr);
-    const { binding, related, unrelated, bound } = JSON.parse(seed.stdout);
+    const { binding, related, unrelated, bound, report } = JSON.parse(seed.stdout);
     assert.notEqual(bound.binding.projectId, null);
     for (let pass = 0; pass < 2; pass++) {
       const restore = runBackupCli(sandbox.root, 'restore-snapshot', ['--snapshot', snapshot.id]);
@@ -31,6 +31,8 @@ test('a completed restore registers late archives for scoped reads without rolli
     try {
       assert.equal(reader.store.sessionProject(reader.activity), null);
       assert.ok(reader.store.snapshotSources(reader.activity).some(row => row.binding.sessionId === binding.sessionId));
+      assert.deepEqual(reader.archive.lookup(report.eventId), report);
+      assert.throws(() => reader.store.authorizeMemoryDiscovery(reader.activity, related, [bound.binding.projectId], 8), /discovery-not-authorized/);
       for (const ack of [related, unrelated, bound]) {
         assert.deepEqual(reader.archive.lookup(ack.eventId), ack);
         assert.ok(reader.archive.events().some(entry => entry.ack.hash === ack.hash));
