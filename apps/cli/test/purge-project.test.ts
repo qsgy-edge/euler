@@ -32,24 +32,27 @@ function seed(writers: number, decision: string, sourceCopy: 'text' | 'qualified
     close: () => { store.close(); rmSync(sandbox.root, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); } };
 }
 
-for (const bom of [false, true]) test(`restoring a snapshot cannot silently omit a later file.read copy when purging its writer, BOM=${bom}`, { skip: process.platform !== 'win32' }, async t => {
+for (const mode of ['file.read', 'BOM', 'later-catalog', 'later-activation']) test(`restoring a snapshot cannot silently omit a later file copy: ${mode}`, { skip: process.platform !== 'win32' }, async t => {
   const sandbox = createSandbox(), root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-restored-output-')));
   t.after(() => { rmSync(sandbox.root, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); });
   const fileWorker = 'apps/cli/test/support/backup-file-worker.ts';
-  const content = (bom ? '\uFEFF' : '') + 'Independently rendered synthetic report.';
-  worker(sandbox.root, fileWorker, root, 'approved', content);
+  const skill = mode.startsWith('later-'), name = skill ? join('.agents', 'skills', 'cobalt', 'SKILL.md') : 'result.md';
+  if (skill) mkdirSync(join(root, '.agents', 'skills', 'cobalt'), { recursive: true });
+  const content = skill ? '---\nname: cobalt\ndescription: Cobalt inventory.\n---\nReview the inventory.\n'
+    : (mode === 'BOM' ? '\uFEFF' : '') + 'Independently rendered synthetic report.';
+  worker(sandbox.root, fileWorker, root, 'approved', content, '', name);
   const { recordId } = worker(sandbox.root, 'apps/cli/test/support/purge-worker.ts', 'project-output', 'qualified');
   const saved = runBackupCli(sandbox.root, 'backup');
   assert.equal(saved.status, 0, saved.stderr);
   const snapshot = saved.events.find(e => e.event === 'backup-result')!.snapshot;
-  const { readback } = worker(sandbox.root, fileWorker, root, 'approved', content, 'later-read');
+  const { readback } = worker(sandbox.root, fileWorker, root, 'approved', content, skill ? mode : 'later-read', name);
   const restored = runBackupCli(sandbox.root, 'restore-snapshot', ['--snapshot', snapshot.id]);
   assert.equal(restored.status, 0, restored.stderr + restored.stdout);
   worker(sandbox.root, 'apps/cli/test/support/backup-worker.ts', 'discard-recovery', restored.events.find(e => e.event === 'snapshot-restored')!.receipt.operationId);
   const purge = runBackupCli(sandbox.root, 'purge', ['--record', recordId]);
   assert.equal(purge.events.some(e => e.event === 'purge-preview'), false);
   assert.equal(purge.events.find(e => e.event === 'purge-rejected')?.reason, 'purge-file-read-ownership-unresolved');
-  assert.equal(readFileSync(join(root, 'result.md'), 'utf8'), content);
+  assert.equal(readFileSync(join(root, name), 'utf8'), content);
   const archive = join(sandbox.root, 'session-' + readback.binding.sessionId + '.jsonl');
   assert.ok(readFileSync(archive, 'utf8').includes(readback.eventId));
 });

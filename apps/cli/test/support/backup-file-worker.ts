@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { AgentRun, DEFAULT_BUDGET, fileIdentity } from '@euler/core';
+import { AgentRun, DEFAULT_BUDGET, fileIdentity, GuidanceSession, requireProject } from '@euler/core';
 import type { FileCapability } from '@euler/core';
 import { openSandbox, bindingOf, createSandboxSession } from '../../src/sandbox.ts';
 import { backupSandbox } from '../../src/backup.ts';
@@ -13,10 +13,43 @@ import { pumpAgent } from '../../src/agent-pump.ts';
 const [sandboxPath, root, decision = 'approved', content = 'EULER-T20 controlled project output', mode, fileName = 'result.md'] = process.argv.slice(2);
 const sandbox = openSandbox(sandboxPath!);
 const budget = { ...DEFAULT_BUDGET, contextLimit: 32000, maxTotalTokens: 128000, maxToolCalls: 8, maxModelAttempts: 3, toolTimeoutMs: 2000, wallClockMs: 30000 };
-const binding = mode === 'later-read' ? { ...bindingOf(sandbox), sessionId: randomUUID(), branchId: randomUUID() } : bindingOf(sandbox);
-if (mode === 'later-read') createSandboxSession(sandbox, binding);
+const laterSkill = mode === 'later-catalog' || mode === 'later-activation';
+const laterSession = mode === 'later-read' || laterSkill;
+const binding = laterSession ? { ...bindingOf(sandbox), sessionId: randomUUID(), branchId: randomUUID() } : bindingOf(sandbox);
+if (laterSession) createSandboxSession(sandbox, binding);
 const probe = openProbe(sandbox, budget, undefined, binding);
 try {
+  if (laterSkill) {
+    const text = 'Inspect the current cobalt inventory skill.';
+    const source = probe.archive.append(randomUUID(), text);
+    probe.store.transitionIntent(probe.activity, null, source, { status: 'active', step: 'inspect' }, text);
+    const projectId = requireProject(binding), targets = [{ projectId, path: root! }];
+    const guidance = new GuidanceSession(probe.store, probe.activity, probe.archive, {
+      dataRoot: probe.activity.root, projects: [{ projectId, root: { path: root!, identity: fileIdentity(root!) } }], sources: [], sharedSkills: null });
+    if (mode === 'later-activation') {
+      guidance.activate(guidance.select('cobalt', projectId).selected, projectId, 'owner-explicit');
+      const { snapshot } = guidance.prepare(targets);
+      assert.ok(snapshot.guidance.some(b => b.kind === 'skill' && b.text === content));
+      console.log(JSON.stringify({ readback: probe.archive.events().find(e => e.text === JSON.stringify(snapshot))!.ack }));
+    } else {
+      const run = new AgentRun(probe.store, probe.activity, { binding, source: probe.archive,
+        guidance: { session: guidance, targets, operation: { name: 'synthetic.read', targets: [root!] } } },
+        { provider: 'fake', model: 'test', route: 'fixture', authNamespace: 'none' }, budget);
+      run.receive(randomUUID(), text);
+      const request = run.nextModel()!, attempt = run.startModel(request, request.payload);
+      assert.ok(run.maySend(attempt.attemptId, request.payload));
+      run.finishModel(attempt.attemptId, { text: '', calls: [{ id: 'search', name: 'skill.search', arguments: { query: 'cobalt' } }], stop: 'tools' });
+      assert.ok(run.startTool('search'));
+      const result = run.coreToolResult('search')!;
+      assert.equal(JSON.parse(result.modelResult).entries[0].name, 'cobalt');
+      run.finishTool('search', result.modelResult);
+      console.log(JSON.stringify({ readback: run.status().tools[0]!.result!.source }));
+      run.cancel();
+    }
+  } else await ordinaryFileRun();
+} finally { probe.close(); }
+
+async function ordinaryFileRun() {
   const grantText = 'Owner binds this disposable test project for a controlled file write.';
   const source = mode === 'reuse-grant' ? probe.archive.events().find(e => e.role === 'user' && e.text === grantText)!.ack
     : probe.archive.append(randomUUID(), grantText, 'user');
@@ -57,4 +90,4 @@ try {
   const queuedRecord = queued && probe.store.captureMemory(probe.activity, queued, 'A separate delivery is pending.',
     { type: 'fact', scope: { kind: 'session', id: probe.binding.sessionId, resolved: false }, appliesTo: [] }).record.recordId;
   console.log(JSON.stringify({ runId: run.runId, snapshotId, queuedRecord, readback: read ? result.tools[0]!.result!.source : undefined, controlledFiles: probe.store.maintenanceStatus().controlledFiles }));
-} finally { probe.close(); }
+}
