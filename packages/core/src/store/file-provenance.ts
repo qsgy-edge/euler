@@ -50,6 +50,23 @@ export function physicalVersions(db: DatabaseSync) {
   return db.prepare('SELECT v.* FROM file_versions v JOIN controlled_file_writes w USING(run_id,call_id) ORDER BY v.run_id,v.call_id').all();
 }
 
+// Legacy registrations lack boundary IDs, but an intact ledger still names the exact run/call.
+export function writeInterval(writer: ControlledFile, events: ReadonlyArray<Record<string, unknown>>) {
+  let start: number | undefined, end: number | undefined;
+  for (const row of events) {
+    if (row.kind !== 'agent/event@v1' || row.run_id !== writer.runId) continue;
+    const order = Number(row._rowid);
+    if (row.event_id === writer.writeProof?.startedEventId) start = order;
+    if (row.event_id === writer.writeProof?.completedEventId) end = order;
+    if (typeof row.payload !== 'string') continue;
+    const event = JSON.parse(row.payload).event;
+    if (event.kind === 'tool-started' && event.callId === writer.callId) start = order;
+    if (event.kind === 'tool-result' && event.result.callId === writer.callId && event.result.file
+      || event.kind === 'file-reconciled' && event.callId === writer.callId && event.receipt) end = order;
+  }
+  return { start, end };
+}
+
 // Reserve the address and digest of this delivery before appending it. A reservation without
 // matching archive bytes is not a delivery. Missing or overlapping intervals prove no edge.
 export function reserveFileRead(db: DatabaseSync, sessionId: string, runId: string, eventId: string, resultHash: string,
@@ -68,8 +85,12 @@ export function reserveFileRead(db: DatabaseSync, sessionId: string, runId: stri
     return;
   }
   const candidates = physicalVersions(db).map(fileVersion).filter(w => w.identity!.dev === receipt.identity.dev && w.identity!.ino === receipt.identity.ino);
-  const intervals = candidates.map(w => ({ w, start: order.get(w.writeProof!.startedEventId ?? '', w.runId)?.ordinal,
-    end: order.get(w.writeProof!.completedEventId ?? '', w.runId)?.ordinal }));
+  const ledger = db.prepare("SELECT rowid AS _rowid,run_id,event_id,kind,payload FROM request_events WHERE run_id=? AND kind='agent/event@v1'");
+  const intervals = candidates.map(w => {
+    const proof = w.writeProof!;
+    if (!proof.startedEventId || !proof.completedEventId) return { w, ...writeInterval(w, ledger.all(w.runId)) };
+    return { w, start: order.get(proof.startedEventId,w.runId)?.ordinal, end: order.get(proof.completedEventId,w.runId)?.ordinal };
+  });
   const current = intervals.find(i => typeof i.start === 'number' && typeof i.end === 'number' && i.start < i.end && i.end < beforeRead
     && intervals.every(j => j === i || typeof j.end === 'number' && j.end < Number(i.start)));
   if (!current) return;

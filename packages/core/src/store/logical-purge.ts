@@ -7,7 +7,7 @@ import type { SourceAck } from '../contracts.ts';
 import { recoveryReadKey, readRecoveryCoverage } from './snapshot-recovery.ts';
 import type { BoundFile, BoundSource, MemoryRecord, SourceSearchHit, SourceUnitExcerpt } from './probe-store.ts';
 import type { ControlledFile, FileAdmission, FilePresentation, FileReceipt } from '../context/file-contract.ts';
-import { fileReceiptContent, fileVersion } from './file-provenance.ts';
+import { fileReceiptContent, fileVersion, writeInterval } from './file-provenance.ts';
 import type { InstructionSnapshot } from '../context/guidance-session.ts';
 import type { SnapshotCleanupManifest } from './snapshots.ts';
 import { parseAnalysisArtifact } from '../context/analysis-artifacts.ts';
@@ -716,19 +716,7 @@ function currentFileWriter(writers: ControlledFile[], carrier: PurgeCarrier, eve
   if (writers.length === 1) last = writers[0];
   else {
     const intervals = writers.map(writer => {
-      let start: number | undefined, end: number | undefined;
-      for (const row of events) {
-        if (row.kind !== 'agent/event@v1' || row.run_id !== writer.runId) continue;
-        if (typeof row.payload !== 'string') {
-          if (row.event_id === writer.writeProof?.startedEventId) start = Number(row._rowid);
-          if (row.event_id === writer.writeProof?.completedEventId) end = Number(row._rowid);
-          continue;
-        }
-        const event = JSON.parse(row.payload).event;
-        if (event.kind === 'tool-started' && event.callId === writer.callId) start = Number(row._rowid);
-        if (event.kind === 'tool-result' && event.result.callId === writer.callId && event.result.file
-          || event.kind === 'file-reconciled' && event.callId === writer.callId && event.receipt) end = Number(row._rowid);
-      }
+      const { start, end } = writeInterval(writer, events);
       check(start !== undefined && end !== undefined && start < end, 'purge-file-write-ownership-unresolved');
       return { writer, start, end };
     });
