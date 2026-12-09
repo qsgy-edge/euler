@@ -17,11 +17,48 @@ interface SourceReadCoverage { local: string[]; restricted: string[]; projectId:
 // Legacy arrays did not certify report dependencies or the project of a post-bind entry.
 export type RecoverySourceReads = Record<string, SourceReadCoverage | string[]>;
 type StoredRecovery = { receipt: SnapshotRecoveryReceipt; sourceReads?: RecoverySourceReads };
-export function storedRecovery(bytes: string, digest: unknown): StoredRecovery {
+export function readRecoveryCoverage(row: Record<string, unknown>): RecoverySourceReads {
+  check(row.digest === sha256(JSON.stringify([row.operation_id, row.coverage])), 'snapshot-recovery-evidence-gap');
+  return JSON.parse(String(row.coverage));
+}
+
+export function writeRecoveryReads(db: DatabaseSync, operationId: string, reads: RecoverySourceReads) {
+  const coverage = JSON.stringify(reads), digest = sha256(JSON.stringify([operationId, coverage]));
+  const prior = db.prepare('SELECT * FROM store_recovery_reads WHERE operation_id=?').get(operationId);
+  if (prior) check(prior.coverage === coverage && prior.digest === digest, 'snapshot-recovery-evidence-gap');
+  else db.prepare('INSERT INTO store_recovery_reads VALUES (?,?,?)').run(operationId, coverage, digest);
+}
+
+function storedRecovery(db: DatabaseSync, operationId: string, bytes: string, digest: unknown): StoredRecovery {
   check(sha256(bytes) === digest, 'snapshot-recovery-evidence-gap');
   const value = JSON.parse(bytes);
-  return 'receipt' in value ? value : { receipt: value };
+  const legacy = db.prepare('PRAGMA user_version').get()!.user_version === 34;
+  const receipt = legacy && 'receipt' in value ? value.receipt : value;
+  check(Object.keys(receipt).sort().join(',') === 'createdAt,operationId,outcome,schema' && receipt.operationId === operationId
+    && receipt.schema === 'store/recovered-from-snapshot@v1' && receipt.outcome === 'recovered_with_gap'
+    && typeof receipt.createdAt === 'string', 'snapshot-recovery-evidence-gap');
+  if (legacy) return { receipt, sourceReads: value.sourceReads };
+  const row = db.prepare('SELECT * FROM store_recovery_reads WHERE operation_id=?').get(operationId);
+  return row ? { receipt, sourceReads: readRecoveryCoverage(row) } : { receipt };
 }
+// Only the private stage is replaced. In particular a wider historical read scope in
+// the selected snapshot may never override the current recovery control history.
+export function copyRecoveryHistory(current: DatabaseSync, stage: DatabaseSync) {
+  recoveryReceipts(current);
+  stage.function('euler_purge_writer', () => 1);
+  try { stage.exec('DELETE FROM store_recovered_owners; DELETE FROM store_recovery_reads; DELETE FROM store_recovery_events'); }
+  finally { stage.function('euler_purge_writer', () => 0); }
+  for (const row of current.prepare('SELECT * FROM store_recovery_events ORDER BY rowid').all()) {
+    const id = String(row.operation_id), bytes = String(row.receipt);
+    const { receipt, sourceReads } = storedRecovery(current, id, bytes, row.digest);
+    const canonical = 'receipt' in JSON.parse(bytes) ? JSON.stringify(receipt) : bytes;
+    stage.prepare('INSERT INTO store_recovery_events VALUES (?,?,?,?)').run(id, canonical, sha256(canonical), row.purged_owners_hash!);
+    if (sourceReads) writeRecoveryReads(stage, id, sourceReads);
+  }
+  for (const row of current.prepare('SELECT * FROM store_recovered_owners').all())
+    stage.prepare('INSERT INTO store_recovered_owners VALUES (?,?,?)').run(row.kind!, row.owner_id!, row.operation_id!);
+}
+
 export function recoveryReadKey(operationId: string, sessionId: string, hash: string): string {
   return sha256(JSON.stringify([operationId, sessionId, hash]));
 }
@@ -44,7 +81,7 @@ export function recoveryReceipts(db: DatabaseSync): Map<string, SnapshotRecovery
   for (const row of db.prepare(`SELECT r.*,e.receipt AS recovery_receipt,e.digest AS recovery_digest
     FROM store_restores r JOIN store_recovery_events e ON e.operation_id=r.operation_id`).all()) {
     const plan = readRecoveryPlanMetadata(row);
-    const saved = storedRecovery(String(row.recovery_receipt), row.recovery_digest);
+    const saved = storedRecovery(db, plan.operationId, String(row.recovery_receipt), row.recovery_digest);
     check(JSON.stringify(plan.receipt) === JSON.stringify(saved.receipt) && JSON.stringify(plan.sourceReads) === JSON.stringify(saved.sourceReads),
       'snapshot-recovery-evidence-gap');
     receipts.set(plan.operationId, plan.receipt);
@@ -59,7 +96,7 @@ export function recoveryReceipts(db: DatabaseSync): Map<string, SnapshotRecovery
     const owners = db.prepare('SELECT kind,owner_id FROM store_recovered_owners WHERE operation_id=? ORDER BY kind,owner_id').all(row.operation_id!);
     check(row.purged_owners_hash !== null && row.purged_owners_hash === sha256(JSON.stringify(owners))
       && sha256(String(row.receipt)) === row.digest, 'snapshot-recovery-evidence-gap');
-    const { receipt } = storedRecovery(String(row.receipt), row.digest);
+    const { receipt } = storedRecovery(db, String(row.operation_id), String(row.receipt), row.digest);
     check(receipt.schema === 'store/recovered-from-snapshot@v1' && receipt.operationId === row.operation_id
       && receipt.outcome === 'recovered_with_gap', 'snapshot-recovery-evidence-gap');
     receipts.set(receipt.operationId, receipt);
@@ -86,7 +123,7 @@ function previousCoverage(db: DatabaseSync, sessionId: string) {
   }
   // Each restore covers every surviving archive. Missing proof in the newest operation cannot fall back to an older grant.
   const row = db.prepare('SELECT operation_id,receipt,digest FROM store_recovery_events ORDER BY rowid DESC LIMIT 1').get();
-  const entry = row && storedRecovery(String(row.receipt), row.digest).sourceReads?.[sessionId];
+  const entry = row && storedRecovery(db, String(row.operation_id), String(row.receipt), row.digest).sourceReads?.[sessionId];
   if (row && entry && !Array.isArray(entry)) return { operationId: String(row.operation_id), entry };
   return { operationId: '', entry: { local: [], restricted: [], projectId: null } as SourceReadCoverage };
 }

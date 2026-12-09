@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { join } from 'node:path';
+import { sha256 } from '@euler/core';
 import { readFileSync, rmSync } from 'node:fs';
 import test from 'node:test';
 import type { PurgePresentation } from '@euler/core';
@@ -108,11 +111,23 @@ test('an unrelated purge preserves the restored archive read boundary after clea
   const later = seed('purge-recovered-source-worker', JSON.stringify(target.unrelated), 'restricted');
   const restored = runBackupCli(sandbox.root, 'restore-snapshot', ['--snapshot', snapshot.id]);
   assert.equal(restored.status, 0, restored.stderr + restored.stdout);
-  assert.equal(restored.events.find(e => e.event === 'snapshot-restored')?.receipt.outcome, 'recovered_with_gap');
+  const receipt = restored.events.find(e => e.event === 'snapshot-restored')!.receipt;
+  assert.equal(receipt.outcome, 'recovered_with_gap');
+  const readEvidence = () => {
+    const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'), { readOnly: true });
+    try {
+      const event = db.prepare('SELECT receipt,digest FROM store_recovery_events WHERE operation_id=?').get(receipt.operationId)!;
+      assert.equal(event.receipt, JSON.stringify(receipt));
+      assert.equal(event.digest, sha256(String(event.receipt)));
+      return db.prepare('SELECT rowid AS id,coverage FROM store_recovery_reads WHERE operation_id=?').get(receipt.operationId)!;
+    } finally { db.close(); }
+  };
+  const previous = readEvidence();
   const purge = startCli(['purge', '--sandbox', sandbox.root, '--record', target.recordId]);
   try {
     const preview = await purge.waitFor('purge-preview') as unknown as PurgePresentation;
     assert.ok([legacy, later].every(item => preview.manifest.inventory.carriers.some(c => c.file.path === item.source.path)));
+    assert.ok(preview.manifest.database.find(t => t.table === 'store_recovery_reads')?.rows.some(r => r.rowid === previous.id && r.action === 'narrow-recovery-reads'));
     await sendCommand(purge, preview.phrase, 'purge-result');
     assert.equal((await sendCommand(purge, 'cleanup', 'purge-result')).status, 'controlled-complete');
     assert.equal((await purge.exit).code, 0);
@@ -120,6 +135,7 @@ test('an unrelated purge preserves the restored archive read boundary after clea
     if (purge.child.exitCode === null && purge.child.signalCode === null) purge.child.kill();
     await purge.exit;
   }
+  assert.notEqual(readEvidence().coverage, previous.coverage);
   for (const [item, denied] of [[legacy, legacy.unrelated], [later, later.restricted]]) {
     const probe = openProbe(sandbox, undefined, undefined, item.binding, undefined, true);
     try {
