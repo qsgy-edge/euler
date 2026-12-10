@@ -78,7 +78,7 @@ for (const scenario of cases.cases) {
       assert.ok(!cli.observations.some(e => e.event === 'purge-preview'));
       assert.deepEqual(readFileSync(join(project, 'result.md')), readFileSync(join(path, 'project-before.md')));
       assert.ok(!db.prepare("SELECT 1 FROM memory_events WHERE kind='purge-logical-commit'").get());
-      input.push('cancel'); await sendCommand(cli, 'cancel', 'purge-cancelled'); assert.equal((await cli.exit).code, 0);
+      assert.equal((await cli.exit).code, 0);
       observations.push({ scenario, status: 'pass', result: 'preflight-rejected', reason: rejected.reason, commands }); continue;
     }
     const preview = await cli.waitFor('purge-preview') as unknown as PurgePresentation;

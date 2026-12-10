@@ -90,9 +90,11 @@ for (const scenario of fixture.cases) {
       assert.equal(inspect(db => db.prepare('SELECT count(*) n FROM memory_records WHERE record_id=?').get(seeded.recordId)!.n), 1);
       for (const file of readdirSync(join(path, 'before')).filter(file => file.endsWith('.jsonl')))
         assert.deepEqual(readFileSync(join(sandbox.root, file)), readFileSync(join(path, 'before', file)));
-      await send(child, 'cancel', 'purge-cancelled'); assert.equal((await child.exit).code, 0);
-      if (scenario === 'project-output') assert.equal(readFileSync(join(outputRoot!, 'result.md'), 'utf8'), 'EULER-T20 controlled project output');
-      else if (!scenario.startsWith('ambiguous-'))
+      if (scenario === 'project-output') {
+        assert.equal(readFileSync(join(outputRoot!, 'result.md'), 'utf8'), 'EULER-T20 controlled project output');
+      } else await send(child, 'cancel', 'purge-cancelled');
+      assert.equal((await child.exit).code, 0);
+      if (scenario !== 'project-output' && !scenario.startsWith('ambiguous-'))
         assert.equal(cli('blocked-unhealthy-runtime', 'run', [], 1).find(event => event.event === 'error').reason, 'store-integrity-failed');
       observations.push({ scenario, passed: true, commands, result: 'preflight-rejected', reason: expected }); continue;
     }
