@@ -79,7 +79,7 @@ The actual carrier/reference inventory for those owners is:
 
 ## Validation and evidence boundaries
 
-`npm test` runs files serially. Transport preflight launches a separate Node test runner with at most four file workers and removes inherited Node test-runner context before launch. Each prerequisite fixture owns separate disposable resources, allowing independent durable I/O to overlap. Existing per-test deadlines retain their budgets.
+`npm test` runs a parallel file group (up to four workers by default) followed by a serial group for nested preflight and shared-path tests; `EULER_TEST_CONCURRENCY=1` runs all files serially. Transport preflight launches a separate Node test runner with at most four file workers and removes inherited Node test-runner context before launch. Each prerequisite fixture owns separate disposable resources, allowing independent durable I/O to overlap. Existing per-test deadlines retain their budgets.
 
 `capture-cooperative.test.ts` runs the complete prerequisite command before its real HTTP capture and verification loop. `capture-background.test.ts` uses a test-only preload to control that subprocess's accept/reject outcome while exercising the real CLI, HTTP, persistence and foreground controls. Its prerequisite observation records the actual fixture command. A rejected prerequisite must persist its blocker and send zero HTTP requests.
 
