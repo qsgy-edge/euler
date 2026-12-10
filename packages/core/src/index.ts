@@ -1,4 +1,5 @@
 export type { PurgeCarrier, PurgeCarrierEntry, PurgeManifest, PurgeCarrierSelection, PurgeInput, PurgePresentation, PurgeReceipt, PurgeCompletion, PurgeIncomplete, PurgeContinuation, PurgeLinePlan, PurgeLineAck, PurgeLineOwner } from './store/logical-purge.ts';
+export { parseResumeCommand } from './store/purge-json.ts';
 export { PURGE_DATABASE_INVENTORY, purgeValues, inspectPurgeLines, inspectProjectRuleRanges } from './store/logical-purge.ts';
 export { MemoryCorrections, parseCorrectionCommand, isLiveMemoryOperation } from './context/memory-correction.ts';
 export type { CorrectionInput, CorrectionCommand, CorrectionReply } from './context/memory-correction.ts';
@@ -12,6 +13,7 @@ export type { GuidanceConfig, GuidanceTarget, GuidanceAssembly, InstructionSnaps
 export type { SkillRef, SkillEntry, SkillCatalog, SkillActivation } from './context/skill-catalog.ts';
 export type { GuidanceOperation, RecognizedConstraint, OwnerDirective, GuidanceResolution, GuidanceConflict, GuidanceExecution, SyntheticPermissions } from './context/guidance-conflicts.ts';
 export * from './contracts.ts';
+export { OWNER_POLICY_BYTE_LIMIT } from './context/active-policy.ts';
 export { AgentRun } from './context/agent-run.ts';
 export type { AgentHost, ModelRequest, NeutralRequest } from './context/agent-run.ts';
 export type { MemorySearchTrace, MemoryRetrievalReceipt, MemoryDelivery, RetrievalMeasurement } from './store/memory-retrieval.ts';

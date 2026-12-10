@@ -91,7 +91,7 @@ test('a stream that fails after a complete-looking tool event leaves unknown and
     assert.equal(executions, 0);
     assert.equal(f.archive.inspect().eventCount, 1);
     assert.equal(f.store.requestStatus(f.activity, f.run.runId).attempts[0]!.outcome, 'unknown-sent');
-    assert.throws(() => f.store.reconcileRequestAttempt(f.activity, f.store.requestStatus(f.activity, f.run.runId).attempts[0]!.attemptId), /attempt-owner-still-live/);
+    assert.throws(() => f.store.reconcileRequestAttempt(f.activity, f.store.requestStatus(f.activity, f.run.runId).attempts[0]!.attemptId), /reconciliation-reader-unavailable/);
   } finally { f.dispose(); }
 });
 

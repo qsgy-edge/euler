@@ -1,7 +1,7 @@
 import { check } from '@euler/core';
 import { FileOperationRejected } from './windows-files.ts';
 import type { CaptureFailure, CaptureRun, CaptureJob, AgentRun, AgentStatus, ModelReply, ModelRequest, ToolCall, RequestAttempt, FileTarget, FileCapability, FileReceipt, FilePresentation, FileDecision } from '@euler/core';
-export type AuthorizeSend = (payload: string) => RequestAttempt;
+export type AuthorizeSend = (payload: string, adapterVersion?: string) => RequestAttempt;
 
 export interface AgentPump {
   stream(request: ModelRequest, signal: AbortSignal, authorizeSend: AuthorizeSend): AsyncIterable<{ kind: 'partial' | 'complete'; reply: ModelReply; failure?: CaptureFailure; responseHash?: string }>;
@@ -30,10 +30,10 @@ async function receiveModel(run: Pick<AgentRun, 'startModel' | 'maySend'>, reque
   host: Pick<AgentPump, 'stream' | 'recoverInfo'>, signal: AbortSignal) {
   let attempt: RequestAttempt | undefined, reply: ModelReply | undefined;
   let transport: { failure?: CaptureFailure; responseHash?: string } = {};
-  const iterator = host.stream(request, signal, payload => {
+  const iterator = host.stream(request, signal, (payload, adapterVersion) => {
     check(!attempt, 'hidden-retry-denied');
     if (host.recoverInfo?.() === false) throw new HostInfoRecoveryRequired();
-    attempt = run.startModel(request, payload);
+    attempt = run.startModel(request, payload, adapterVersion);
     check(run.maySend(attempt.attemptId, payload), 'send-cancelled');
     return attempt;
   })[Symbol.asyncIterator]();

@@ -8,7 +8,7 @@ import { openProbe } from '../../src/probe.ts';
 import { bindingOf, createSandboxSession, openSandbox } from '../../src/sandbox.ts';
 import { deliverMemoryInfo } from '../../src/owner-memory.ts';
 
-const [root, scenario = 'separate'] = process.argv.slice(2);
+const [root, scenario = 'separate', sourceCopy = 'text'] = process.argv.slice(2);
 const sandbox = openSandbox(root!), probe = openProbe(sandbox);
 try {
   const { store, activity, archive } = probe;
@@ -18,15 +18,27 @@ try {
     const record = store.captureMemory(activity, source, scenario === 'bracket-text' ? '[T21] ' + content : content, {
       type: 'fact', scope: { kind: 'project', id: requireProject(sandbox.fixture), resolved: true }, appliesTo: [], claimKey: key,
     }).record;
-    return store.verifyMemory(activity, record.recordId, record, 'pass', [source]).record;
+    const evidence = [source];
+    if (index === 0 && ['owned-equal-sources', 'mixed-equal-sources'].includes(scenario)) {
+      const other = archive.append(randomUUID(), text);
+      if (scenario === 'owned-equal-sources') evidence.push(other);
+    }
+    return store.verifyMemory(activity, record.recordId, record, 'pass', evidence).record;
   });
   if (scenario === 'shared') store.activateMemoryBatch(activity, records);
   else for (const record of records) store.activateMemory(activity, record.recordId, record);
   let target = store.readMemory(activity, records[0]!.recordId);
   const receipts: unknown[] = [];
-  if (scenario === 'conflict') {
+  if (['conflict', 'policy-conflict', 'policy-conflict-replaced'].includes(scenario)) {
     target = store.conflictMemory(activity, target.recordId, target, records[1]!.recordId,
       store.readMemory(activity, records[1]!.recordId)).left.record;
+    if (scenario.startsWith('policy-conflict')) {
+      const other = records[1]!;
+      const policy = { recordId: other.recordId, content: other.content };
+      store.activatePolicy(activity, sandbox.fixture.ownerId, JSON.stringify(policy));
+      store.activatePolicy(activity, sandbox.fixture.ownerId, scenario === 'policy-conflict'
+        ? 'Independent instruction.\n' + other.content : 'Clean replacement.');
+    }
   }
   if (scenario === 'discovery') {
     const unit = store.publishSourceUnit(activity, approvedSourceUnit(probe, { ref: target.source, projectId: requireProject(sandbox.fixture),
@@ -127,7 +139,8 @@ try {
     archive.append(b, JSON.stringify({ cycle: a, incomplete: { contentHash: target.contentHash } })),
     archive.append(randomUUID(), JSON.stringify({ nested: JSON.stringify({ oldRevision: target.revisionId }) })),
     archive.append(randomUUID(), JSON.stringify({ nested: { content: target.content } })),
-    archive.append(randomUUID(), JSON.stringify({ nested: { content: archive.read(target.source).text } })),
+    archive.append(randomUUID(), JSON.stringify({ nested: { content: archive.read(target.source).text,
+      ...(sourceCopy === 'qualified' ? { source: target.source } : {}) } })),
     archive.append(randomUUID(), JSON.stringify({ nested: JSON.stringify(target.recordId) })),
     archive.append(randomUUID(), JSON.stringify({ nested: { source_owner: target.source.binding.sessionId, source_event_id: target.source.eventId } })),
   ];

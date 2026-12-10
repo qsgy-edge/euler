@@ -60,7 +60,19 @@ function seedCanonicalState() {
     return { binding, workspaceId, intent, transition, records, feedbackId: feedback.feedbackId, publication, unit, proposalInput, proposal, query, page };
   } finally { probe.close(); }
 }
-if (action === 'seed-canonical-state') {
+if (action === 'issue-workers' || action === 'resume-workers') {
+  const store = new ProbeStore(resourcesOf(sandbox), sandbox.storeId, bindingOf(sandbox));
+  try {
+    const saved = value ? JSON.parse(value) : [];
+    console.log(JSON.stringify((['job','maintenance','migration'] as const).map((kind, index) => {
+      const prior = saved[index];
+      const activity = prior ? store.register(prior.owner) : store.registerNewOwner(kind);
+      const stream = store.readStream(activity, activity.streamId);
+      const attempt = prior ? store.readAttempt(activity, prior.attempt.attemptId) : store.bindAttempt(activity, randomUUID());
+      return { owner: { kind, id: stream.ownerId, authorizationId: stream.authorization.id }, streamId: stream.streamId, attempt };
+    })));
+  } finally { store.close(); }
+} else if (action === 'seed-canonical-state') {
   console.log(JSON.stringify(seedCanonicalState()));
 } else if (action === 'read-canonical-state') {
   const saved = JSON.parse(value!) as ReturnType<typeof seedCanonicalState>;
@@ -156,6 +168,12 @@ if (action === 'seed-canonical-state') {
     const newLease = probe.store.claimCaptureJob(probe.activity, next.jobId, DEFAULT_BUDGET, 1000);
     console.log(JSON.stringify({ binding, job, oldLease, newJobId: next.jobId, newLease, sends: probe.transport.count }));
   } finally { probe.close(); }
+} else if (action === 'read-canonical-entry') {
+  const ref = JSON.parse(value!);
+  const probe = openProbe(sandbox, undefined, undefined, ref.binding, undefined, true);
+  try { console.log(JSON.stringify({ ack: probe.archive.lookup(ref.eventId), archived: probe.archive.read(ref).text,
+    expanded: probe.store.expandSource(probe.activity, { ref, offset: 0, limit: 4096 }).text })); }
+  finally { probe.close(); }
 } else if (action === 'append-canonical') {
   const probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
   try {
@@ -196,24 +214,31 @@ if (action === 'seed-canonical-state') {
     if (!store.acquireMaintenance(coordinator).acquired) throw new Error('maintenance-residuals-or-participants');
     const snapshot = action !== 'discard-recovery';
     const manifest = snapshot ? store.snapshotCleanupManifest(coordinator, value!) : store.recoveryCleanupManifest(coordinator, value!);
-    if (action === 'discard-snapshot-crash') interruptSnapshotRemoval(point!, path => path === manifest.directory.path);
+    if (action === 'discard-snapshot-crash' || action === 'discard-recovery' && point) interruptSnapshotRemoval(point!, path => path === manifest.directory.path);
     if (snapshot) store.discardSnapshot(coordinator, manifest); else store.discardRecoveryOriginal(coordinator, manifest);
     if (action === 'discard-snapshot-crash') throw new Error('expected-snapshot-cleanup-crash');
     store.releaseMaintenance(coordinator);
     console.log(JSON.stringify(manifest));
   } finally { store.close(); }
-} else if (action === 'unknown') {
-  const binding = { ...bindingOf(sandbox), sessionId: randomUUID(), branchId: randomUUID() };
-  createSandboxSession(sandbox, binding);
+} else if (action === 'unknown' || action === 'unknown-session') {
+  const binding = action === 'unknown-session' ? bindingOf(sandbox)
+    : { ...bindingOf(sandbox), sessionId: randomUUID(), branchId: randomUUID(),
+      ...(value === 'with-sibling' ? { projectId: randomUUID() } : {}) };
+  if (action === 'unknown') createSandboxSession(sandbox, binding);
   const jobId = randomUUID();
-  const probe = openProbe(sandbox, undefined, { kind: 'job', id: jobId, authorizationId: jobId }, binding, undefined, true);
+  const owner = action === 'unknown' ? { kind: 'job' as const, id: jobId, authorizationId: jobId } : undefined;
+  const probe = openProbe(sandbox, undefined, owner, binding, undefined, true);
   try {
     const run = new ProbeSession(probe.store, probe.activity, { version: API_VERSION, binding, source: probe.archive, transport: probe.transport });
+    const sibling = value === 'with-sibling' ? new ProbeSession(probe.store, probe.activity, {
+      version: API_VERSION, binding, source: probe.archive, transport: probe.transport,
+    }) : undefined;
     const turn = run.prepare(randomUUID(), 'A post-snapshot synthetic request whose result is unknown.');
     const attempt = probe.store.startRequestAttempt(probe.activity, { runId: run.runId, assemblyId: turn.assemblyId,
       payloadHash: turn.payloadHash, byteLength: Buffer.byteLength(turn.payload), adapterVersion: API_VERSION });
     probe.transport.send(turn.payload, attempt);
-    console.log(JSON.stringify({ jobId, sessionId: binding.sessionId, runId: run.runId, attemptId: attempt.attemptId }));
+    console.log(JSON.stringify({ jobId, sessionId: binding.sessionId, runId: run.runId, attemptId: attempt.attemptId,
+      ...(sibling ? { binding, siblingRunId: sibling.runId } : {}) }));
   } finally { probe.store.close(); }
 } else if (action === 'backup-crash') {
   const mkdir = fs.mkdirSync;
@@ -266,7 +291,7 @@ if (action === 'seed-canonical-state') {
   };
   syncBuiltinESMExports();
   const db = new sqlite.DatabaseSync(join(sandbox.root, 'probe.sqlite'), { readOnly: true });
-  const id = String(db.prepare("SELECT snapshot_id FROM store_snapshots WHERE state='ready' ORDER BY created_at DESC LIMIT 1").get()!.snapshot_id);
+  const id = point ?? String(db.prepare("SELECT snapshot_id FROM store_snapshots WHERE state='ready' ORDER BY created_at DESC LIMIT 1").get()!.snapshot_id);
   db.close();
   try { await restoreSandboxSnapshot(sandbox, id); throw new Error('expected-restore-failure'); }
   catch (error) {

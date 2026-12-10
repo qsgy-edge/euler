@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { rmSync } from 'node:fs';
 import test from 'node:test';
 import { createSandbox, resourcesOf, bindingOf } from '../src/sandbox.ts';
 import { ProbeStore } from '@euler/core';
 import { openProbe } from '../src/probe.ts';
 import { startCli } from '../src/process-driver.ts';
+import { runBackupCli } from './support/backup-cli.ts';
 
 // Existing public Core/Store seam: durable ownership survives connection restart.
 test('session stream and attempted local dispatch retain one durable owner after restart', () => {
@@ -69,6 +71,32 @@ test('job and migration owners keep authorization and attempt ownership across r
     assert.deepEqual(store.readAttempt(resumed, attempt.attemptId), attempt);
     assert.equal(store.readAttempt(resumed, migrationAttempt.attemptId)?.ownerKind, 'migration');
   } finally { store.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
+});
+
+test('only store-issued background owners can resume work after a recovery', t => {
+  const sandbox = createSandbox();
+  t.after(() => rmSync(sandbox.root, { recursive: true, force: true }));
+  const snapshot = runBackupCli(sandbox.root, 'backup', []).events.find(e => e.event === 'backup-result').snapshot;
+  const recover = () => {
+    const result = runBackupCli(sandbox.root, 'restore-snapshot', ['--snapshot', snapshot.id]);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+  };
+  recover();
+  const worker = (action: string, value?: string) => {
+    const result = spawnSync(process.execPath, ['apps/cli/test/support/backup-worker.ts', sandbox.root, action, value ?? ''], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  const issued = worker('issue-workers');
+  assert.deepEqual(worker('resume-workers', JSON.stringify(issued)), issued);
+  recover();
+  const store = new ProbeStore(resourcesOf(sandbox), sandbox.storeId, bindingOf(sandbox));
+  try {
+    for (const { owner } of issued) {
+      assert.throws(() => store.register(owner), /recovered-stream-blocked/);
+      assert.throws(() => store.register({ ...owner, id: randomUUID() }), /snapshot-recovery-evidence-gap/);
+    }
+  } finally { store.close(); }
 });
 
 test('a reserved child remains an unknown controlled participant when launch acknowledgement is missing', () => {

@@ -24,7 +24,7 @@ export interface ProbeReceipt {
   payloadHash: string;
   byteLength: number;
   encoding: 'utf8-json@1';
-  adapterVersion: typeof API_VERSION;
+  adapterVersion: HostAdapter['transport']['kind'];
   transport: 'local-counting@1';
   count: number;
   outcome: 'received';
@@ -145,7 +145,7 @@ export class ProbeSession {
       check(JSON.stringify(frozenOperations.operationSummaries ?? []) === JSON.stringify(currentOperations.operationSummaries)
         && JSON.stringify(frozenOperations.operationArchive) === JSON.stringify(currentOperations.operationArchive), 'operation-summary-stale');
       const attempt = this.#store.startRequestAttempt(this.#activity, { runId: this.runId, assemblyId: prepared.assemblyId,
-        payloadHash: prepared.payloadHash, byteLength: Buffer.byteLength(prepared.payload), adapterVersion: API_VERSION });
+        payloadHash: prepared.payloadHash, byteLength: Buffer.byteLength(prepared.payload), adapterVersion: this.#host.transport.kind });
       return attempt;
     });
     this.#consumed.add(prepared);
@@ -166,7 +166,7 @@ export class ProbeSession {
       schema: 'local-dispatch-probe@1', runId: this.runId, ownerKind: started.ownerKind, ownerId: started.ownerId,
       streamId: started.streamId, attemptId: started.attemptId,
       assemblyId: prepared.assemblyId, payloadHash: received.hash, byteLength: received.byteLength,
-      encoding: REQUEST_ENCODING, adapterVersion: API_VERSION, transport: 'local-counting@1',
+      encoding: REQUEST_ENCODING, adapterVersion: this.#host.transport.kind, transport: this.#host.transport.kind,
       count: received.count, outcome: 'received', formalLedger: true,
     };
   }

@@ -116,8 +116,8 @@ test('actual HTTP tool bytes match retrieval delivery while audit metadata stays
 test('ordinary CLI delivers single-Han memory and published sources within the current grant', async t => {
   const sandbox = createSessionSandbox(randomUUID(), randomUUID());
   t.after(() => rmSync(sandbox.root, { recursive: true, force: true }));
-  const allowed = randomUUID(), other = randomUUID();
-  const seed = (projectId: string, memories: string[], sources: string[]) => {
+  const allowed = randomUUID(), lagging = randomUUID(), other = randomUUID();
+  const seed = (projectId: string, memories: string[], sources: string[], projectMemory = true) => {
     const binding = { ...bindingOf(sandbox), projectId, sessionId: randomUUID(), branchId: randomUUID() };
     createSandboxSession(sandbox, binding);
     const probe = openProbe(sandbox, undefined, undefined, binding, undefined, true);
@@ -134,7 +134,7 @@ test('ordinary CLI delivers single-Han memory and published sources within the c
         offset += length + 1;
         return unit.unitId;
       });
-      probe.store.drainSearchProjection(probe.activity);
+      if (projectMemory) probe.store.drainSearchProjection(probe.activity);
       probe.store.drainSourceProjection(probe.activity);
       return { recordIds, unitIds };
     } finally { probe.close(); }
@@ -143,6 +143,7 @@ test('ordinary CLI delivers single-Han memory and published sources within the c
   const granted = seed(allowed, [firstMemory, `备用榆 ${'x'.repeat(2000)}`, `后备榆 ${'y'.repeat(2000)}`],
     Array.from({ length: 9 }, (_, index) => `榆桥材料 ${index}`));
   const excluded = seed(other, ['榆桥-EXCLUDED-PROJECT'], ['榆桥-EXCLUDED-PROJECT']);
+  const pending = seed(lagging, ['榆桥-PENDING-PEER'], [], false);
   const args = { query: '榆', mode: 'single-han' }, sourceArgs = { ...args, scope: 'project' };
   const call = (id: string, name: string, fields: object) => ({ id, type: 'function', function: { name, arguments: JSON.stringify(fields) } });
   const bodies: string[] = [];
@@ -154,7 +155,8 @@ test('ordinary CLI delivers single-Han memory and published sources within the c
   };
   let sourceCursor: string | undefined;
   const server = createServer(async (request, response) => {
-    let body = ''; for await (const chunk of request) body += chunk;
+    const chunks: Buffer[] = []; for await (const chunk of request) chunks.push(chunk);
+    const body = Buffer.concat(chunks).toString('utf8');
     bodies.push(body);
     let toolCalls: ReturnType<typeof call>[] = [];
     if (bodies.length === 1) {
@@ -185,7 +187,7 @@ test('ordinary CLI delivers single-Han memory and published sources within the c
       { ...process.env, EULER_LITERAL_TEST_KEY: 'synthetic-literal-header' });
     await cli.waitFor('session-ready');
     await sendCommand(cli, '/task Check the authorized riverbank label', 'session-task');
-    const grant = await sendCommand(cli, '/grant ' + JSON.stringify({ projectIds: [allowed], targets: {}, maxResults: 32, maxBytes: 131072 }), 'session-grant');
+    const grant = await sendCommand(cli, '/grant ' + JSON.stringify({ projectIds: [allowed, lagging], targets: {}, maxResults: 32, maxBytes: 131072 }), 'session-grant');
     const result = await sendCommand(cli, 'Find the previously recorded riverbank label and published source.', 'session-result');
     assert.equal(result.terminal, 'completed');
     assert.equal(bodies.length, 3);
@@ -204,6 +206,13 @@ test('ordinary CLI delivers single-Han memory and published sources within the c
     assert.equal(memoryNext.value.nextCursor, null);
     assert.equal(sourceNext.value.nextCursor, null);
     const ids = (results: unknown) => (results as { unitId: string }[]).map(hit => hit.unitId);
+    for (const { value } of [memory, memoryNext]) {
+      assert.deepEqual(value.coverage.inspectedProjects, [allowed]);
+      assert.deepEqual(value.coverage.unavailableProjects, [lagging]);
+      assert.deepEqual(value.coverage.unavailableReasons, { [lagging]: 'index-lag' });
+      assert.equal(value.truncated, true);
+    }
+    assert.deepEqual(source.value.coverage.inspectedProjects, [allowed, lagging].sort());
     assert.deepEqual(ids(memory.value.results), granted.recordIds.slice(0, 2));
     assert.deepEqual(ids(memoryNext.value.results), granted.recordIds.slice(2));
     assert.equal(memory.value.results[0].exposureMode, 'reference_only');
@@ -231,8 +240,8 @@ test('ordinary CLI delivers single-Han memory and published sources within the c
     assert.equal(bodies.length, 5);
     for (const id of ['stale-cursor', 'stale-source', 'stale-memory']) assert.equal(toolResult(bodies[4]!, id).outcome, 'failure');
     for (const body of bodies) {
-      assert.doesNotMatch(body, /EXCLUDED-PROJECT|UNPUBLISHED-TAIL/);
-      for (const id of [...excluded.recordIds, ...excluded.unitIds]) assert.ok(!body.includes(id));
+      assert.doesNotMatch(body, /EXCLUDED-PROJECT|UNPUBLISHED-TAIL|PENDING-PEER/);
+      for (const id of [...excluded.recordIds, ...excluded.unitIds, ...pending.recordIds]) assert.ok(!body.includes(id));
     }
     for (const body of bodies.slice(3)) assert.ok(!body.includes(firstMemory));
   } finally {

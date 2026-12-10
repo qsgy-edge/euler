@@ -56,16 +56,28 @@ for (const scenario of fixture.cases) {
     if (scenario.startsWith('recovered-session')) {
       const later = run('later-source', ['apps/cli/test/support/purge-recovered-source-worker.ts', sandbox.root, JSON.stringify(seeded.target.source)]).at(-1)!;
       laterSource = later.source.path;
+      let interruptedOperation: string | undefined;
       if (scenario === 'recovered-session-restore-crash') {
         const crashed = run('restore-crash', ['apps/cli/test/support/backup-worker.ts', sandbox.root, 'restore-crash', 'database'], 'crash');
         assert.equal(crashed.at(-1)!.point, 'database');
-        const interrupted = inspect(db => ({ states: db.prepare('SELECT state FROM store_restores').all(),
-          laterSessions: db.prepare('SELECT COUNT(*) AS count FROM sessions WHERE session_id=?').get(later.binding.sessionId)!.count }));
+        const interrupted = inspect(db => ({
+          installed: db.prepare(`SELECT r.operation_id, r.state FROM store_restores r
+            JOIN store_recovery_events e USING (operation_id) WHERE r.snapshot_id=?`).get(snapshot!),
+          source: db.prepare(`SELECT source_path, source_dev, source_ino FROM sessions
+            WHERE session_id=? AND owner_id=? AND branch_id=? AND host_id=? AND store_id=?`)
+            .get(later.binding.sessionId, later.binding.ownerId, later.binding.branchId, later.binding.hostId, sandbox.storeId),
+        }));
         save('restore-interrupted.json', interrupted); cpSync(sandbox.root, join(path, 'restore-interrupted'), { recursive: true });
-        assert.ok(interrupted.states.some(row => row.state === 'prepared')); assert.equal(interrupted.laterSessions, 0);
-        assertions.push('After database replacement, a prepared recovery retains the later original owner and can resume after process exit.');
+        assert.equal(interrupted.installed?.state, 'prepared');
+        interruptedOperation = String(interrupted.installed.operation_id);
+        assert.deepEqual({ ...interrupted.source }, { source_path: later.source.path,
+          source_dev: later.source.identity.dev, source_ino: later.source.identity.ino });
       }
-      run('restore', ['apps/cli/src/main.ts', 'restore-snapshot', '--sandbox', sandbox.root, '--snapshot', snapshot!]);
+      const restored = run('restore', ['apps/cli/src/main.ts', 'restore-snapshot', '--sandbox', sandbox.root, '--snapshot', snapshot!]);
+      if (interruptedOperation) {
+        assert.equal(restored.find(event => event.event === 'snapshot-restored')?.receipt.operationId, interruptedOperation);
+        assertions.push('After database replacement, the later archive retained its owner and the same prepared recovery resumed after process exit.');
+      }
     }
     const point = scenario === 'recovered-session-after-delete' ? 'after-delete' : scenario;
     const crash = ['before-delete', 'after-delete', 'after-ack', 'takeover'].includes(point);
@@ -134,7 +146,7 @@ for (const scenario of fixture.cases) {
       assert.equal(db.prepare("SELECT count(*) n FROM memory_events WHERE kind='purge-logical-commit'").get()!.n, 1);
       assert.deepEqual(db.prepare("SELECT * FROM memory_events WHERE kind='purge-logical-commit'").get(), logical.receipt);
       assert.equal(db.prepare('SELECT state FROM owner_fences').get()!.state, 'cleaning');
-      assert.equal(db.prepare('PRAGMA user_version').get()!.user_version, 31);
+      assert.equal(db.prepare('PRAGMA user_version').get()!.user_version, 39);
       return { continuation, logicalReceipt: logical.receipt, fence: 'cleaning', source: cleaned.source };
     });
     save('after-observation.json', { ...after, files: fileObservations });

@@ -1,6 +1,6 @@
 import { types } from 'node:util';
 import { randomUUID } from 'node:crypto';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { DEFAULT_BUDGET, check, sha256, sourceEventId } from '../contracts.ts';
 import type { SourceAck } from '../contracts.ts';
 import type { Activity, BoundFile, ProbeStore } from '../store/probe-store.ts';
@@ -9,6 +9,8 @@ import { LocalGuidanceFiles, targetChain, verifyRoot, within } from './local-gui
 import type { GuidanceFile } from './local-guidance.ts';
 import { catalogPage, discoverSkills, sameGuidanceScope, skillMetadata, skillRefKey, skillSources } from './skill-catalog.ts';
 import type { SkillActivation, SkillCatalog, SkillRef } from './skill-catalog.ts';
+import { assertPolicyRef, policyRef } from './active-policy.ts';
+import type { PolicyRef } from './active-policy.ts';
 import { guidanceConflicts, revalidateConstraints } from './guidance-conflicts.ts';
 import type { GuidanceExecution, GuidanceOperation, GuidanceResolution, OwnerDirective, RecognizedConstraint, SyntheticPermissions } from './guidance-conflicts.ts';
 
@@ -33,8 +35,9 @@ export interface InstructionSnapshot {
   schema: 'instruction-snapshot@1'; task: string; intent: { eventId: string; hash: string };
   cacheEpoch: number; configHash: string; targets: GuidanceTarget[];
   membership: ReturnType<ProbeStore['guidanceMembership']>;
-  policy: typeof GUIDANCE_POLICY & { hash: string };
+  policy: typeof GUIDANCE_POLICY & { hash: string }; ownerPolicy?: PolicyRef;
   guidance: GuidanceBlock[];
+  observedPublications?: string[];
   activations: SkillActivation[];
   references: SkillReference[];
   problems: string[];
@@ -170,6 +173,7 @@ export class GuidanceSession {
       check(current.assemblyId === assemblyId && current.status === 'ready', 'guidance-assembly-stale');
       return this.#store.withActivity(this.#activity, () => {
         check(this.#store.readIntent(this.#activity)?.status === 'active', 'intent-not-active');
+        assertPolicyRef(this.#store.activePolicy(this.#activity), current.snapshot.ownerPolicy);
         check(operation.targets.every(t => current.snapshot.targets.some(target => target.path === t)), 'guidance-operation-outside-scope');
         check(permissions.policy === true && permissions.capability === true && permissions.credential === true && permissions.approval === true, 'core-permission-denied');
         const conflicts = guidanceConflicts(current.snapshot, operation);
@@ -199,12 +203,17 @@ export class GuidanceSession {
       const membership = this.#store.guidanceMembership(this.#activity, [...new Set(targets.map(target => target.projectId))].sort());
       const dataRoot = verifyRoot(this.#config.dataRoot);
       for (const target of targets) check(this.#config.projects.filter(p => within(p.root.path, target.path)).length === 1, 'guidance-resource-owner-unresolved');
-      const guidance: GuidanceBlock[] = [];
+      const guidance: GuidanceBlock[] = [], observedPublications: string[] = [];
       const problems: string[] = [];
       const add = (path: string, root: string, scope: GuidanceScope, appliesTo: string[], depth: number) => {
         try {
           const file = this.#files.read(path, root, true);
-          if (file) guidance.push({ ...file, kind: 'agents', ownerId: membership.ownerId, scope, targets: appliesTo, depth });
+          if (file) {
+            if (scope.kind === 'project' && relative(file.locator, join(root, 'AGENTS.md')) === '') {
+              observedPublications.push(...this.#store.observedRulePublications(this.#activity, scope.id, file));
+            }
+            guidance.push({ ...file, kind: 'agents', ownerId: membership.ownerId, scope, targets: appliesTo, depth });
+          }
         } catch (error) { problems.push(`guidance-unavailable:${path}:${error instanceof Error ? error.message : 'read-failed'}`); }
       };
       add(join(dataRoot, 'agent', 'AGENTS.md'), dataRoot, { kind: 'global', id: membership.ownerId }, targets.map(t => t.path), 0);
@@ -252,10 +261,12 @@ export class GuidanceSession {
       this.#constraints = revalidateConstraints(this.#constraints, guidance);
       for (const resolution of this.#resolutions) this.#archive.read(resolution.source);
       for (const directive of this.#directives) this.#archive.read(directive.source);
+      const ownerPolicy = policyRef(this.#store.activePolicy(this.#activity));
       const body = {
         schema: 'instruction-snapshot@1' as const, task: intent.intentId,
         intent: { eventId: intent.eventId, hash: intent.hash }, configHash: sha256(JSON.stringify(this.#config)), targets: structuredClone(targets), membership,
-        policy: { ...GUIDANCE_POLICY, hash: GUIDANCE_POLICY_HASH }, guidance,
+        policy: { ...GUIDANCE_POLICY, hash: GUIDANCE_POLICY_HASH }, ...(ownerPolicy ? { ownerPolicy } : {}), guidance,
+        ...(observedPublications.length ? { observedPublications } : {}),
         activations: structuredClone(this.#activations), references: structuredClone(this.#references), problems,
         constraints: structuredClone(this.#constraints), resolutions: structuredClone(this.#resolutions), directives: structuredClone(this.#directives),
       };
@@ -265,6 +276,7 @@ export class GuidanceSession {
       if (!fits()) {
         snapshot.problems.push(snapshot.guidance.some(g => g.kind === 'skill') ? 'skill-unavailable:budget' : 'guidance-unavailable:budget');
         snapshot.guidance = [];
+        delete snapshot.observedPublications;
       }
       check(fits(), 'guidance-budget-unavailable');
       if (previous && JSON.stringify({ ...previous.snapshot, cacheEpoch }) === JSON.stringify(snapshot)) return { existing: previous };
@@ -280,12 +292,14 @@ export class GuidanceSession {
     check(this.#archive.read(source).text === payload, 'guidance-archive-mismatch');
     const frozen = freezeRequestPayload(payload);
     return this.#store.withActivity(this.#activity, () => {
+      assertPolicyRef(this.#store.activePolicy(this.#activity), snapshot.ownerPolicy);
       check((this.latest()?.assemblyId ?? null) === previousId && this.#store.recoverIntent(this.#activity)?.hash === intent.hash
         && JSON.stringify(this.#store.guidanceMembership(this.#activity, [...new Set(targets.map(target => target.projectId))].sort()))
           === JSON.stringify(snapshot.membership), 'guidance-session-stale');
       const assembly = this.#store.appendRequestAssembly(this.#activity, {
         runId: this.runId, epoch: this.#activity.epoch, route: 'guidance-acceptance', model: 'none',
-        policyHash: GUIDANCE_POLICY_HASH, estimator: 'utf8-bytes-upper-bound@1', sources: [intent.input, source],
+        policyHash: snapshot.ownerPolicy ? sha256(JSON.stringify([GUIDANCE_POLICY_HASH, snapshot.ownerPolicy])) : GUIDANCE_POLICY_HASH,
+        estimator: 'utf8-bytes-upper-bound@1', sources: [intent.input, source],
         intent: body.intent, payload, ...frozen, estimatedTokens: frozen.byteLength, budget: DEFAULT_BUDGET,
         zones: { p0: frozen.byteLength, p1: 0, p2: 0, p3: 0 },
         selection: [intent.input, source].map((ref, ordinal) => ({ ordinal, hash: ref.hash, reason: 'mandatory-source' })), degradation: 'none',

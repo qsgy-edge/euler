@@ -42,19 +42,13 @@ export function readPurgeCarriers(sandbox: Sandbox, store: ProbeStore, coordinat
         ...role === 'owner-info' ? { content: value.payload } : {} };
     }) });
   }
-  for (const output of resources.outputs.filter(file => file.started && file.state !== 'no_effect')) {
-    check(output.state === 'recorded' && output.identity, 'purge-project-output-evidence-gap');
-    const file = { path: output.path, identity: output.identity };
-    const existing = carriers.find(carrier => carrier.file.path === file.path);
+  for (const { file, registrations, root, parent } of resources.outputs) {
     const captured = capture(file), content = readFileSync(file.path, 'utf8');
-    // Published lines are independent logical copies, even when their physical file is shared.
-    const entry = output.ruleHash ? { id: output.callId, value: { publicationId: output.callId, ruleHash: output.ruleHash, memoryRefs: output.memoryRefs ?? [] }, hash: output.ruleHash }
-      : { id: output.callId, value: { ...output, content }, hash: captured.hash, content };
-    if (existing) {
-      check(existing.role === 'project-output' && existing.hash === captured.hash
-        && JSON.stringify(existing.output) === JSON.stringify({ root: output.root, parent: output.parent }), 'purge-project-output-evidence-gap');
-      existing.entries.push(entry);
-    } else carriers.push({ role: 'project-output', ...captured, output: { root: output.root, parent: output.parent }, entries: [entry] });
+    // Published lines remain independent logical copies on the same physical file.
+    const entries = registrations.map(output => output.ruleHash
+      ? { id: output.callId, value: { publicationId: output.callId, ruleHash: output.ruleHash, memoryRefs: output.memoryRefs ?? [] }, hash: output.ruleHash }
+      : { id: output.callId, value: { ...output, content }, hash: captured.hash, content });
+    carriers.push({ role: 'project-output', ...captured, output: { root, parent }, entries });
   }
   return carriers;
 }
@@ -141,6 +135,22 @@ export async function runPurge(sandbox: Sandbox, recordId?: string, scenario = '
           { ...committed, outcome: 'known-committed', error: (error as Error).message });
         else {
           const reason = (error as Error).message;
+          const policyConflict = /^purge-(active-owner-policy-replacement-required|owner-policy-ownership-unresolved):\d+$/u.test(reason);
+          const fileConflict = ['purge-file-writer-registration-required', 'purge-file-write-ownership-unresolved', 'purge-file-read-ownership-unresolved'].includes(reason);
+          const sourceConflict = ['purge-source-access-ownership-unresolved', 'purge-request-reference-ownership-unresolved',
+            'purge-memory-source-ownership-unresolved', 'purge-resume-input-ownership-unresolved', 'purge-rule-snapshot-ownership-unresolved',
+            'purge-rule-presentation-ownership-unresolved'].includes(reason);
+          if (policyConflict || fileConflict || sourceConflict) {
+            const cancelled = store.cancelPurge(coordinator);
+            check(cancelled.status === 'cancelled', 'purge-already-committed');
+            let next = 'The reference does not establish ownership of its source. Nothing was deleted.';
+            if (reason === 'purge-file-writer-registration-required') next = 'The controlled file has no verified independent registration. Nothing was deleted.';
+            if (policyConflict) next = reason.startsWith('purge-active-')
+              ? 'Activate a clean owner policy with policy-activate, then start a new purge.'
+              : 'This historical policy cannot be attributed to the target. No version was deleted.';
+            await emit('purge-rejected', { reason, cleanup: 'not-started', next });
+            lines.close(); return;
+          }
           if (reason !== 'exact-live-purge-phrase-required') {
             store.invalidatePurgePresentation(coordinator); preview = undefined;
           }

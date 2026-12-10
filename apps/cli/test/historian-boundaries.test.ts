@@ -317,7 +317,7 @@ for (const historical of [false, true]) test('unknown reconciliation preserves c
       writeFileSync(path, readFileSync(path, 'utf8').replaceAll('A faithful synthetic summary.', 'X faithful synthetic summary.'));
       value.agent.newWindow();
     }
-    const request = value.agent.nextModel()!, attempt = value.agent.startModel(request, request.payload);
+    const request = value.agent.nextModel()!, attempt = value.agent.startModel(request, request.payload, value.probe.transport.kind);
     assert.equal(value.agent.maySend(attempt.attemptId, request.payload), true);
     value.probe.transport.send(request.payload, attempt);
     if (!historical) writeFileSync(path, readFileSync(path, 'utf8').replaceAll('A faithful synthetic summary.', 'X faithful synthetic summary.'));

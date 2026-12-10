@@ -46,6 +46,7 @@ export interface AssemblyMemoryUse {
 
 export interface RequestContext {
   windowId: string; cacheEpoch: string; prefixHash: string; operationHash: string;
+  policyVersion?: number; policyContentHash?: string;
   // The instruction selection belongs to the assembly; P3-only changes can retain the prefix epoch.
   guidanceRunId?: string; guidanceAssemblyId?: string; discoveryGrantId?: string;
 }
@@ -71,6 +72,8 @@ export interface RequestEvent {
   eventId: string; runId: string; seq: number; kind: RequestEventKind;
   attemptId: string | null; activityId: string; createdAt: string;
   payload: string; hash: string;
+  /** Original ledger hash when recovered status omits unreadable file text. */
+  storedHash?: string;
 }
 export interface RequestStatus {
   run: RequestRun;

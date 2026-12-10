@@ -69,9 +69,9 @@ export async function measureProviderIdentities(directory: string) {
         let attempt: RequestAttempt | undefined, observed: TransportObservation | undefined;
         const count = transport.count;
         try {
-          for await (const event of transport.stream(prepared, AbortSignal.timeout(10000), payload => {
+          for await (const event of transport.stream(prepared, AbortSignal.timeout(10000), (payload, adapterVersion) => {
             assert.equal(attempt, undefined);
-            attempt = run.startModel(prepared, payload); assert.equal(run.maySend(attempt.attemptId, payload), true); return attempt;
+            attempt = run.startModel(prepared, payload, adapterVersion); assert.equal(run.maySend(attempt.attemptId, payload), true); return attempt;
           }, observation => { observed = observation; })) run.finishModel(attempt!.attemptId, event.reply);
         } finally {
           if (transport.count === count) replies.pop();

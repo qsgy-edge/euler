@@ -1,7 +1,7 @@
 import { basename, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { check, ProbeStore } from '@euler/core';
-import type { StoreSnapshot } from '@euler/core';
+import type { BoundFile, SourceAck, StoreSnapshot } from '@euler/core';
 import { CliArchive } from './archive.ts';
 import { OwnerInfoLog } from './owner-memory.ts';
 import { openProbe } from './probe.ts';
@@ -18,8 +18,8 @@ export async function backupSandbox(input: Sandbox, kind: StoreSnapshot['kind'] 
         { file: { path: join(sandbox.root, OWNER_INFO_FILE), identity: sandbox.ownerInfoIdentity }, role: 'owner-info' },
         { file: { path: join(sandbox.root, 'counting-receiver.jsonl'), identity: sandbox.receiverIdentity }, role: 'receiver' },
       ],
-      validate: () => {
-        for (const item of probe.store.snapshotSources(probe.activity)) {
+      validate: sources => {
+        for (const item of sources) {
           const archive = new CliArchive({ ...sandbox, sourceName: basename(item.source.path), archiveIdentity: item.source.identity,
             fixture: { ...sandbox.fixture, ...item.binding } }, action => action());
           archive.inspect();
@@ -35,23 +35,30 @@ export async function backupSandbox(input: Sandbox, kind: StoreSnapshot['kind'] 
   } finally { probe.close(); }
 }
 
-export function openMaintenanceStore(sandbox: Sandbox): ProbeStore {
-  const store: ProbeStore = new ProbeStore(resourcesOf(sandbox), sandbox.storeId, bindingOf(sandbox), false, ref => {
-    const source = store.sessionSource(ref.binding);
-    return new CliArchive({ ...sandbox, sourceName: basename(source.path), archiveIdentity: source.identity,
-      fixture: { ...sandbox.fixture, ...ref.binding } }, action => action()).read(ref);
-  }, sandbox.appId);
+function readMaintenanceSource(sandbox: Sandbox, source: BoundFile, ref: SourceAck) {
+  return new CliArchive({ ...sandbox, sourceName: basename(source.path), archiveIdentity: source.identity,
+    fixture: { ...sandbox.fixture, ...ref.binding } }, action => action()).read(ref);
+}
+
+export function openMaintenanceStore(sandbox: Sandbox, sessionId?: string): ProbeStore {
+  const resources = resourcesOf(sandbox);
+  let binding = bindingOf(sandbox);
+  if (sessionId !== undefined && sessionId !== binding.sessionId) {
+    const base = new ProbeStore(resources, sandbox.storeId, binding, false, undefined, sandbox.appId);
+    try {
+      binding = base.currentBinding(sessionId);
+      resources.source = base.sessionSource(binding);
+    } finally { base.close(); }
+  }
+  const store: ProbeStore = new ProbeStore(resources, sandbox.storeId, binding, false,
+    ref => readMaintenanceSource(sandbox, store.sessionSource(ref.binding), ref), sandbox.appId);
   return store;
 }
 
 export async function restoreSandboxSnapshot(input: Sandbox, snapshotId: string) {
-  const sandbox = openSandbox(input.root), store = openMaintenanceStore(sandbox);
-  const coordinator = randomUUID();
-  try {
-    store.beginSnapshotRecovery(coordinator, snapshotId);
-    check(store.acquireMaintenance(coordinator).acquired, 'maintenance-residuals-or-participants');
-    return await store.restoreSnapshot(coordinator, snapshotId);
-  } finally { store.close(); }
+  const sandbox = openSandbox(input.root);
+  return ProbeStore.recoverFromSnapshot(resourcesOf(sandbox), sandbox.storeId, bindingOf(sandbox), sandbox.appId, snapshotId,
+    (source, ref) => readMaintenanceSource(sandbox, source, ref));
 }
 
 export function runNewRecoverySession(input: Sandbox) {

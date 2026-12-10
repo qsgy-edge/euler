@@ -14,7 +14,7 @@ function session(projectId: string) {
   createSandboxSession(sandbox, binding);
   return binding;
 }
-if (action === 'seed') {
+if (action === 'seed' || action === 'seed-granted') {
   const target = session(randomUUID());
   const origin = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
   const destination = openProbe(sandbox, undefined, undefined, target, undefined, true);
@@ -24,11 +24,23 @@ if (action === 'seed') {
     origin.store.transitionIntent(origin.activity, null, goal, { status: 'active', step: 'analysis' }, goalText);
     const artifacts = new AnalysisArtifacts(origin.store, origin.activity, origin.archive);
     const versions: History['versions'] = [];
+    const evidence = [];
+    if (action === 'seed-granted') {
+      const ref = destination.archive.append(randomUUID(), 'Synthetic observation from the selected project.');
+      const unit = destination.store.publishSourceUnit(destination.activity, approvedSourceUnit(destination, { ref,
+        projectId: target.projectId, kind: 'handoff', offset: 0, length: Array.from(destination.archive.read(ref).text).length }));
+      const projectIds = [target.projectId], intent = origin.store.readIntent(origin.activity)!;
+      const consent = origin.archive.append(randomUUID(), JSON.stringify({ schema: 'memory-discovery-approval@1',
+        intentId: intent.intentId, goalEventId: goal.eventId, projectIds, targets: {}, maxResults: 8, maxBytes: 131072 }));
+      const { grantId } = origin.store.authorizeMemoryDiscovery(origin.activity, consent, projectIds, 8);
+      const request = { grantId, queryId: randomUUID(), unitId: unit.unitId, offset: 0, limit: 512 };
+      evidence.push({ request, hash: origin.store.expandSource(origin.activity, request).excerptHash });
+    }
     for (const version of [1, 2]) {
       const previous = versions.at(-1);
       const text = 'Atlas 交接版本 ' + version + '：日志须记录环境字段。';
       const report = artifacts.saveReport({ eventId: randomUUID(), title: '混合报告', facts: 'PRIVATE-ORIGIN 合成内部资料',
-        inferences: '仅为分析', recommendations: text, unresolved: '待实现', evidence: [], ...(previous ? { supersedes: previous.report.ref } : {}) });
+        inferences: '仅为分析', recommendations: text, unresolved: '待实现', evidence, ...(previous ? { supersedes: previous.report.ref } : {}) });
       const raw = origin.archive.read(report.ref).text;
       const unit = origin.store.publishSourceUnit(origin.activity, approvedSourceUnit(origin, { ref: report.ref,
         projectId: target.projectId, kind: 'report-section', offset: Array.from(raw.slice(0, raw.indexOf(text))).length,

@@ -12,6 +12,7 @@ export interface ArchiveJournal {
   pending(): SourceAppend[];
   acknowledged(eventId: string): SourceAck | null;
   settle(source: SourceAck): void;
+  readable?(source: SourceAck): boolean;
 }
 
 /** Appends one line to a CLI-owned JSONL carrier under a size cap and fsyncs it before returning. */
@@ -238,7 +239,7 @@ export class CliArchive {
       const found = this.#scan().find(item => item.event.eventId === eventId);
       const witness = this.#journal?.acknowledged(eventId);
       check(!witness || found?.ack.hash === witness.hash, 'archive-integrity: acknowledged bytes changed');
-      if (!found) return null;
+      if (!found || this.#journal?.readable?.(found.ack) === false) return null;
       return this.#syncedAck(eventId, found.ack.hash);
     });
   }
@@ -251,6 +252,7 @@ export class CliArchive {
       check(!this.#journal?.pending().some(item => item.eventId === ref.eventId), 'archive-append-pending');
       const result = this.#scan().find(item => item.event.eventId === ref.eventId);
       check(result && JSON.stringify(result.ack) === JSON.stringify(ref), 'source-evidence-gap');
+      check(this.#journal?.readable?.(result.ack) !== false, 'discovery-not-authorized');
       return { text: result.event.text, role: result.event.role };
     });
   }
@@ -292,7 +294,7 @@ export class CliArchive {
   events(): { role: RawEvent['role']; text: string; ack: SourceAck }[] {
     return this.#gate(() => {
       check(!this.#journal?.pending().length, 'archive-append-pending');
-      return this.#scan().map(({ event, ack }) => ({ role: event.role, text: event.text,
+      return this.#scan().filter(({ ack }) => this.#journal?.readable?.(ack) !== false).map(({ event, ack }) => ({ role: event.role, text: event.text,
         ack: this.#journal?.acknowledged(event.eventId) ?? structuredClone(ack) }));
     });
   }

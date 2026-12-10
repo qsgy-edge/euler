@@ -103,7 +103,7 @@ export async function runContextDemo(sandbox: Sandbox, scenario: string, configP
     activeRun = run; run.receive(intent.goalInput.eventId, goal);
     let turn = 0, echoes = 0, switched = false;
     const scripted: AgentPump['stream'] = async function* (request, _signal, send) {
-      const attempt = send(request.payload); origin.transport.send(request.payload, attempt); turn++;
+      const attempt = send(request.payload, origin.transport.kind); origin.transport.send(request.payload, attempt); turn++;
       const call = turn <= 2 ? { id: `echo-${turn}`, name: 'controlled.echo', arguments: { text: turn === 1 ? 'first' : 'second' } }
         : turn === 3 ? { id: 'raw-search', name: 'source.search', arguments: { query: fixture.marker, scope: 'session' } }
         : turn === 4 ? { id: 'raw-expand', name: 'source.expand', arguments: { eventId: run.status().tools[0]!.result!.source.eventId, offset: 0, limit: 160 } }
@@ -181,7 +181,7 @@ export async function runContextDemo(sandbox: Sandbox, scenario: string, configP
     activeRun = continuation; continuation.receive(targetIntent.goalInput.eventId, targetGoal);
     let targetTurn = 0;
     const targetScript: AgentPump['stream'] = async function* (request, _signal, send) {
-      const attempt = send(request.payload); target!.transport.send(request.payload, attempt); targetTurn++;
+      const attempt = send(request.payload, target!.transport.kind); target!.transport.send(request.payload, attempt); targetTurn++;
       const call = targetTurn === 1 ? { id: 'handoff-search', name: 'source.search', arguments: { query: 'HANDOFF-T18', scope: 'project' } }
         : targetTurn === 2 ? { id: 'handoff-expand', name: 'source.expand', arguments: { unitId: currentUnit.unitId, offset: 0, limit: 1024 } }
         : targetTurn === 3 ? { id: 'markdown-expand', name: 'source.expand', arguments: { unitId: handoffUnit.unitId, offset: 0, limit: 1024 } }
@@ -214,7 +214,7 @@ export async function runContextDemo(sandbox: Sandbox, scenario: string, configP
       + 'Evaluate the required current-source review without implementing anything. Return exactly {"assessment":"requires-current-source-review","authority":"local-only","proposal":"inert"}.');
     let proposalTurn = 0;
     const proposalScript: AgentPump['stream'] = async function* (request, _signal, send) {
-      const attempt = send(request.payload); target!.transport.send(request.payload, attempt); proposalTurn++;
+      const attempt = send(request.payload, target!.transport.kind); target!.transport.send(request.payload, attempt); proposalTurn++;
       const call = proposalTurn === 1 ? { id: 'proposal-search', name: 'source.search', arguments: { query: 'PROPOSAL-T18', scope: 'project' } }
         : proposalTurn === 2 ? { id: 'proposal-expand', name: 'source.expand', arguments: { unitId: proposal.proposalId, offset: 0, limit: 4096 } } : null;
       yield { kind: 'complete', reply: call ? { text: '', calls: [call], stop: 'tools' }

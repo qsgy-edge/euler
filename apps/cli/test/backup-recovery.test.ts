@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { runBackupCli } from './support/backup-cli.ts';
-import { readFileSync, rmSync } from 'node:fs';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { createSandbox } from '../src/sandbox.ts';
+import { limitLegacyReadCoverage } from '../../../packages/core/src/store/snapshot-recovery.ts';
 
 function cli(root: string, command: string, ...args: string[]) {
   return runBackupCli(root, command, args);
@@ -22,6 +23,28 @@ test(`${kind} snapshot selection does not close a healthy sandbox`, () => {
     const next = cli(sandbox.root,'run');
     assert.equal(next.status,0,JSON.stringify(next.events));
   } finally { rmSync(sandbox.root,{recursive:true,force:true}); }
+});
+
+test('an early v34 list admits only listed, independently local entries and certifies no prefix', () => {
+  const classified = { session: { projectId: 'project', local: ['listed', 'unlisted'], restricted: ['grant-scoped'],
+    prefix: { bytes: 128, key: 'whole-archive' } } };
+  const legacy = { session: ['grant-scoped', 'not-classified', 'listed'] };
+  limitLegacyReadCoverage(classified, legacy, 34);
+  assert.deepEqual(classified.session, { projectId: 'project', local: ['listed'], restricted: [] });
+});
+
+test('backup and restore preserve a supported UTF-8 BOM on the archive header', t => {
+  const sandbox = createSandbox();
+  t.after(() => rmSync(sandbox.root, { recursive: true, force: true }));
+  const path = join(sandbox.root, 'session.jsonl');
+  const original = Buffer.concat([Buffer.from('\uFEFF'), readFileSync(path)]);
+  writeFileSync(path, original);
+  const backup = cli(sandbox.root, 'backup');
+  assert.equal(backup.status, 0, backup.stdout + backup.stderr);
+  const snapshot = backup.events.find(event => event.event === 'backup-result').snapshot;
+  const restored = cli(sandbox.root, 'restore-snapshot', '--snapshot', snapshot.id);
+  assert.equal(restored.status, 0, restored.stdout + restored.stderr);
+  assert.deepEqual(readFileSync(path), original);
 });
 
 test('invalid selection preserves a pending recovery and its admission block', () => {
@@ -88,6 +111,8 @@ test('restoring a verified snapshot preserves the damaged original and blocks ev
     const status = cli(sandbox.root, 'request-status', '--request', oldRun).events.find(event => event.event === 'request-status');
     assert.deepEqual(status.recovery, receipt.receipt);
     assert.match(status.warning, /snapshot/);
+    const sealed = cli(sandbox.root, 'request-seal', '--request', oldRun);
+    assert.equal(sealed.status, 0, sealed.stdout + sealed.stderr);
     const old = cli(sandbox.root, 'request-resume', '--request', oldRun, '--accept-duplicate-risk');
     assert.equal(old.status, 1);
     assert.equal(old.events.find(event => event.event === 'error').reason, 'recovered-stream-blocked');

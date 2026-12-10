@@ -63,7 +63,7 @@ test(`purge checks unrelated ${fault} integrity before ${phase}`, () => {
   } finally { store.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
 });
 
-for (const scenario of ['ambiguous-column', 'ambiguous-ack', 'ambiguous-kind']) test(`purge rejects incomplete ambiguous source identity (${scenario})`, () => {
+for (const scenario of ['ambiguous-column', 'ambiguous-ack', 'ambiguous-kind', 'mixed-equal-sources']) test(`purge rejects incomplete ambiguous source identity (${scenario})`, () => {
   const { sandbox, fixture, store, coordinator } = setup(scenario);
   try {
     assert.throws(() => store.previewPurge(coordinator, fixture.recordId, readPurgeCarriers(sandbox, store, coordinator)),
@@ -73,7 +73,7 @@ for (const scenario of ['ambiguous-column', 'ambiguous-ack', 'ambiguous-kind']) 
   } finally { store.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
 });
 
-for (const scenario of ['separate', 'shared', 'operations', 'rollback', 'discovery', 'historian', 'identity', 'bracket-text']) test(`purge closure follows keys, values and cyclic source references without deleting the independent memory (${scenario})`, () => {
+for (const scenario of ['separate', 'shared', 'operations', 'rollback', 'discovery', 'historian', 'identity', 'bracket-text', 'owned-equal-sources']) test(`purge closure follows keys, values and cyclic source references without deleting the independent memory (${scenario})`, () => {
   const { sandbox, fixture, store, coordinator } = setup(scenario);
   try {
     const preview = store.previewPurge(coordinator, fixture.recordId, readPurgeCarriers(sandbox, store, coordinator));
@@ -128,6 +128,27 @@ test('a conflict relation expands to both dependent records and presents both be
     const preview = store.previewPurge(coordinator, fixture.recordId, carriers());
     assert.deepEqual(new Set(preview.manifest.records.map(record => record.recordId)), new Set([fixture.recordId, fixture.otherId]));
     for (const table of ['conflict_sets', 'conflict_members']) assert.ok(preview.manifest.database.some(item => item.table === table));
+    store.acknowledgePurgePresentation(coordinator, preview.token, preview.digest);
+    assert.equal(store.commitPurge(coordinator, store.receivePurgeInput(coordinator, preview.phrase), preview.token, carriers()).status, 'logical-commit');
+  } finally { store.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
+});
+
+test('an active policy containing the other conflict member blocks the entire purge before approval', () => {
+  const { sandbox, fixture, store, coordinator } = setup('policy-conflict');
+  try {
+    assert.throws(() => store.previewPurge(coordinator, fixture.recordId, readPurgeCarriers(sandbox, store, coordinator)),
+      /purge-active-owner-policy-replacement-required:2/);
+    assert.equal(store.purgeStatus(coordinator), null);
+  } finally { store.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
+});
+
+test('the approved conflict closure can erase a historical policy owned by its second member', () => {
+  const { sandbox, fixture, store, coordinator } = setup('policy-conflict-replaced');
+  try {
+    const carriers = () => readPurgeCarriers(sandbox, store, coordinator);
+    const preview = store.previewPurge(coordinator, fixture.recordId, carriers());
+    assert.deepEqual(new Set(preview.manifest.records.map(r => r.recordId)), new Set([fixture.recordId, fixture.otherId]));
+    assert.deepEqual(preview.manifest.ownerPolicyVersions?.map(p => p.version), [1]);
     store.acknowledgePurgePresentation(coordinator, preview.token, preview.digest);
     assert.equal(store.commitPurge(coordinator, store.receivePurgeInput(coordinator, preview.phrase), preview.token, carriers()).status, 'logical-commit');
   } finally { store.close(); rmSync(sandbox.root, { recursive: true, force: true }); }

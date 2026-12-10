@@ -79,6 +79,7 @@ export function replayAgent(events: AgentEvent[], attempts: number): AgentStatus
           && (event.discoveryGrantId ?? null) === state.discoveryGrantId
           && (event.guidanceRunId ?? null) === state.guidanceRunId, 'cache-epoch-invalid');
         state.cacheEpoch = { windowId: event.windowId, cacheEpoch: event.cacheEpoch, prefixHash: event.prefixHash, operationHash: event.operationHash,
+          ...(event.policyVersion !== undefined ? { policyVersion: event.policyVersion, policyContentHash: event.policyContentHash } : {}),
           ...(event.guidanceRunId ? { guidanceRunId: event.guidanceRunId } : {}),
           ...(event.discoveryGrantId ? { discoveryGrantId: event.discoveryGrantId } : {}) }; break;
       case 'cache-epoch-invalidated':

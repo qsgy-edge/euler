@@ -68,6 +68,16 @@ A 为原系统策略；B 只增加“当已有项目约定、决定或偏好可�
 
 两臂的文件 capability 和 `file.read/write` 工具集也有差异，无法单独归因到 guidance。真实原件为 `artifacts/t24-b3-next-plan/run-real-2026-11-12T08-28-10-611Z-68aece7a/`。只读复核匹配 5 份脚本／计划摘要、2 个槽位以及请求的 6570／4108 bytes 和响应的 1010／3370 bytes。离线演练 `run-offline-2026-11-12T08-20-28-736Z-f0c39a7f` 的 3 次 loopback 单列。
 
+## G3：xyapi 公开取消配对
+
+2026-12-01，Windows `b3dc6a7`。询问取消后果时，真实模型从 9 个工具中选了 `memory.inspect`；Host 返回 `not_actionable`，原预览仍为 `pending`。请求上限 128 个输出 token，供应商回报 195；独立批准的两槽只用一槽，未重试或发送明确取消轮。原件在 `artifacts/t24-g3-xyapi-cancel/live-01/`，见[真实首轮及离线复核](t24-first-cli-acceptance.md#g3-公开取消真实首轮)。
+
+**独立单请求（非配对第二轮）。** Windows `f223529`，在新预览上明确要求取消。xyapi 只选了 `memory.cancel` 且 token 匹配；回报输出 663 超过上限 512，测试门禁未放行。Host 零执行，预览仍为 `pending`。原件在 `artifacts/t24-g3-explicit-cancel/live-01/`，见[实发结果与费用](t24-first-cli-acceptance.md#g3-独立明确取消实测)。
+
+## G3：DeepSeek 官方明确取消
+
+Windows `f66ed96`，普通 9 工具、新预览、实发一次。`deepseek-flash` 仅返回匹配的 `memory.cancel`，输出 338/512；Host 只执行一次，退出后预览仍为 `cancelled`，原记忆保持 revision 1。见[原包、账本与三份快照](t24-first-cli-acceptance.md#g3-官方明确取消端到端)。
+
 ## G4 未发布原文恢复
 
 在 PR #65 合并 `c9e4e7b` 的 Windows 普通 CLI 上，用冻结的 G4 中文输入完成三次 Mistral 格式 loopback。旧会话存原文及简写记忆，发布来源数为 0。新会话绑定同项目后依次检索、用 `recordId` 显式展开、给出逐字引文和实际 locator／contentHash。首请求无原文，检索返回的记忆正文无完整引文，最终冻结请求带 108 bytes 原文。只读复核匹配 4 份脚本／计划摘要、6 份 wire 摘要，三次请求的 6008／9985／13179 bytes 与 JSON、SQLite 的 attempt 和 assembly 一致。离线原件在 `artifacts/t24-b3-g4-preflight/run-2026-11-12T09-18-03-242Z-bbe54633/`。
@@ -76,9 +86,13 @@ A 为原系统策略；B 只增加“当已有项目约定、决定或偏好可�
 
 经授权改走本机现有代理后，剩余两次均 HTTP 200、`received`。模型 `memory.search` 命中，第二次冻结请求自动送达 108 bytes 原文及实际 locator／contentHash。跨会话 `eventId` 展开失败，`recordId` 调用在工具额度用尽后取消。run 停在 `budget-exhausted`，逐字引用及回答中的来源标识仍缺证。原件在 `artifacts/t24-b3-g4-proxy/run-real-2026-11-12T11-22-29-303Z-b2ec6c3a/`。[代理补测](https://github.com/qsgy-edge/euler/issues/25#issuecomment-6822273815)
 
+## G7：xyapi 固定工具绑定
+
+2026-12-01，Windows `47d9fff`。独立批准的 2/2 次请求均为 HTTP 200、`BINDOK`，零工具调用、零重试；该额度与前述批次分开。原件在 `artifacts/t24-x14-xyapi-fixed-binding/live-01/`，费用、证据边界和离线复算命令见[固定工具绑定真实配对](t24-first-cli-acceptance.md#g7x-14-固定工具绑定真实配对)。
+
 ## B5：本轮独立取证
 
-原件目录为 `C:/Users/17945/AppData/Local/Temp/euler-t24-b5-restore-e5ca065e7db34a998e091e4c15b489ee/`。`run.json` 固定 head `c3a69938ce1067237c92b4ddc0c9c8cb6ae2b53a`、tree `dea761341c85b5a1b61b687eaa8fb4d72a9adb23`，仅运行 database restore 用例，次数上限 3。该身份与上方模型实验基线分列。
+历史原件目录为 `C:/Users/17945/AppData/Local/Temp/euler-t24-b5-restore-e5ca065e7db34a998e091e4c15b489ee/`。2026-12-01 本机复核时该路径不存在；下列三次通过的数值沿用当时的索引，未重新读取原件。`run.json` 固定 head `c3a69938ce1067237c92b4ddc0c9c8cb6ae2b53a`、tree `dea761341c85b5a1b61b687eaa8fb4d72a9adb23`，仅运行 database restore 用例，次数上限 3。该身份与上方模型实验基线分列。
 
 三份 `attempt-N/test.log` 均为 1 pass / 0 fail / 0 cancelled；三份 `maintenance.jsonl` 均为 `acquired: true`、`participantCount: 2`、`residualCount: 8`。参与者／残留数是 probe 的观测字段，acquired=true 的运行没有提供原失败的拒绝判定。没有找回首次被清理的 sandbox，本轮不关闭 B5。
 

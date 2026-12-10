@@ -214,7 +214,7 @@ Tool call 的执行事实使用 provider/host-neutral 的 Core 结果信封，�
 
 assembly/no-started 为 not-dispatched；started/no-finished 为 orphaned/unknown-sent，不能自动重发。选择、顺序、预算与 refs 必须在 store 完整时可复算；privacy purge 是授权破坏性例外，保留无内容 envelope/状态并标不可完整复算。Canonical 损坏是完整性失败，不是该例外；恢复 gap 规则见 I19。
 
-恢复入口复用 Host 的维护操作，不新增模型工具：可查 provider/operation owner 时追加对账证据；不可查时展示 unknown、潜在重复费用/副作用及关联 run，owner 可明确封存旧 run。封存不把 unknown 改写成未发送/成功。需要重新工作时创建关联旧记录的新 run/operation，并重新检查授权、预算及资源现状；非幂等副作用须先对账或由 owner 明确承担重复风险，不能通过新 session 或自动续跑绕过阻断。
+恢复入口复用 Host 的维护操作，不新增模型工具：可查 provider/operation owner 时追加对账证据；不可查时展示 unknown、潜在重复费用/副作用及关联 run，owner 可明确封存旧 run。快照恢复后，owner 可在项目绑定的独占维护入口点名封存一个旧后台 run；账本记录执行封存的协调器，不恢复该 worker 的执行权，也不影响同一 worker 的其他 run。封存不把 unknown 改写成未发送/成功。需要重新工作时创建关联旧记录的新 run/operation，并重新检查授权、预算及资源现状；非幂等副作用须先对账或由 owner 明确承担重复风险，不能通过新 session 或自动续跑绕过阻断。
 
 ### I12. AGENTS 与 guidance
 
@@ -282,7 +282,7 @@ Batch identity 与完整有序 event manifest 稳定，每次新卡有独立 pre
 
 首版 purge 只在维护模式执行。正常 Host 可解释请求和停止运行的影响，不先批准在线删除；独立维护入口关闭 admission、证明旧 runtime 及其受控子任务退出并取得维护独占后，才从实际状态完整展示 manifest/受控范围/外部残留/不可恢复后果，铸新 token/nonce 并取得一次批准。只接受同一真实活输入中的精确口令，先过冲突/取消 gate，不接受泛化确认、旧 session token 或 extension 注入。
 
-清除包含正文、候选、provenance locator/hash、验证/反馈/proposal payload、搜索/缓存/文件投影、受影响 execution manifest/hash/reverse refs、presentation/pending、session/source 与受控备份。按结构化字段和完整 identity 做 cycle-safe fixpoint，覆盖键和值，不用全文 substring，不漏残缺副本。数据库内与外部清理的边界以 10 §23 为准，不能把全部载体当同一事务。
+清除包含正文、候选、provenance locator/hash、验证/反馈/proposal payload、搜索/缓存/文件投影、受影响 execution manifest/hash/reverse refs、presentation/pending、session/source 与受控备份。按结构化字段和完整 identity 做 cycle-safe fixpoint，覆盖键和值，不用全文 substring，不漏残缺副本。不同来源的正文相同且只有部分来源属于目标时，按完整来源身份区分；另有仅存同文、无法判明来源的受控归档副本，则在批准前停止，不删数据。引用用于发现受影响对象，不能反向证明被引用对象拥有引用者的来源。对拟清除的其他记忆，须从目标的来源、明确的冲突成员关系或已核实的请求产物独立证明归属；证据不足则在批准前停止，保留记忆及原始来源。完整请求归档按实际字节及对应请求核对；摘录按完整来源、范围、正文和摘要核对，同文的独立摘录保留。每个拟擦除的请求账本均须有可核对的目标依赖，包括尚未产生输出的请求；不同用途的摘要相等不构成依赖。项目检索副本按实际返回的发布版本和范围核对，普通文件读回按已登记写入、文件身份和读写先后发现可能的副本，guidance 按每次冻结的快照及其输入核对。外部改写或追加后，即使字节不同，读回、冻结正文或目录中已返回的元数据仍可能保留原文。对于读前已发生的目标写入，只有证明独立完整覆盖在该写入之后、读取之前完成，才据此排除该副本。快照恢复沿用相同判据；留存归档缺少可核验的顺序时，在批准前停止。同一 run 的另一份快照不因此取得清除归属。项目规则登记保存发布准备与成功回执的事件 ID，不保存规则或请求正文。清除快照中的规则副本时，核对发布、文件身份、规则行及读取顺序；发布前的同文快照保留。发布账本已擦除时仍可凭登记和保留的事件地址核对；旧登记无回执且无法判定先后时，批准前停止。普通受控文件的成功写入与独立登记同事务提交；登记只保留资源身份、写入来源标识与字节校验，不保存写入或请求正文。登记用于备份、恢复和后续清除盘点，不单独授予删除权。无论写入账本是否完整，只有能排除写入与读取之间的外部改写，才可登记读回的版本归属。旧读回登记只用于盘点其指向的交付，不单独授予清除归属。本库写入顺序、文件身份、相同字节或相同 NTFS 文件 USN 均不足以排除同文映射覆写。缺少可核验的跨句柄版本证据时，照常归档读回，不登记归属；若清除涉及可能的副本，须在批准前停止。凭证不授予读取或删除当前路径的权限。恢复按实际保留的归档带回凭证，清除批准清单列全要删除的版本与读回凭证。旧数据不按同文补造来源。擦除与该次写入无关的账本不撤销文件登记。共写文件若有可核验的独立完整覆盖取代目标写入，即使字节相同，也只移除被取代的目标登记，保留文件和独立登记。若需删除当前普通文件，必须证明写入后直到删除时文件归属未变；现有宿主没有此证明，清除在批准前停止，未完成的旧批准也不重试删除仍存在的文件。独立发布的项目规则仍按获准范围清除，不删除整份文件。数据库内与外部清理的边界以 10 §23 为准，不能把全部载体当同一事务。
 
 10 §23a 使用 `owner_fences`/`owner_activities` 做启动 admission、进程/root/epoch 登记与维护独占，不要求首版逐次登记所有内容读取或 UI 缓存。检查 open 与进程登记同事务，source append、mutation、backup、projection 和 started 在实际入口重验 fence。closing 后不启动新 runtime/业务请求；旧进程未停止前不删除。窗口关闭、idle/abort/lease 超时不是退出证明，协调者接管也须证明旧协调者已停。真正无法控制的外部副本预先列残留，已承诺受控者失联不能降格假称完成。未完成在线 quiesce 不阻塞维护方案，Pi 将来启用时遵守相同退出路径。
 
@@ -293,6 +293,8 @@ Batch identity 与完整有序 event manifest 稳定，每次新卡有独立 pre
 Continuation、fence/activity、intent、Info/outbox 的敏感关联全部进清除闭包；在删 locator 前获取并排空整个 store 的维护 fence，只留随机 store identity/epoch/无内容进度，重启继续关闭。外部完成后删敏感 continuation、再做 SQLite 维护，完成 receipt 与开放 fence 最后同事务提交，旧 activity/缓存/token 不因重新开放复活。Continuation 不保存正文，仅在未完成期间保护必要 locator/ack，不用于检索或模型输入，也不是完成后保留例外。外部 owner 全部完成后，先事务删除其敏感字段/反向引用，只留无内容 operation 进度，再完成 main/WAL/free-page 维护及复核，最后追加 content-free controlled-complete。删 continuation 本身产生的旧页也须清理；中途崩溃凭无内容进度重做末段维护，不恢复 locator。受影响备份/bundle 不发布或恢复旧内容；缺清除进度或 store integrity 时保持 blocked，不从清除前快照复活目标。逻辑提交、incomplete 和最终结果是不同追加事实，不回写旧 receipt。
 
 Owner 确认发布到已绑定项目根 AGENTS.md 的持续规则由项目管理，普通记忆或 forget 不改该文件。隐私 purge 的预览和批准范围只包括能归属于目标记忆的已发布规则；保留同文件的独立规则。规则位置、来源关系或文件身份不能核实时停止，不得以整文件删除代替。
+
+独立发布的 store owner policy 按版本处理：当前版本与目标冲突时，在逻辑提交前拒绝清除，由 owner 显式启用干净替代版本后重新预览；不得自动改写、停用或退回旧版。只将能精确归属于目标的历史版本整版列入 manifest，展示 store、owner、版本、正文摘要及整版删除后果；取得本次批准后才清除受控副本和关联引用。归属不明不删、不签完成，其他版本及未登记为受控载体的发布输入文件不随之删除。
 
 Purge 前已签 owner operation receipt 仅在原本已是不可反查假名 subjectRef/revision、无正文/locator/原 hash 时保留且不改写；否则删整行及对应展示。清除完成后的其他保留物仅 content-free envelope/seq/attempt 状态与不可反查 purge marker，受影响 stream 明示不可完整复算。旧 preview/detail 只能 redacted，外部 remote/备份列为不可控残留；不声称 SSD/文件系统取证级擦除。
 
@@ -305,6 +307,8 @@ Purge 前已签 owner operation receipt 仅在原本已是不可反查假名 sub
 首次真实 schema 冻结后，数据变化时每日最多一份 online backup，原子保留最近两份；迁移前另建临时恢复点，校验后才标可恢复。Purge 先按围栏排空已启动 backup（含临时文件和最终 rename），删除经重新批准 manifest 中含旧内容的所有受控快照；完成门禁后才生成干净快照。同盘备份不防设备损坏，不自动云同步。
 
 打开先 schema fence/PRAGMA；备份、迁移与维护执行 quick/FK/stream-head 检查。索引坏可重建，canonical 坏则阻断写入/dispatch、保留坏文件，仅从已验证快照恢复并追加 content-free recovered-from-snapshot receipt；可能缺事件的 stream 标 recovered_with_gap。旧 session 及 job/maintenance/migration 在对账或明确封存前 dispatch-blocked，started/no-finished 保持 unknown-sent；新 session 不继承旧 attempt，也不能绕过未完成 purge 或 owner 恢复门禁。
+
+恢复后，来源归档的维护盘点与普通读取分开。普通读取只放行证据完整的本地条目，不重新启用旧跨项目授权；旧格式无法区分受限条目时，整份不确定归档只供维护盘点，其他有证据的归档仍可读。清理恢复原件、重新登记来源或重启不解除隔离。快照之后仍在的项目规则保留发布事实，供新读取和后续清除核对。普通文件的独立成功登记可证明实际文件仍受管理，但不把快照时尚未开始的旧调用改记为成功。
 
 Bundle 是后续能力切片，未通过 X-15 不开放导入/导出，但不阻塞本地 provider 测量与首次切片。启用时使用 versioned manifest、events 与内容寻址 blobs；无显式 scope/project/session/record selector 拒绝导出，只展开所选 canonical/provenance/tombstone 必要闭包，owning session 被选才包含其 ledger。不导出 job/maintenance/migration streams、active intent、fence/activity、待执行批准、heads/index/jobs/leases。逐文件 hash、origin/event identity 与幂等检查，冲突保留，导入始终为待重验候选。Hash 不等于 authenticity，不加签名/密钥体系或全局 hash chain；课程 X-08 不改变生产密码学范围。
 

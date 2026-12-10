@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import { randomUUID } from 'node:crypto';
-import { openSync, closeSync, ftruncateSync, fsyncSync } from 'node:fs';
+import { openSync, closeSync, constants, fstatSync, readSync, ftruncateSync, fsyncSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
-import { requireProject, DEFAULT_BUDGET, ProbeStore, check } from '@euler/core';
+import { requireProject, DEFAULT_BUDGET, OWNER_POLICY_BYTE_LIMIT, ProbeStore, check } from '@euler/core';
 import type { ProbeBudget } from '@euler/core';
 import { createSandbox, createSessionSandbox, createSandboxSession, openSandbox, bindingOf, resourcesOf } from './sandbox.ts';
 import type { Sandbox } from './sandbox.ts';
@@ -14,7 +14,7 @@ import { AGENT_BUDGET, runAgentDemo, runInteractiveSession } from './agent-cli.t
 import { deliverMemoryInfo, runInfoDelivery, runInfoQuery, runRememberSession } from './owner-memory.ts';
 import { runHandoffDemo } from './analysis-handoff.ts';
 import { runContextDemo } from './context-cli.ts';
-import { backupSandbox, listSandboxBackups, restoreSandboxSnapshot, runNewRecoverySession } from './backup.ts';
+import { backupSandbox, listSandboxBackups, openMaintenanceStore, restoreSandboxSnapshot, runNewRecoverySession } from './backup.ts';
 import { runHistorianDemo, runHistorianDrain } from './historian.ts';
 import { runCaptureDemo, runCaptureDrain } from './capture.ts';
 import { runPurge } from './purge.ts';
@@ -26,9 +26,8 @@ function emit(event: string, fields: Record<string, unknown> = {}) {
 }
 
 async function hold(sandbox: Sandbox, task: boolean, reservationId?: string, waitChildLaunch = false) {
-  const jobId = randomUUID();
   let probe: ReturnType<typeof openProbe> | undefined = openProbe(sandbox, DEFAULT_BUDGET,
-    task ? reservationId ?? { kind: 'job', id: jobId, authorizationId: jobId } : undefined);
+    task ? reservationId ?? { newOwner: 'job' } : undefined);
   let child: ReturnType<typeof startCli> | undefined;
   const lines = createInterface({ input: process.stdin });
   const commands = lines[Symbol.asyncIterator]();
@@ -82,8 +81,8 @@ async function hold(sandbox: Sandbox, task: boolean, reservationId?: string, wai
   }
 }
 
-async function maintain(sandbox: Sandbox) {
-  const store = new ProbeStore(resourcesOf(sandbox), sandbox.storeId, bindingOf(sandbox), false, undefined, sandbox.appId);
+async function maintain(sandbox: Sandbox, sessionId?: string) {
+  const store = openMaintenanceStore(sandbox, sessionId);
   const coordinator = randomUUID();
   const lines = createInterface({ input: process.stdin });
   try {
@@ -97,6 +96,15 @@ async function maintain(sandbox: Sandbox) {
     for await (const line of lines) {
       if (line === 'acquire') acquire();
       if (line === 'inspect') emit('maintenance-status', store.maintenanceStatus());
+      if (line === 'seal-recovered' || line.startsWith('seal-recovered ')) {
+        const runId = line.slice('seal-recovered '.length);
+        try {
+          store.sealRecoveredWorkerRequest(coordinator, runId);
+          emit('maintenance-request-sealed', { runId });
+        } catch (error) {
+          emit('maintenance-seal-denied', { reason: (error as Error).message });
+        }
+      }
       if (line === 'cancel') {
         const cancelled = store.cancelMaintenance(coordinator);
         emit('maintenance-cancelled', { epoch: cancelled.epoch, fence: cancelled });
@@ -235,13 +243,30 @@ function registeredArchiveBinding(sandbox: Sandbox, budget: ProbeBudget, session
   } finally { probe.close(); }
 }
 
+function readPolicyFile(path: string): string {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    check(stat.isFile() && stat.size > 0 && stat.size <= OWNER_POLICY_BYTE_LIMIT, 'invalid-policy-file');
+    const bytes = Buffer.alloc(stat.size + 1);
+    let used = 0;
+    while (used < bytes.length) {
+      const count = readSync(fd, bytes, used, bytes.length - used, null);
+      if (!count) break;
+      used += count;
+    }
+    check(used === stat.size, 'policy-file-changed');
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, used));
+  } finally { closeSync(fd); }
+}
+
 async function main() {
   const args = parseArgs({ allowPositionals: true, options: {
     sandbox: { type: 'string' }, owner: { type: 'string' }, host: { type: 'string' },
     scenario: { type: 'string', default: 'success' }, budget: { type: 'string' },
     request: { type: 'string' }, job: { type: 'string' }, record: { type: 'string' }, reservation: { type: 'string' },
     'transport-config': { type: 'string' }, 'capture-config': { type: 'string' }, 'historian-config': { type: 'string' }, interactive: { type: 'boolean', default: false },
-    attempt: { type: 'string' }, snapshot: { type: 'string' }, session: { type: 'string' },
+    file: { type: 'string' }, attempt: { type: 'string' }, snapshot: { type: 'string' }, session: { type: 'string' },
     'accept-duplicate-risk': { type: 'boolean', default: false },
     'wait-child-launch': { type: 'boolean', default: false },
     'host-info': { type: 'string', default: 'durable' }, 'no-active-project': { type: 'boolean', default: false },
@@ -249,6 +274,17 @@ async function main() {
   } });
   check(args.positionals.length <= 1, 'invalid-command');
   const command = args.positionals[0] ?? 'success';
+  check(args.values.file === undefined || command === 'policy-activate', 'policy-only-option');
+  if (command === 'policy-activate') {
+    check(args.values.sandbox && args.values.owner && args.values.file, 'policy-sandbox-owner-file-required');
+    const sandbox = openSandbox(args.values.sandbox);
+    check(sandbox.sessionBinding && args.values.owner === sandbox.sessionBinding.ownerId, 'policy-owner-required');
+    const binding = args.values.session ? registeredArchiveBinding(sandbox, AGENT_BUDGET, args.values.session) : bindingOf(sandbox);
+    const probe = openProbe(sandbox, AGENT_BUDGET, undefined, binding, undefined, true);
+    try { emit('policy-activated', probe.store.activatePolicy(probe.activity, args.values.owner, readPolicyFile(args.values.file))); }
+    finally { probe.close(); }
+    return;
+  }
   if (command === 'session-create') {
     const existing = args.values.sandbox ? openSandbox(args.values.sandbox) : null;
     check(existing?.sessionBinding || args.values.owner && args.values.host, 'explicit-owner-host-required');
@@ -277,7 +313,7 @@ async function main() {
   const snapshotCommands = ['backup', 'backups', 'restore-snapshot', 'recovery-new-session'];
   check([...snapshotCommands, ...requestCommands, 'archive-reconcile', 'purge', 'historian', 'historian-drain', 'context', 'capture-drain', 'capture-status', 'capture-reconcile', 'handoff', 'capture', 'agent', 'agent-status', 'remember', 'info', 'create', 'run', 'recover', 'memory', 'memory-worker', 'memory-reconcile', 'hold', 'task', 'maintain', 'maintenance-status', 'success', 'blocked', 'archive-failure', 'archive-only', 'cancelled', 'maintenance'].includes(command), 'invalid-command');
   const options = args.values.budget ? JSON.parse(args.values.budget) as Partial<ProbeBudget> : {};
-  check(args.values.session === undefined || command === 'archive-reconcile', 'archive-reconcile-only-option');
+  check(args.values.session === undefined || command === 'archive-reconcile' || command === 'maintain', 'session-selection-unavailable');
   check(!args.values['wait-child-launch'] || command === 'hold', 'hold-only-option');
   check(Object.keys(options).every(key => key in DEFAULT_BUDGET), 'invalid-budget');
   const budget = { ...DEFAULT_BUDGET, ...options };
@@ -371,7 +407,7 @@ async function main() {
   if (command === 'create') return;
   if (command === 'hold' || command === 'task') return hold(sandbox, command === 'task', args.values.reservation, args.values['wait-child-launch']);
   if (command === 'purge') return runPurge(sandbox, args.values.record, args.values.scenario);
-  if (command === 'maintain') return maintain(sandbox);
+  if (command === 'maintain') return maintain(sandbox, args.values.session);
   if (command === 'maintenance-status') {
     const store = new ProbeStore(resourcesOf(sandbox), sandbox.storeId, bindingOf(sandbox), false, undefined, sandbox.appId);
     try { emit('maintenance-status', store.maintenanceStatus()); }

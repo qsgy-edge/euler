@@ -191,6 +191,8 @@ if (process.argv[2] === 'seed-purge-run-isolation') {
       const preview = await purge.waitFor('purge-preview');
       const manifest = preview.manifest as PurgeManifest;
       assert.deepEqual(manifest.records.map(record => record.recordId), [recordId]);
+      for (const [table, action] of [['intent_tasks', 'purge-task-content'], ['execution_streams', 'redact-stream']])
+        assert.ok(manifest.database.find(t => t.table === table)?.rows.some(r => String(r.action) === action), table);
       assert.ok(manifest.database.some(item => item.table === 'request_assemblies'));
       assert.deepEqual(manifest.carriers.find(item => item.role === 'receiver')?.entries.map(entry => entry.id), ['1']);
       assert.equal((await sendCommand(purge, 'cancel', 'purge-cancelled')).status, 'cancelled');

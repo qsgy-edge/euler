@@ -8,13 +8,15 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { startCli, sendCommand } from '../src/process-driver.ts';
 import { CountingTransport } from '../src/probe.ts';
-import { createSandbox } from '../src/sandbox.ts';
+import { sha256 } from '@euler/core';
+import { createSandbox, createSessionSandbox } from '../src/sandbox.ts';
 import fixture from '../../../fixtures/t22b-controlled-cleanup.json' with { type: 'json' };
 
 for (const point of fixture.faults) test(`purge resumes the same approved operation at ${point}`, {
   skip: point.startsWith('output') && process.platform !== 'win32',
 }, async () => {
-  const sandbox = createSandbox(), children: ReturnType<typeof startCli>[] = [];
+  const ruleOutput = point.startsWith('output');
+  const sandbox = ruleOutput ? createSessionSandbox(randomUUID(), randomUUID()) : createSandbox(), children: ReturnType<typeof startCli>[] = [];
   let project: string | undefined;
   const run = (args: string[]) => {
     const result = spawnSync(process.execPath, args, { encoding: 'utf8' });
@@ -22,11 +24,19 @@ for (const point of fixture.faults) test(`purge resumes the same approved operat
     return result.stdout.trim().split('\n').map(line => JSON.parse(line));
   };
   try {
-    if (point.startsWith('output')) {
+    let fixture;
+    if (ruleOutput) {
       project = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-purge-fault-project-')));
-      run(['apps/cli/test/support/backup-file-worker.ts', sandbox.root, project]);
-    }
-    const fixture = run(['apps/cli/test/support/purge-worker.ts', sandbox.root, project ? 'project-output' : 'separate']).at(-1);
+      const session = startCli(['session', '--sandbox', sandbox.root]); children.push(session);
+      await session.waitFor('session-ready');
+      await sendCommand(session, '/bind ' + JSON.stringify({ projectId: randomUUID(), root: project }), 'session-bound');
+      const content = '归档时注明青砚签收。';
+      const memory = await sendCommand(session, '记住偏好：' + content, 'remember-result');
+      const offer = await sendCommand(session, '设为项目规则：' + content, 'file-approval');
+      assert.equal((await sendCommand(session, String(offer.command), 'project-rule-result')).saved, true);
+      fixture = { recordId: memory.recordId, target: { content, contentHash: sha256(content) } };
+      session.command('/exit'); assert.equal((await session.exit).code, 0);
+    } else fixture = run(['apps/cli/test/support/purge-worker.ts', sandbox.root, 'separate']).at(-1);
     new CountingTransport(sandbox).send(fixture.target.content, { attemptId: randomUUID(), runId: randomUUID(),
       payloadHash: fixture.target.contentHash, byteLength: Buffer.byteLength(fixture.target.content) });
     const backup = run(['apps/cli/src/main.ts', 'backup', '--sandbox', sandbox.root]).find(row => row.event === 'backup-result').snapshot;
@@ -82,7 +92,7 @@ for (const point of fixture.faults) test(`purge resumes the same approved operat
     assert.equal((await resumed.exit).code, 0, resumed.stderr());
     if (failures.length) assert.deepEqual(run(['apps/cli/src/main.ts', 'purge', '--sandbox', sandbox.root]).at(-1)!.failures, failures);
     assert.equal(existsSync(backup.directory.path), false);
-    if (project) assert.equal(existsSync(join(project, 'result.md')), false);
+    if (project) assert.equal(readFileSync(join(project, 'AGENTS.md'), 'utf8'), ' '.repeat(Buffer.byteLength(fixture.target.content)) + '\n');
     for (const name of readdirSync(sandbox.root)) assert.equal(readFileSync(join(sandbox.root, name)).includes(Buffer.from(fixture.target.content)), false, name);
   } finally {
     for (const child of children) {
