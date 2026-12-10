@@ -18,7 +18,7 @@ import { inspectPurgeJson, type PurgeJsonNode } from './purge-json.ts';
 export const PURGE_DATABASE_INVENTORY = {
   control: ['intent_tasks', 'schema_meta', 'owner_fences', 'maintenance_residuals', 'owner_activities', 'sessions', 'projects',
     'project_resources', 'workspaces', 'workspace_projects', 'memory_scopes', 'source_projection_health',
-    'store_recovery_events', 'store_recovery_sessions', 'store_recovery_reads', 'store_recovered_owners', 'store_recovery_owner_seals', 'execution_streams', 'execution_events', 'controlled_file_writes', 'file_versions', 'file_version_reads'],
+    'store_recovery_events', 'store_recovery_sessions', 'store_recovery_reads', 'store_recovered_owners', 'store_recovery_owner_seals', 'store_owner_issues', 'execution_streams', 'execution_events', 'controlled_file_writes', 'file_versions', 'file_version_reads'],
   content: ['owner_policies', 'project_rule_publications', 'session_project_bindings', 'intent_events', 'intent_heads', 'memory_discovery_grants', 'memory_discovery_projects',
     'memory_discovery_targets', 'source_query_receipts', 'memory_records', 'memory_revisions', 'memory_applicability',
     'capture_scope_sources', 'capture_scope_resolutions', 'capture_jobs', 'compartments', 'capture_work', 'provenance_refs', 'memory_heads', 'memory_events',
@@ -1637,6 +1637,9 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
   const records = (selected.get('memory_heads') ?? []).map(row => JSON.parse(String(row.snapshot)) as MemoryRecord);
   const recoveryUpdates: PurgePlan['recoveryUpdates'] = [];
   const ownerRows = db.prepare('SELECT rowid AS _rowid,* FROM store_recovered_owners ORDER BY kind,owner_id').all();
+  const erasedIssues = db.prepare('SELECT rowid AS _rowid,* FROM store_owner_issues ORDER BY kind,owner_id').all()
+    .filter(row => tokens.has(String(row.owner_id)));
+  if (erasedIssues.length) selected.set('store_owner_issues', erasedIssues);
   const eraseOwners = ownerRows.filter(row => row.kind !== 'session' && tokens.has(String(row.owner_id)));
   if (eraseOwners.length) {
     selected.set('store_recovered_owners', eraseOwners);
@@ -1805,6 +1808,8 @@ export function applyLogicalPurge(db: DatabaseSync, plan: PurgePlan): void {
       db.prepare('UPDATE store_recovery_sessions SET prefix_bytes=NULL,prefix_key=NULL,digest=? WHERE rowid=?').run(value, row._rowid!);
     } else db.prepare('UPDATE store_recovery_events SET purged_owners_hash=? WHERE operation_id=?').run(value, row.operation_id!);
   }
+  for (const row of plan.selected.get('store_owner_issues') ?? [])
+    check(!db.prepare('SELECT 1 FROM store_owner_issues WHERE kind=? AND owner_id=?').get(row.kind!, row.owner_id!), 'purge-database-postcondition-failed');
   for (const row of plan.selected.get('store_recovery_owner_seals') ?? [])
     check(!db.prepare('SELECT 1 FROM store_recovery_owner_seals WHERE owner_key=?').get(row.owner_key!), 'purge-database-postcondition-failed');
   for (const row of plan.selected.get('store_recovered_owners') ?? [])

@@ -37,10 +37,22 @@ CREATE TRIGGER immutable_store_recovery_owner_seals_update BEFORE UPDATE ON stor
 BEGIN SELECT RAISE(ABORT,'append-only'); END;
 CREATE TRIGGER immutable_store_recovery_owner_seals_delete BEFORE DELETE ON store_recovery_owner_seals
 WHEN euler_purge_writer()!=1 BEGIN SELECT RAISE(ABORT,'append-only'); END;`;
-export const recoveryReadDDL = readTables + receiptGuard + ownerSeals;
+const ownerIssues = `CREATE TABLE store_owner_issues (
+  kind TEXT NOT NULL CHECK(kind IN ('job','maintenance','migration')), owner_id TEXT NOT NULL,
+  operation_id TEXT NOT NULL REFERENCES store_recovery_events(operation_id), digest TEXT NOT NULL CHECK(length(digest)=64),
+  PRIMARY KEY(kind,owner_id)
+) STRICT;
+CREATE TRIGGER owned_store_owner_issues_insert BEFORE INSERT ON store_owner_issues
+WHEN euler_store_writer()!=1 BEGIN SELECT RAISE(ABORT,'store-owned-identity'); END;
+CREATE TRIGGER immutable_store_owner_issues_update BEFORE UPDATE ON store_owner_issues
+BEGIN SELECT RAISE(ABORT,'append-only'); END;
+CREATE TRIGGER immutable_store_owner_issues_delete BEFORE DELETE ON store_owner_issues
+WHEN euler_purge_writer()!=1 BEGIN SELECT RAISE(ABORT,'append-only'); END;`;
+export const recoveryReadDDL = readTables + receiptGuard + ownerSeals + ownerIssues;
 
 // Only exact historical stores are admitted, and only through the restore entry point.
 const legacy = new Map([
+  [38, ['97902c7ca3bf9c279af128bb50412014324363aeffa7e2ac2f57d1ceb62f9088', '7c3c68c94850c43c316b9bb2c3bde55aaa883a5690702286d14578f3357cd19e']],
   [37, ['bfd6724d57d5e9333b9ee86ae3d048838285ef8cb837d5f043892f408144ee85', '4b66ead33e87f1aa5b12cff331c5bb74897ba54cbb08c9d24ad73a1115f73aa1']],
   [34, ['68e9a8ea46fca0ba00ab083e11a96695347878a4480c31ba21c5198d7baf8220', '504bed1cbc975b28fce4bd57c7d9b6086780aaedf606907b0dec2e0c1b2df523']],
   [35, ['c418460f69df526cdf6632200a0de68c01a4027475a4dbe50ebfcaf7931e64c4', 'b003096270620af5a872b8b6237b417941c61343c7239b1aa435656b2c974d6a']],
@@ -49,7 +61,7 @@ const legacy = new Map([
 export function checkStoreSchema(db: DatabaseSync, currentDigest: string, storeId: string, appId: string, osUser: string, allowLegacy: boolean) {
   const version = Number(db.prepare('PRAGMA user_version').get()!.user_version);
   const old = allowLegacy ? legacy.get(version) : undefined;
-  check(version === 38 || old, 'unsupported-probe-schema');
+  check(version === 39 || old, 'unsupported-probe-schema');
   const row = db.prepare('SELECT * FROM schema_meta WHERE singleton=1').get();
   check(row && row.store_id === storeId && row.schema_version === version && row.app_id === appId && row.os_user === osUser
     && row.ddl_hash === (old ? old[0] : currentDigest), 'store-schema-identity-mismatch');
@@ -66,15 +78,16 @@ export function convertRecoveryStage(stage: DatabaseSync, currentDigest: string)
   const schema = stage.prepare("SELECT sql FROM sqlite_schema WHERE name='schema_meta'").get()!;
   const guards = stage.prepare("SELECT sql FROM sqlite_schema WHERE tbl_name='schema_meta' AND type='trigger'").all();
   stage.exec('DROP TABLE schema_meta');
-  stage.exec(String(schema.sql).replace(`CHECK(schema_version=${meta.schema_version})`, 'CHECK(schema_version=38)'));
+  stage.exec(String(schema.sql).replace(`CHECK(schema_version=${meta.schema_version})`, 'CHECK(schema_version=39)'));
   for (const guard of guards) stage.exec(String(guard.sql));
-  stage.prepare('INSERT INTO schema_meta VALUES (1,?,38,?,?,?)').run(meta.store_id!, currentDigest, meta.app_id!, meta.os_user!);
+  stage.prepare('INSERT INTO schema_meta VALUES (1,?,39,?,?,?)').run(meta.store_id!, currentDigest, meta.app_id!, meta.os_user!);
   if (Number(meta.schema_version) < 37) {
     if (meta.schema_version !== 34) stage.exec('DROP TABLE store_recovery_reads');
     else stage.exec(receiptGuard);
     stage.exec(readTables);
   }
-  stage.exec(ownerSeals);
+  if (Number(meta.schema_version) < 38) stage.exec(ownerSeals);
+  stage.exec(ownerIssues);
   if (Number(meta.schema_version) < 36) {
     const writes = stage.prepare('SELECT * FROM controlled_file_writes').all();
     stage.exec('DROP TABLE controlled_file_writes');
@@ -84,5 +97,5 @@ export function convertRecoveryStage(stage: DatabaseSync, currentDigest: string)
       stage.prepare('INSERT INTO controlled_file_writes VALUES (?,?)').run(row.run_id!,row.call_id!);
     }
   }
-  stage.exec('PRAGMA user_version=38');
+  stage.exec('PRAGMA user_version=39');
 }

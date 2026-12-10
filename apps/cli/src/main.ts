@@ -26,9 +26,8 @@ function emit(event: string, fields: Record<string, unknown> = {}) {
 }
 
 async function hold(sandbox: Sandbox, task: boolean, reservationId?: string, waitChildLaunch = false) {
-  const jobId = randomUUID();
   let probe: ReturnType<typeof openProbe> | undefined = openProbe(sandbox, DEFAULT_BUDGET,
-    task ? reservationId ?? { kind: 'job', id: jobId, authorizationId: jobId } : undefined);
+    task ? reservationId ?? { newOwner: 'job' } : undefined);
   let child: ReturnType<typeof startCli> | undefined;
   const lines = createInterface({ input: process.stdin });
   const commands = lines[Symbol.asyncIterator]();

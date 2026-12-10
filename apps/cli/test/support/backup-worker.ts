@@ -60,7 +60,19 @@ function seedCanonicalState() {
     return { binding, workspaceId, intent, transition, records, feedbackId: feedback.feedbackId, publication, unit, proposalInput, proposal, query, page };
   } finally { probe.close(); }
 }
-if (action === 'seed-canonical-state') {
+if (action === 'issue-workers' || action === 'resume-workers') {
+  const store = new ProbeStore(resourcesOf(sandbox), sandbox.storeId, bindingOf(sandbox));
+  try {
+    const saved = value ? JSON.parse(value) : [];
+    console.log(JSON.stringify((['job','maintenance','migration'] as const).map((kind, index) => {
+      const prior = saved[index];
+      const activity = prior ? store.register(prior.owner) : store.registerNewOwner(kind);
+      const stream = store.readStream(activity, activity.streamId);
+      const attempt = prior ? store.readAttempt(activity, prior.attempt.attemptId) : store.bindAttempt(activity, randomUUID());
+      return { owner: { kind, id: stream.ownerId, authorizationId: stream.authorization.id }, streamId: stream.streamId, attempt };
+    })));
+  } finally { store.close(); }
+} else if (action === 'seed-canonical-state') {
   console.log(JSON.stringify(seedCanonicalState()));
 } else if (action === 'read-canonical-state') {
   const saved = JSON.parse(value!) as ReturnType<typeof seedCanonicalState>;

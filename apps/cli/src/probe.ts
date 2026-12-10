@@ -73,7 +73,7 @@ export class CountingTransport {
   }
 }
 
-export function openProbe(sandbox: Sandbox, budget: ProbeBudget = DEFAULT_BUDGET, registration?: ExecutionOwner | string, selectedBinding?: Binding, recovery?: RequestRecovery, diagnosticsOnly = false) {
+export function openProbe(sandbox: Sandbox, budget: ProbeBudget = DEFAULT_BUDGET, registration?: ExecutionOwner | { newOwner: 'job' } | string, selectedBinding?: Binding, recovery?: RequestRecovery, diagnosticsOnly = false) {
   validateBudget(budget);
   sandbox = openSandbox(sandbox.root);
   let binding = selectedBinding ?? bindingOf(sandbox);
@@ -102,7 +102,9 @@ export function openProbe(sandbox: Sandbox, budget: ProbeBudget = DEFAULT_BUDGET
       fixture: { ...sandbox.fixture, ...sourceBinding } }, gate, journal);
   }
   try {
-    activity = typeof registration === 'string' ? store.claimChild(registration) : store.register(registration);
+    if (typeof registration === 'string') activity = store.claimChild(registration);
+    else if (registration && 'newOwner' in registration) activity = store.registerNewOwner(registration.newOwner);
+    else activity = store.register(registration);
     const archive = archiveFor(binding, action => store.withActivity(activity, action), {
       prepare: input => store.prepareSourceAppend(activity, input),
       pending: () => store.sourceAppends(activity),

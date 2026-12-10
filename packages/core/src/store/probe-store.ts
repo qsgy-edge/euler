@@ -20,7 +20,7 @@ import { checkSqliteSnapshot, deleteSnapshot, inspectSnapshotFiles, removeSnapsh
 import type { SnapshotFile, StoreSnapshot, SnapshotCleanupManifest } from './snapshots.ts';
 import { auditFileEvidence, fileProvenanceDDL, fileVersion, physicalVersions } from './file-provenance.ts';
 import { checkStoreSchema, convertRecoveryStage, recoveryReadDDL } from './recovery-schema.ts';
-import { copyRecoveryHistory, ownerRecoveryReceipt, sealRecoveryOwner, storedReads, limitLegacyReadCoverage, recoveryReadDigest, writeRecoveryReads, frozenRecoveryOwners, freezeSourceReads, recoverySourceOwners, recoveryAllowsRead, recoveryFileNames, recoveryReadProject, recoveryReceipts, readRecoveryPlanMetadata, restoreFile } from './snapshot-recovery.ts';
+import { copyRecoveryHistory, ownerIssueDigest, ownerRecoveryReceipt, sealRecoveryOwner, storedReads, limitLegacyReadCoverage, recoveryReadDigest, writeRecoveryReads, frozenRecoveryOwners, freezeSourceReads, recoverySourceOwners, recoveryAllowsRead, recoveryFileNames, recoveryReadProject, recoveryReceipts, readRecoveryPlanMetadata, restoreFile } from './snapshot-recovery.ts';
 import type { SnapshotRecoveryPlan, SnapshotRecoveryPreparation, SnapshotRecoveryReceipt } from './snapshot-recovery.ts';
 import type { ControlledFile, FileReceipt } from '../context/file-contract.ts';
 import { API_VERSION, check, localProjects, localScope, requireProject, sameBinding, sha256, sourceEventId, uuid, validateBudget } from '../contracts.ts';
@@ -280,7 +280,7 @@ interface Fence {
 const DDL = `
 CREATE TABLE schema_meta (
   singleton INTEGER PRIMARY KEY CHECK(singleton=1), store_id TEXT NOT NULL REFERENCES owner_fences(store_id),
-  schema_version INTEGER NOT NULL CHECK(schema_version=38), ddl_hash TEXT NOT NULL,
+  schema_version INTEGER NOT NULL CHECK(schema_version=39), ddl_hash TEXT NOT NULL,
   app_id TEXT NOT NULL, os_user TEXT NOT NULL
 ) STRICT;
 CREATE TABLE owner_fences (
@@ -863,7 +863,7 @@ CREATE TRIGGER immutable_evolution_proposals_delete BEFORE DELETE ON evolution_p
 CREATE TRIGGER immutable_search_projection_jobs_update BEFORE UPDATE ON search_projection_jobs BEGIN SELECT RAISE(ABORT,'append-only'); END;
 CREATE TRIGGER immutable_search_projection_jobs_delete BEFORE DELETE ON search_projection_jobs WHEN euler_purge_writer()!=1 BEGIN SELECT RAISE(ABORT,'append-only'); END;
 CREATE INDEX memory_heads_eligibility ON memory_heads(lifecycle, verification, scope_kind, scope_id, scope_resolved);
-PRAGMA user_version=38;
+PRAGMA user_version=39;
 ` + ['project_rule_publications','capture_scope_sources','capture_scope_resolutions','session_project_bindings','workspaces','workspace_projects','memory_discovery_projects','memory_discovery_targets','presentation_targets','activation_batches','schema_meta','sessions','execution_streams','execution_events','memory_applicability','request_events','projects','project_resources','memory_scopes','conflict_sets','conflict_members','verification_evidence','proposal_evidence','proposal_source_units','projection_jobs','feedback_events','source_query_receipts','store_recovery_events','store_recovered_owners'].map(table => `
 CREATE TRIGGER immutable_${table}_update BEFORE UPDATE ON ${table} ${['request_events','execution_events','execution_streams','store_recovery_events'].includes(table) ? 'WHEN euler_purge_writer()!=1 ' : ''}BEGIN SELECT RAISE(ABORT,'append-only'); END;
 CREATE TRIGGER immutable_${table}_delete BEFORE DELETE ON ${table} WHEN euler_purge_writer()!=1 BEGIN SELECT RAISE(ABORT,'append-only'); END;
@@ -942,7 +942,7 @@ export class ProbeStore {
             .run(storeId, binding.ownerId, binding.hostId, resources.root.path, resources.root.identity.dev, resources.root.identity.ino,
               resources.store.path, resources.store.identity.dev, resources.store.identity.ino);
           this.#insertSession(binding, resources.source);
-          this.#db.prepare('INSERT INTO schema_meta VALUES (1,?,38,?,?,?)')
+          this.#db.prepare('INSERT INTO schema_meta VALUES (1,?,39,?,?,?)')
             .run(storeId, probeSchemaDigest, appId, userInfo().username);
         });
       } else {
@@ -1716,6 +1716,7 @@ export class ProbeStore {
 
   #registerSqlFunctions(): void {
     this.#db.function('euler_store_writer', () => this.#depth > 0 ? 1 : 0);
+    this.#db.function('euler_job_runnable', id => ownerRecoveryReceipt(this.#db, 'job', String(id)) ? 0 : 1);
     this.#db.function('euler_purge_writer', () => this.#depth > 0 && this.#purging ? 1 : 0);
     this.#db.function('euler_memory_text_matches', { deterministic: true }, (text, hash, indexed) =>
       typeof text === 'string' && sha256(text) === hash && indexedMemoryText(text) === indexed ? 1 : 0);
@@ -1757,6 +1758,23 @@ export class ProbeStore {
     return row as unknown as Fence;
   }
 
+  #issueOwner(kind: Exclude<ExecutionOwner['kind'], 'session'>): string {
+    const id = randomUUID();
+    const latest = this.#db.prepare('SELECT operation_id FROM store_recovery_events ORDER BY rowid DESC LIMIT 1').get();
+    if (latest) this.#db.prepare('INSERT INTO store_owner_issues VALUES (?,?,?,?)')
+      .run(kind, id, latest.operation_id!, ownerIssueDigest(kind, id, String(latest.operation_id)));
+    return id;
+  }
+
+  registerNewOwner(kind: Exclude<ExecutionOwner['kind'], 'session'>): Activity {
+    check(['job','maintenance','migration'].includes(kind), 'invalid-stream-owner');
+    return this.#transaction(() => {
+      const id = this.#issueOwner(kind), authorizationId = randomUUID();
+      this.#ensureStream(kind, id, authorizationId);
+      return this.register({ kind, id, authorizationId });
+    });
+  }
+
   register(owner: ExecutionOwner = { kind: 'session', id: this.#binding.sessionId, authorizationId: this.#binding.sessionId }): Activity {
     return this.#transaction(() => {
       const fence = this.fence();
@@ -1766,6 +1784,14 @@ export class ProbeStore {
       check(owner && Object.keys(owner).every(key => ['kind','id','authorizationId'].includes(key))
         && ['session','job','maintenance','migration'].includes(owner.kind), 'invalid-stream-owner');
       check(owner.kind !== 'session' || (owner.id === this.#binding.sessionId && owner.authorizationId === owner.id), 'invalid-stream-owner');
+      if (owner.kind !== 'session') {
+        check(!ownerRecoveryReceipt(this.#db, owner.kind, owner.id), 'recovered-stream-blocked');
+        if (this.#db.prepare('SELECT 1 FROM store_recovery_events LIMIT 1').get()) {
+          check(this.#db.prepare(`SELECT 1 FROM execution_streams WHERE store_id=? AND owner_kind=? AND owner_id=?
+            AND project_id IS ? AND authorization_id=? AND redacted=0`).get(this.#storeId, owner.kind, owner.id, this.#binding.projectId,
+              owner.authorizationId), 'stream-authorization-conflict');
+        }
+      }
       const stream = this.#ensureStream(owner.kind, owner.id, owner.authorizationId);
       const activity = { ...processIdentity, id: randomUUID(), epoch: fence.epoch, root: structuredClone(this.#resources.root), streamId: stream.streamId };
       this.#db.prepare(`INSERT INTO owner_activities
@@ -1779,7 +1805,8 @@ export class ProbeStore {
   reserveChild(activity: Activity): string {
     return this.withActivity(activity, () => {
       const id = randomUUID();
-      const stream = this.#ensureStream('job', randomUUID(), activity.id);
+      this.#assertStreamNotRecovered(activity.streamId);
+      const stream = this.#ensureStream('job', this.#issueOwner('job'), activity.id);
       this.#db.prepare(`INSERT INTO owner_activities
         (id,store_id,epoch,parent_id,root_path,root_dev,root_ino,stream_id) VALUES (?,?,?,?,?,?,?,?)`)
         .run(id, this.#storeId, activity.epoch, activity.id, this.#resources.root.path,
@@ -1817,6 +1844,7 @@ export class ProbeStore {
       check(row && row.parent_id !== null && row.pid === null && row.epoch === fence.epoch && row.stop_state !== 'absent'
         && (row.launch_pid === null || row.launch_pid === processIdentity.pid), 'invalid-child-reservation');
       const stream = this.#readStream(String(row.stream_id));
+      this.#assertStreamNotRecovered(stream.streamId);
       check(stream.ownerKind === 'job' && stream.authorization.id === row.parent_id, 'stream-owner-evidence-gap');
       this.#db.prepare('UPDATE owner_activities SET pid=?,incarnation=?,started_at=?,launch_pid=? WHERE id=?')
         .run(processIdentity.pid, processIdentity.incarnation, processIdentity.startedAt, processIdentity.pid, reservationId);
@@ -2177,6 +2205,7 @@ export class ProbeStore {
 
   sealRequestRun(activity: Activity, runId: string): RequestRun {
     return this.withActivity(activity, () => {
+      this.#assertStreamNotRecovered(activity.streamId);
       const run = this.#requestRun(activity, runId);
       if (run.state === 'sealed') return run;
       this.#db.prepare("UPDATE request_runs SET state='sealed' WHERE run_id=?").run(runId);
@@ -2802,6 +2831,7 @@ export class ProbeStore {
   bindAttempt(activity: Activity, runId: string): AttemptOwnership {
     return this.withActivity(activity, () => {
       uuid(runId);
+      this.#assertStreamNotRecovered(activity.streamId);
       const stream = this.#readStream(activity.streamId);
       const attemptId = randomUUID();
       const seq = Number(this.#db.prepare('SELECT COALESCE(MAX(seq),0)+1 AS seq FROM execution_events WHERE stream_id=?').get(stream.streamId)!.seq);
@@ -3057,7 +3087,7 @@ export class ProbeStore {
       const existing = this.#db.prepare("SELECT job_id FROM capture_jobs WHERE source_owner=? AND source_event_id=? AND consumer='memory'")
         .get(source.binding.sessionId, source.eventId);
       if (existing) return this.#captureJob(String(existing.job_id));
-      const jobId = randomUUID();
+      const jobId = this.#issueOwner('job');
       const payload = JSON.stringify({ schema: 'capture-job@1', source, range, scope, ownerId: this.#binding.ownerId,
         recordId: null, lane: 'normal-capture', boundary: attemptId ? 'react-complete' : 'task-complete', runId, reason: 'proposer-required' });
       const task = this.#sourceCaptureTask(source)?.task;
@@ -3126,7 +3156,7 @@ export class ProbeStore {
         bytes += Buffer.byteLength(this.#archiveRef(ref).text);
       }
       if (bytes < bounds.minBytes && state.terminal !== 'completed' || bytes > bounds.maxBytes) return null;
-      const source = range.at(-1)!, jobId = randomUUID();
+      const source = range.at(-1)!, jobId = this.#issueOwner('job');
       const payload = JSON.stringify({ schema: 'capture-job@1', source, range, scope, ownerId: this.#binding.ownerId,
         recordId: null, lane: 'historian', runId, firstResponse, endResponse, rawHash: sha256(JSON.stringify(range)),
         boundary: state.terminal === 'completed' ? 'task-complete' : 'prefix-complete', reason: 'historian-required' });
@@ -3264,7 +3294,7 @@ export class ProbeStore {
         check(JSON.parse(String(existing.payload)).expectedHead === record.headEventId, 'capture-identity-conflict');
         return this.#captureJob(String(existing.job_id));
       }
-      const jobId = randomUUID();
+      const jobId = this.#issueOwner('job');
       const range = [record.source, source, ...this.#unresolvedMemoryFeedback(record)]
         .filter((ref, index, refs) => refs.findIndex(other => sameSourceAck(ref, other)) === index);
       const payload = JSON.stringify({ schema: 'capture-job@1', source, range, scope: record.scope,
@@ -3405,7 +3435,7 @@ export class ProbeStore {
         LEFT JOIN capture_scope_resolutions r ON r.job_id=j.job_id
         WHERE j.source_owner=? AND j.consumer='memory' AND j.task_id IS ? AND a.ordinal<=?
           AND coalesce(w.lease_until,0)<=?
-          AND NOT EXISTS(SELECT 1 FROM store_recovered_owners recovered WHERE recovered.kind='job' AND recovered.owner_id=j.job_id)
+          AND euler_job_runnable(j.job_id)
           AND ((r.job_id IS NOT NULL AND w.reason='host-info-unavailable' AND ?=1)
             OR (r.job_id IS NULL AND (w.stage IS NULL OR w.stage IN ('pending','blocked'))
               AND (w.reason IS NULL OR w.reason IN ('scope-unresolved','memory-type-required','capture-route-unavailable','host-info-unavailable'))))
@@ -3481,7 +3511,7 @@ export class ProbeStore {
         LEFT JOIN capture_work w ON w.job_id=j.job_id
         WHERE s.owner_id=? AND (coalesce((SELECT project_id FROM capture_scope_resolutions sr WHERE sr.job_id=j.job_id),json_extract(j.payload,'$.source.binding.projectId')) IS ?
           OR (j.source_owner=? AND json_extract(j.payload,'$.source.binding.projectId') IS NULL)) AND j.consumer=? AND (?=0 OR ((j.status='pending' OR EXISTS(SELECT 1 FROM capture_scope_resolutions sr WHERE sr.job_id=j.job_id)) AND (w.stage IS NULL OR w.stage IN ('pending','proposing','verifying','comparing'))
-          AND NOT EXISTS(SELECT 1 FROM store_recovered_owners recovered WHERE recovered.kind='job' AND recovered.owner_id=j.job_id)))
+          AND euler_job_runnable(j.job_id)))
           AND (json_extract(j.payload,'$.scope.kind') IS NOT 'session' OR j.source_owner=?
             OR EXISTS(SELECT 1 FROM capture_scope_resolutions sr WHERE sr.job_id=j.job_id))
           AND (j.consumer='memory' OR j.source_owner=?)
@@ -3619,7 +3649,7 @@ export class ProbeStore {
       if (capture.expectedHead && job.stage !== 'comparing' && job.record?.headEventId !== capture.expectedHead) reason = 'memory-stale';
       try { for (const ref of job.range) this.#validateRawSource(ref, undefined, job.scope); }
       catch { reason = 'source-evidence-gap'; }
-      const holder = reason ? null : this.register({ kind: 'job', id: jobId, authorizationId: job.source.eventId });
+      const holder = reason ? null : this.#registerCaptureOwner(job);
       const token = holder ? randomUUID() : null;
       const until = Math.min(now + leaseMs, deadline);
       this.#db.prepare(`INSERT INTO capture_work(job_id,stage,reason,record_id,expected_head_id,lease_token,lease_activity,lease_until,generation,budget,deadline) VALUES (?,?,?,?,?,?,?,?,?,?,?)
@@ -3789,11 +3819,19 @@ export class ProbeStore {
     });
   }
 
+  #registerCaptureOwner(job: CaptureJob): Activity {
+    return this.#transaction(() => {
+      check(!ownerRecoveryReceipt(this.#db, 'job', job.jobId), 'recovered-stream-blocked');
+      this.#ensureStream('job', job.jobId, job.source.eventId);
+      return this.register({ kind: 'job', id: job.jobId, authorizationId: job.source.eventId });
+    });
+  }
+
   reconcileCaptureJob(activity: Activity, jobId: string): RequestStatus {
     const job = this.readCaptureJob(activity, jobId);
     const row = this.withActivity(activity, () => this.#db.prepare('SELECT run_id FROM capture_work WHERE job_id=?').get(jobId));
     check(row?.run_id, 'capture-run-unavailable');
-    const holder = this.register({ kind: 'job', id: jobId, authorizationId: job.source.eventId });
+    const holder = this.#registerCaptureOwner(job);
     let status = this.requestStatus(holder, String(row.run_id));
     for (const attempt of status.attempts) if (attempt.outcome === 'unknown-sent'
       && !status.events.some(event => event.kind === 'model/request-attempt-reconciled@v1' && event.attemptId === attempt.attemptId)) {
@@ -3981,7 +4019,7 @@ export class ProbeStore {
       const scope: MemoryScope = noActiveProject || input.binding.projectId === null ? { kind: 'session', id: this.#binding.sessionId, resolved: false }
         : localScope(this.#binding);
       this.#validateScope(scope);
-      const jobId = randomUUID();
+      const jobId = this.#issueOwner('job');
       // No guessed type, claim or verified memory: the normal lane owns extraction from this durable job.
       const payload = JSON.stringify({ schema: 'capture-job@1', source: input, range: [input], scope,
         ownerId: this.#binding.ownerId, recordId: null, lane: 'owner-untyped', reason: 'memory-type-required' });
@@ -6505,7 +6543,7 @@ export class ProbeStore {
       .run(record.recordId, this.#binding.ownerId, record.claimKey, record.source.binding.sessionId, new Date().toISOString());
     this.#insertRevision(record, context);
     const capturePayload = JSON.stringify({ schema: 'capture-job@1', source: record.source, recordId: record.recordId, ...job });
-    if (!captureJobId) this.#insertCaptureJob(randomUUID(), record.source, record.recordId, 'complete', capturePayload);
+    if (!captureJobId) this.#insertCaptureJob(this.#issueOwner('job'), record.source, record.recordId, 'complete', capturePayload);
     this.#appendMemoryEvent(null, record, 'capture', record.source.eventId, { automatic: true, ...job }, request);
   }
   #rememberResult(status: RememberResult['status'], record: MemoryRecord, range: SourceAck[], reason: string | null): RememberResult {
@@ -7811,7 +7849,7 @@ export class ProbeStore {
         stage.function('euler_store_writer', () => 1);
         stage.function('euler_purge_writer', () => 0);
         stage.exec('PRAGMA foreign_keys=ON; BEGIN IMMEDIATE; PRAGMA defer_foreign_keys=ON;');
-        if (checkStoreSchema(stage, probeSchemaDigest, this.#storeId, this.#appId, userInfo().username, true) !== 38)
+        if (checkStoreSchema(stage, probeSchemaDigest, this.#storeId, this.#appId, userInfo().username, true) !== 39)
           convertRecoveryStage(stage, probeSchemaDigest);
         const copy = (table: string, row: Record<string, unknown>) => {
           const columns = Object.keys(row);
@@ -8493,8 +8531,14 @@ export class ProbeStore {
         this.#db.prepare(`UPDATE owner_activities SET stop_state='absent',stop_observed_at=?,stop_method='node-process-kill-0/ESRCH' WHERE id=?`)
           .run(new Date().toISOString(), fence.coordinator_activity);
       }
-      const streamId = fence.state === 'open'
-        ? this.#ensureStream('maintenance', coordinator, coordinator).streamId : fence.coordinator_stream!;
+      let streamId = fence.coordinator_stream!;
+      if (fence.state === 'open') {
+        // The caller's coordinator token owns the fence, not a post-restore execution identity.
+        const issued = this.#db.prepare('PRAGMA user_version').get()!.user_version === 39
+          && this.#db.prepare('SELECT 1 FROM store_recovery_events LIMIT 1').get();
+        const ownerId = issued ? this.#issueOwner('maintenance') : coordinator;
+        streamId = this.#ensureStream('maintenance', ownerId, coordinator).streamId;
+      }
       this.#readStream(streamId);
       const activityId = randomUUID();
       this.#db.prepare(`INSERT INTO owner_activities

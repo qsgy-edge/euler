@@ -129,7 +129,7 @@ function storedRecovery(db: DatabaseSync, operationId: string, bytes: string, di
 export function copyRecoveryHistory(current: DatabaseSync, stage: DatabaseSync) {
   recoveryReceipts(current);
   stage.function('euler_purge_writer', () => 1);
-  try { stage.exec('DELETE FROM store_recovery_owner_seals; DELETE FROM store_recovered_owners; DELETE FROM store_recovery_reads; DELETE FROM store_recovery_sessions; DELETE FROM store_recovery_events'); }
+  try { stage.exec('DELETE FROM store_owner_issues; DELETE FROM store_recovery_owner_seals; DELETE FROM store_recovered_owners; DELETE FROM store_recovery_reads; DELETE FROM store_recovery_sessions; DELETE FROM store_recovery_events'); }
   finally { stage.function('euler_purge_writer', () => 0); }
   const wrappedReceipts = current.prepare('PRAGMA user_version').get()!.user_version === 34;
   for (const row of current.prepare('SELECT * FROM store_recovery_events ORDER BY rowid').all()) {
@@ -151,15 +151,23 @@ export function sealRecoveryOwner(db: DatabaseSync, kind: string, id: string, op
   if (result.changes) db.prepare('INSERT INTO store_recovery_owner_seals VALUES (?,?)').run(recoveryOwnerKey(kind, id), operationId);
 }
 
+export function ownerIssueDigest(kind: string, id: string, operationId: string) {
+  return sha256(JSON.stringify([kind, id, operationId]));
+}
+
 export function ownerRecoveryReceipt(db: DatabaseSync, kind: string, id: string) {
   const marker = db.prepare('SELECT operation_id FROM store_recovered_owners WHERE kind=? AND owner_id=?').get(kind, id);
   const seal = db.prepare('SELECT operation_id FROM store_recovery_owner_seals WHERE owner_key=?').get(recoveryOwnerKey(kind, id));
   check(marker?.operation_id === seal?.operation_id, 'snapshot-recovery-evidence-gap');
   if (!marker) {
+    const latest = db.prepare('SELECT operation_id FROM store_recovery_events ORDER BY rowid DESC LIMIT 1').get();
+    if (!latest) return undefined;
     if (kind === 'session') {
-      const stale = db.prepare(`SELECT 1 FROM sessions WHERE session_id=? AND registered_after_recovery IS NOT
-        (SELECT operation_id FROM store_recovery_events ORDER BY rowid DESC LIMIT 1)`).get(id);
-      check(!stale, 'snapshot-recovery-evidence-gap');
+      const session = db.prepare('SELECT registered_after_recovery FROM sessions WHERE session_id=?').get(id);
+      check(session?.registered_after_recovery === latest.operation_id, 'snapshot-recovery-evidence-gap');
+    } else {
+      const issue = db.prepare('SELECT operation_id,digest FROM store_owner_issues WHERE kind=? AND owner_id=?').get(kind, id);
+      check(issue && issue.operation_id === latest.operation_id && issue.digest === ownerIssueDigest(kind, id, String(latest.operation_id)), 'snapshot-recovery-evidence-gap');
     }
     return undefined;
   }
@@ -226,6 +234,12 @@ export function recoveryReceipts(db: DatabaseSync): Map<string, SnapshotRecovery
     const key = `${String(row.kind)}/${String(row.owner_id)}`, operationId = String(row.operation_id);
     check(expected.get(key)?.has(operationId), 'snapshot-recovery-evidence-gap');
     result.set(key, receipts.get(operationId)!);
+  }
+  if (version >= 39) {
+    for (const issue of db.prepare('SELECT * FROM store_owner_issues').all()) {
+      check(issue.operation_id === latest && issue.digest === ownerIssueDigest(String(issue.kind), String(issue.owner_id), String(latest))
+        && !expected.has(`${issue.kind}/${issue.owner_id}`), 'snapshot-recovery-evidence-gap');
+    }
   }
   if (version >= 38) {
     const seals = db.prepare('SELECT owner_key,operation_id FROM store_recovery_owner_seals').all();
