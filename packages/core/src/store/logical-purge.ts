@@ -535,7 +535,7 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
     const page = JSON.parse(archive.modelResult);
     for (const entry of page.entries) for (const { carrier, writers } of files) {
       if (typeof entry?.ref?.entryLocator !== 'string' || relative(entry.ref.entryLocator, carrier.file.path) !== '') continue;
-      const inWindow = readWriters(writers, toolStarts.get(JSON.stringify([runId, callId])) ?? opened.get(runId) ?? 0, latest);
+      const inWindow = readWriters(writers, toolStarts.get(JSON.stringify([runId, callId])) ?? opened.get(runId) ?? 0, latest, ack);
       const possible = inWindow.filter(w => w.ownerId === entry.ref.ownerId
         && (prepared.has(writerKey(w)) || !livePreparations.has(writerKey(w))));
       if (possible.length) reads.push({ writers: possible, source: ack, runId });
@@ -568,7 +568,7 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
   };
   const guidanceRead = (runId: string, source: SourceAck, snapshot: InstructionSnapshot, earliest: number, latest: number) => {
     for (const block of snapshot.guidance) for (const { carrier, writers } of files) {
-      if (relative(carrier.file.path, block.locator) !== '') continue;
+      // A rename changes the locator but preserves the identity captured at the read.
       const [dev, ino] = block.version.split(':');
       if (dev !== carrier.file.identity.dev || ino !== carrier.file.identity.ino) continue;
       const possible = readWriters(writers, earliest, latest, source).filter(w => !livePreparations.has(writerKey(w)) || prepared.has(writerKey(w)));
@@ -922,6 +922,14 @@ function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected:
         const page = JSON.parse(tool.modelResult);
         check(Array.isArray(page.results), 'purge-source-evidence-gap');
         for (const hit of page.results) {
+          if (hit?.kind === 'status' && (recordIds.has(hit.unitId) || sets.has(hit.conflictSetId))) {
+            const owner = rows.get('memory_records')!.find(r => r.record_id === hit.unitId);
+            check(owner && recordIds.has(hit.unitId) && hit.claimRef === sha256(String(owner.claim_key))
+              && (hit.conflictSetId === null || members.some(m => m.record_id === hit.unitId && m.conflict_set_id === hit.conflictSetId)),
+            'purge-source-evidence-gap');
+            locators.add(locator);
+            continue;
+          }
           if (hit?.kind !== 'memory' || !recordIds.has(hit.unitId) && !revisionIds.has(hit.record?.revisionId)) continue;
           const record = hit.record, revision = ownedRevisions.find(r => r.revision_id === record?.revisionId);
           check(revision && hit.unitId === revision.record_id && record.recordId === hit.unitId

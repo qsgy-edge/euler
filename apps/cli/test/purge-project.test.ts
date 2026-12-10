@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -94,20 +94,24 @@ for (const restored of [false, true]) for (const order of ['read before overwrit
   assert.equal(readFileSync(join(root, 'result.md'), 'utf8'), 'CCC');
 });
 
-test('an interrupted guidance snapshot still blocks retiring the originating file version', { skip: process.platform !== 'win32' }, t => {
+for (const renamed of [false, true]) test(`an interrupted guidance snapshot still blocks retiring the originating file version: renamed=${renamed}`, { skip: process.platform !== 'win32' }, t => {
   const sandbox = createSandbox(), root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-interrupted-skill-')));
   t.after(() => { rmSync(sandbox.root, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); });
   const name = join('.agents', 'skills', 'cobalt', 'SKILL.md');
   mkdirSync(join(root, '.agents', 'skills', 'cobalt'), { recursive: true });
-  const operate = (content: string, mode: string) => worker(sandbox.root, 'apps/cli/test/support/backup-file-worker.ts', root, 'approved', content, mode, name);
+  const registered = renamed ? 'inventory.md' : name;
+  const operate = (content: string, mode: string, path = registered) => worker(sandbox.root, 'apps/cli/test/support/backup-file-worker.ts', root, 'approved', content, mode, path);
   const first = '---\nname: cobalt\ndescription: Inventory.\n---\nCheck stock.\n', second = first.replace('Check stock.', 'Count orders.');
-  const { target } = operate(first, 'remember-grant'), { readback } = operate(first, 'interrupted-activation');
+  const { target } = operate(first, 'remember-grant');
+  if (renamed) renameSync(join(root, registered), join(root, name));
+  const { readback } = operate(first, 'interrupted-activation', name);
+  if (renamed) renameSync(join(root, name), join(root, registered));
   operate(second, 'remember-grant');
   const purge = runBackupCli(sandbox.root, 'purge', ['--record', target]);
   assert.ok(!purge.events.some(e => e.event === 'purge-preview'));
   assert.equal(purge.events.find(e => e.event === 'purge-rejected')?.reason, 'purge-file-read-ownership-unresolved');
   assert.ok(readFileSync(join(sandbox.root, 'session-' + readback.binding.sessionId + '.jsonl'), 'utf8').includes(readback.eventId));
-  assert.equal(readFileSync(join(root, name), 'utf8'), second);
+  assert.equal(readFileSync(join(root, registered), 'utf8'), second);
 });
 
 test('a read survives erasure of its presentation without losing its file dependency', { skip: process.platform !== 'win32' }, async t => {

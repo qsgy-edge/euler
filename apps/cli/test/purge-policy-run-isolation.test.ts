@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import test from 'node:test';
+import test, { mock } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { AgentRun, CaptureRun, DEFAULT_BUDGET, fileIdentity, GuidanceSession, requireProject, sha256, sourceEventId } from '@euler/core';
 import type { EvolutionProposal, FileCapability, ModelReply, PurgeManifest, SourceAck, SourceSearchPage, ToolCall } from '@euler/core';
@@ -308,19 +308,32 @@ function foregroundRetrieval(probe: Probe, call: ToolCall) {
   return { modelResult: result.modelResult, output, declaration: run.status().responses[0]!.source, runId: run.runId, ledger };
 }
 
-function seedInterruptedSearch(root: string) {
+function seedInterruptedSearch(root: string, statusOnly = false) {
   const f = retrievalFixture(openSandbox(root));
   try {
+    let target = f.record;
+    if (statusOnly) {
+      const source = f.probe.archive.append(randomUUID(), 'Juniper seasonal inventory');
+      const expires = Date.now() + 5000;
+      const captured = f.probe.store.captureMemory(f.probe.activity, source, 'Juniper seasonal inventory', {
+        type: 'fact', scope: { kind: 'project', id: requireProject(f.probe.binding), resolved: true }, appliesTo: [], validUntil: new Date(expires).toISOString(),
+      }).record;
+      const verified = f.probe.store.verifyMemory(f.probe.activity, captured.recordId, captured, 'pass', [source]).record;
+      target = f.probe.store.activateMemory(f.probe.activity, verified.recordId, verified).record;
+      f.probe.store.drainSearchProjection(f.probe.activity);
+      mock.method(Date, 'now', () => expires + 1);
+    }
     const result = f.search();
-    assert.ok(JSON.parse(result.modelResult).results.some((hit: { record?: { revisionId: string } }) => hit.record?.revisionId === f.record.revisionId));
+    assert.ok(JSON.parse(result.modelResult).results.some((hit: { kind: string; unitId: string }) =>
+      hit.unitId === target.recordId && hit.kind === (statusOnly ? 'status' : 'memory')));
     const append = f.probe.archive.append.bind(f.probe.archive);
     f.probe.archive.append = (...args) => { append(...args); throw new Error('interrupted-after-durable-append'); };
     try { assert.throws(() => f.run.finishTool('find-memory', result.modelResult, result.outcome), /interrupted-after-durable-append/); }
     finally { f.probe.archive.append = append; }
     const output = f.probe.archive.lookup(sourceEventId('tool-result', f.run.runId, 'find-memory'))!;
     assert.ok(output);
-    return { target: f.record, output };
-  } finally { f.disconnect(); }
+    return { target, output, independent: statusOnly ? f.record.recordId : undefined };
+  } finally { mock.restoreAll(); f.disconnect(); }
 }
 
 function seedForegroundRetrieval(root: string, name: 'source.search' | 'source.expand') {
@@ -622,7 +635,7 @@ function seedGuidance(root: string, manualRoot?: string) {
   } finally { probe.close(); }
 }
 
-const seeds = { 'interrupted-search': seedInterruptedSearch, runs: seedRuns, resume: seedResume, 'unpaired-resume': (root: string) => seedResume(root, false, 'structured'), 'shared-resume': (root: string) => seedResume(root, false, 'shared-text'), 'id-resume': (root: string) => seedResume(root, false, 'target-id'), 'old-resume': (root: string) => seedResume(root, false, 'old-command'), 'nested-resume': (root: string) => seedResume(root, false, 'nested-text'), 'legacy-resume': (root: string) => seedResume(root, true), 'interrupted-reply': seedInterruptedReply,
+const seeds = { 'interrupted-status': (root: string) => seedInterruptedSearch(root, true), 'interrupted-search': seedInterruptedSearch, runs: seedRuns, resume: seedResume, 'unpaired-resume': (root: string) => seedResume(root, false, 'structured'), 'shared-resume': (root: string) => seedResume(root, false, 'shared-text'), 'id-resume': (root: string) => seedResume(root, false, 'target-id'), 'old-resume': (root: string) => seedResume(root, false, 'old-command'), 'nested-resume': (root: string) => seedResume(root, false, 'nested-text'), 'legacy-resume': (root: string) => seedResume(root, true), 'interrupted-reply': seedInterruptedReply,
   'retained-grant': (root: string) => seedInterruptedReply(root, true), 'proposal-search': seedProposalSearch, 'file-readback': seedFileReadback, catalog: seedCatalog, 'catalog-interrupted': (root: string, project: string) => seedCatalog(root, project, 'open'),
   'catalog-terminated': (root: string, project: string) => seedCatalog(root, project, 'terminated'),
   'catalog-overwrite': (root: string, project: string) => seedCatalog(root, project, 'overwrite'),
@@ -898,12 +911,13 @@ if (process.argv[2] === 'capture-queued') {
     } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
   });
 
-  test('a memory search archived before settlement still includes its returned revision in purge', async t => {
+  for (const kind of ['interrupted-search', 'interrupted-status'] as const) test(`purge includes the identified memory search result archived before settlement: ${kind}`, async t => {
     const sandbox = createSandbox();
     t.after(() => rmSync(sandbox.root, { recursive: true, force: true }));
-    const { target, output } = seed(sandbox.root, 'interrupted-search');
+    const { target, output, independent } = seed(sandbox.root, kind);
     await approvedPurge(sandbox.root, target.recordId, manifest => {
       assert.ok(manifest.carriers.some(c => c.entries.some(e => e.id === output.eventId && e.hash === output.hash)));
+      if (independent) assert.ok(!manifest.records.some(record => record.recordId === independent));
     });
   });
 
