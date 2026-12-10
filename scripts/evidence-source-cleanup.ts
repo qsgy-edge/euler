@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { cpSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { arch, release } from 'node:os';
+import { arch, availableParallelism, release } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { sha256 } from '@euler/core';
@@ -179,7 +179,8 @@ for (const scenario of fixture.cases) {
   }
   console.log(JSON.stringify(observations.at(-1)));
 }
-const contractCommand = ['--test', '--test-concurrency=1', 'apps/cli/test/purge-source-boundary.test.ts', 'apps/cli/test/purge-source-late.test.ts', 'apps/cli/test/purge-source-recovery.test.ts'];
+const contractConcurrency = Math.max(1, Math.min(4, availableParallelism()));
+const contractCommand = ['--test', `--test-concurrency=${contractConcurrency}`, 'apps/cli/test/purge-source-boundary.test.ts', 'apps/cli/test/purge-source-late.test.ts', 'apps/cli/test/purge-source-recovery.test.ts'];
 const contractStarted = new Date().toISOString();
 const contracts = spawnSync(process.execPath, contractCommand, { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
 writeFileSync(join(directory, 'contract-tests.stdout.txt'), contracts.stdout ?? '');

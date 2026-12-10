@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { arch, release, tmpdir } from 'node:os';
+import { arch, availableParallelism, release, tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createSandbox } from '../apps/cli/src/sandbox.ts';
@@ -520,7 +520,8 @@ for (const scenario of fixture.cases) {
     rmSync(sandbox.root, { recursive: true, force: true });
   }
 }
-const contractTestCommand = ['--test','--test-concurrency=1','--test-reporter=tap',
+const contractConcurrency = Math.max(1, Math.min(4, availableParallelism()));
+const contractTestCommand = ['--test',`--test-concurrency=${contractConcurrency}`,'--test-reporter=tap',
   'apps/cli/test/backup.test.ts','apps/cli/test/backup-inventory.test.ts','apps/cli/test/backup-recovery.test.ts','apps/cli/test/backup-integrity.test.ts','apps/cli/test/backup-content.test.ts','apps/cli/test/backup-operations.test.ts','apps/cli/test/backup-relations.test.ts'];
 const relationEvidence = join(directory,'canonical-relations');
 const contractTestResult = spawnSync(process.execPath, contractTestCommand, { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024,
