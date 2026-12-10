@@ -85,6 +85,8 @@ for (const scenario of fixture.cases) {
       const expected = scenario === 'project-output' ? 'purge-file-write-ownership-unresolved' : scenario.startsWith('ambiguous-') ? 'purge-unqualified-source-reference'
         : scenario === 'unhealthy-canonical' ? 'store-integrity-failed' : scenario === 'broken-stream' ? 'stream-evidence-gap' : 'ledger-evidence-gap';
       assert.equal((await child.waitFor('purge-rejected')).reason, expected);
+      // A file-ownership rejection closes the CLI; inspect SQLite after it releases the store.
+      if (scenario === 'project-output') assert.equal((await child.exit).code, 0);
       assert.equal(child.observations.some(event => event.event === 'purge-preview'), false);
       assert.equal(inspect(db => db.prepare("SELECT count(*) n FROM memory_events WHERE kind='purge-logical-commit'").get()!.n), 0);
       assert.equal(inspect(db => db.prepare('SELECT count(*) n FROM memory_records WHERE record_id=?').get(seeded.recordId)!.n), 1);
@@ -92,8 +94,10 @@ for (const scenario of fixture.cases) {
         assert.deepEqual(readFileSync(join(sandbox.root, file)), readFileSync(join(path, 'before', file)));
       if (scenario === 'project-output') {
         assert.equal(readFileSync(join(outputRoot!, 'result.md'), 'utf8'), 'EULER-T20 controlled project output');
-      } else await send(child, 'cancel', 'purge-cancelled');
-      assert.equal((await child.exit).code, 0);
+      } else {
+        await send(child, 'cancel', 'purge-cancelled');
+        assert.equal((await child.exit).code, 0);
+      }
       if (scenario !== 'project-output' && !scenario.startsWith('ambiguous-'))
         assert.equal(cli('blocked-unhealthy-runtime', 'run', [], 1).find(event => event.event === 'error').reason, 'store-integrity-failed');
       observations.push({ scenario, passed: true, commands, result: 'preflight-rejected', reason: expected }); continue;
