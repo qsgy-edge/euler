@@ -1661,7 +1661,7 @@ export class ProbeStore {
   prepareSourceAppend(activity: Activity, prepare: () => SourceAppend | SourceAck): SourceAppend | SourceAck {
     check(this.#depth === 0, 'archive-append-in-transaction');
     return this.withActivity(activity, () => {
-      this.#assertStreamNotRecovered(activity.streamId);
+      this.#assertAppendOwner(activity);
       const input = prepare();
       if ('schema' in input) return input;
       uuid(input.eventId);
@@ -1683,13 +1683,22 @@ export class ProbeStore {
   }
 
   sourceAppends(activity: Activity): SourceAppend[] {
-    return this.withActivity(activity, () => this.#db.prepare("SELECT * FROM source_appends WHERE source_owner=? AND status='pending'")
-      .all(this.#binding.sessionId).map(row => {
+    return this.withActivity(activity, () => {
+      const rows = this.#db.prepare("SELECT * FROM source_appends WHERE source_owner=? AND status='pending'").all(this.#binding.sessionId);
+      if (rows.length) this.#assertAppendOwner(activity);
+      return rows.map(row => {
         check(sha256(String(row.payload)) === row.payload_hash, 'archive-append-integrity');
         const input = JSON.parse(String(row.payload)) as SourceAppend;
         check(input.eventId === row.source_event_id && sameBinding(input.binding, this.#binding), 'archive-append-integrity');
         return input;
-      }));
+      });
+    });
+  }
+
+  #assertAppendOwner(activity: Activity): void {
+    const stream = this.#assertStreamNotRecovered(activity.streamId);
+    if (stream.ownerKind !== 'session' || stream.ownerId !== this.#binding.sessionId)
+      check(!ownerRecoveryReceipt(this.#db, 'session', this.#binding.sessionId), 'recovered-stream-blocked');
   }
 
   sourceAcknowledgement(activity: Activity, eventId: string): SourceAck | null {
@@ -1709,7 +1718,7 @@ export class ProbeStore {
 
   settleSourceAppend(activity: Activity, source: SourceAck): void {
     this.withActivity(activity, () => {
-      this.#assertStreamNotRecovered(activity.streamId);
+      this.#assertAppendOwner(activity);
       check(sameBinding(source.binding, this.#binding), 'source-scope-mismatch');
       const pending = this.sourceAppends(activity).find(item => item.eventId === source.eventId);
       check(pending && source.hash === sha256(pending.bytes.slice(0, -1))
@@ -1964,9 +1973,10 @@ export class ProbeStore {
     return recovery ? { recovery } : {};
   }
 
-  #assertStreamNotRecovered(streamId: string): void {
+  #assertStreamNotRecovered(streamId: string): ExecutionStream {
     const stream = this.#readStream(streamId);
     check(!this.#requestRecoveryStatus(stream.ownerKind, stream.ownerId).recovery, 'recovered-stream-blocked');
+    return stream;
   }
 
   #requestRecoveryGate(activity: Activity, relatedRunId: string | null, currentRunId?: string): void {

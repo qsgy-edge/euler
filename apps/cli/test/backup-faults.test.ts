@@ -54,6 +54,26 @@ for (const when of ['before', 'after']) test(`a ${when}-snapshot unknown job sta
   } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
 });
 
+test('explicit sealing preserves an unfinished recovered session attempt', t => {
+  const sandbox = createSandbox();
+  t.after(() => rmSync(sandbox.root, { recursive: true, force: true }));
+  const pending = child('apps/cli/test/support/backup-worker.ts', [sandbox.root, 'unknown-session']);
+  assert.equal(pending.status, 0, pending.stderr);
+  const { runId } = pending.events[0]!;
+  const snapshot = cli(sandbox.root, 'backup').find(e => e.event === 'backup-result').snapshot;
+  cli(sandbox.root, 'restore-snapshot', '--snapshot', snapshot.id);
+  const before = cli(sandbox.root, 'request-status', '--request', runId).find(e => e.event === 'request-status');
+  assert.equal(before.sealed, false);
+  assert.equal(before.attempts[0].outcome, 'unknown-sent');
+  for (let call = 0; call < 2; call++) {
+    const after = cli(sandbox.root, 'request-seal', '--request', runId).find(e => e.event === 'request-status');
+    assert.equal(after.sealed, true);
+    assert.equal(after.events.filter((e: { kind: string }) => e.kind === 'run-sealed').length, 1);
+    assert.deepEqual(after.attempts, before.attempts);
+    assert.deepEqual(after.recovery, before.recovery);
+  }
+});
+
 for (const point of ['carrier', 'database']) test(`a real process interrupted during ${point} restore resumes the same operation`, () => {
   const sandbox = createSandbox();
   try {

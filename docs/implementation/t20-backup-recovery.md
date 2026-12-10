@@ -43,7 +43,7 @@ The immutable `store/recovered-from-snapshot@v1` receipt contains only schema, o
 
 Recovered request and agent status retain delivery, tool outcomes and the recovery gap. A Host can read a recovered worker’s request with `requestStatus(activity, runId, recoveredWorker)` using its original kind, ID and authorization in the same project, without registering the worker again. Inline file text is returned only when the same receipt can still be read from its authorized source. Otherwise the status omits the text; the event’s `hash` covers the displayed payload and `storedHash` identifies the unchanged ledger entry.
 
-Historical attempts retain their exact outcomes. A pre-snapshot `unknown-sent` stays unknown. A later attempt absent from the snapshot stays absent, with the original receipt retained and its old job blocked. Recovery never reconstructs a success or `not-sent` outcome from missing history. Fresh sessions/jobs receive new identities and pass normal admission; they do not replay old attempts.
+Historical attempts retain their exact outcomes. A pre-snapshot `unknown-sent` stays unknown. A later attempt absent from the snapshot stays absent, with the original receipt retained and its old job blocked. Recovery never reconstructs a success or `not-sent` outcome from missing history. Fresh sessions/jobs receive new identities and pass normal admission; they do not replay old attempts. A fresh worker must use a fresh session archive for new output. The Store checks both the worker and the destination session before reserving bytes.
 
 ## Maintenance and schema
 

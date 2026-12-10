@@ -220,11 +220,13 @@ if (action === 'issue-workers' || action === 'resume-workers') {
     store.releaseMaintenance(coordinator);
     console.log(JSON.stringify(manifest));
   } finally { store.close(); }
-} else if (action === 'unknown') {
-  const binding = { ...bindingOf(sandbox), sessionId: randomUUID(), branchId: randomUUID() };
-  createSandboxSession(sandbox, binding);
+} else if (action === 'unknown' || action === 'unknown-session') {
+  const binding = action === 'unknown-session' ? bindingOf(sandbox)
+    : { ...bindingOf(sandbox), sessionId: randomUUID(), branchId: randomUUID() };
+  if (action === 'unknown') createSandboxSession(sandbox, binding);
   const jobId = randomUUID();
-  const probe = openProbe(sandbox, undefined, { kind: 'job', id: jobId, authorizationId: jobId }, binding, undefined, true);
+  const owner = action === 'unknown' ? { kind: 'job' as const, id: jobId, authorizationId: jobId } : undefined;
+  const probe = openProbe(sandbox, undefined, owner, binding, undefined, true);
   try {
     const run = new ProbeSession(probe.store, probe.activity, { version: API_VERSION, binding, source: probe.archive, transport: probe.transport });
     const turn = run.prepare(randomUUID(), 'A post-snapshot synthetic request whose result is unknown.');

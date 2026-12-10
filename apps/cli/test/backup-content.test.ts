@@ -74,6 +74,30 @@ for (const consumer of ['memory','historian']) test(`recovery blocks a snapshot-
   } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
 });
 
+test('an issued worker appends only to a fresh destination archive', t => {
+  const sandbox = createSandbox();
+  t.after(() => rmSync(sandbox.root, { recursive: true, force: true }));
+  const snapshot = cli(sandbox.root, 'backup').find(e => e.event === 'backup-result').snapshot;
+  cli(sandbox.root, 'restore-snapshot', '--snapshot', snapshot.id);
+  const before = readFileSync(join(sandbox.root, 'session.jsonl'));
+  const old = openProbe(sandbox, undefined, { newOwner: 'job' }, undefined, undefined, true);
+  try {
+    let produced = false;
+    assert.throws(() => old.archive.append(randomUUID(), () => { produced = true; return 'new work'; }), /recovered-stream-blocked/);
+    assert.equal(produced, false);
+    assert.deepEqual(old.store.sourceAppends(old.activity), []);
+    assert.deepEqual(readFileSync(join(sandbox.root, 'session.jsonl')), before);
+  } finally { old.close(); }
+  const binding = { ...bindingOf(sandbox), sessionId: randomUUID(), branchId: randomUUID() };
+  createSandboxSession(sandbox, binding);
+  const fresh = openProbe(sandbox, undefined, { newOwner: 'job' }, binding, undefined, true);
+  try {
+    const source = fresh.archive.append(randomUUID(), 'new work');
+    assert.equal(fresh.archive.read(source).text, 'new work');
+    assert.deepEqual(fresh.store.sourceAppends(fresh.activity), []);
+  } finally { fresh.close(); }
+});
+
 test('recovery preserves canonical relationships and exact request identities while revoking discovery grants', () => {
   const sandbox = createSandbox();
   try {
