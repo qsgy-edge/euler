@@ -201,7 +201,7 @@ test('case spellings of the same physical output share one current writer', { sk
   } finally { f.close(); }
 });
 
-for (const scenario of ['independent overwrite', 'unique readback', 'unsettled writer']) test(`after writer ledger redaction: ${scenario}`, { skip: process.platform !== 'win32' }, async t => {
+for (const scenario of ['independent overwrite', 'unwitnessed readback', 'same-byte mapped overwrite', 'unsettled writer']) test(`after writer ledger redaction: ${scenario}`, { skip: process.platform !== 'win32' }, async t => {
   const sandbox = createSandbox(), root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-retained-file-')));
   t.after(() => { rmSync(sandbox.root, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); });
   const operate = (mode: string) => worker(sandbox.root, 'apps/cli/test/support/backup-file-worker.ts', root, 'approved', 'Current result', mode);
@@ -222,19 +222,35 @@ for (const scenario of ['independent overwrite', 'unique readback', 'unsettled w
     } finally { db.close(); }
     return;
   }
-  const readback = scenario === 'unique readback' && operate('read').readback;
+  if (scenario === 'same-byte mapped overwrite') {
+    const shell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const mapped = spawnSync(shell, ['-NoProfile', '-NonInteractive', '-Command', `
+      $ErrorActionPreference = 'Stop'
+      $map = [IO.MemoryMappedFiles.MemoryMappedFile]::CreateFromFile($env:EULER_TEST_OUTPUT, [IO.FileMode]::Open)
+      try {
+        $view = $map.CreateViewAccessor()
+        try { $view.Write([long]0, $view.ReadByte(0)) } finally { $view.Dispose() }
+      } finally { $map.Dispose() }`], { encoding: 'utf8', env: { ...process.env, EULER_TEST_OUTPUT: join(root, 'result.md') } });
+    assert.equal(mapped.status, 0, mapped.stderr);
+  }
+  const readback = scenario !== 'independent overwrite' && operate('read').readback;
   const store = openMaintenanceStore(sandbox), coordinator = randomUUID();
   try {
     store.beginMaintenance(coordinator); assert.ok(store.acquireMaintenance(coordinator).acquired);
     const carriers = readPurgeCarriers(sandbox, store, coordinator);
-    if (scenario === 'unique readback') {
-      const { manifest } = store.previewPurge(coordinator, target.recordId, carriers);
-      assert.equal(manifest.database.find(t => t.table === 'file_version_reads')?.count, 1);
-      assert.ok(manifest.carriers.some(c => c.entries.some(e => e.id === readback.eventId && e.hash === readback.hash)));
-    } else {
+    if (scenario === 'independent overwrite') {
       assert.throws(() => store.previewPurge(coordinator, target.recordId, carriers), /purge-file-write-ownership-unresolved/);
-      assert.equal(store.purgeStatus(coordinator), null);
+    } else {
+      assert.ok(readback);
+      const delivery = carriers.flatMap(c => c.entries).find(e => e.source?.locator === readback.locator && e.hash === readback.hash);
+      assert.ok(delivery);
+      const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'), { readOnly: true });
+      try {
+        assert.equal(db.prepare('SELECT 1 FROM file_version_reads WHERE event_id=? AND session_id=?').get(readback.eventId, readback.binding.sessionId), undefined);
+      } finally { db.close(); }
+      assert.throws(() => store.previewPurge(coordinator, target.recordId, carriers), /purge-file-read-ownership-unresolved/);
     }
+    assert.equal(store.purgeStatus(coordinator), null);
     assert.equal(readFileSync(join(root, 'result.md'), 'utf8'), 'Current result');
   } finally { store.close(); }
 });

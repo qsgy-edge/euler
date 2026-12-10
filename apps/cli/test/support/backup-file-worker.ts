@@ -91,6 +91,7 @@ async function ordinaryFileRun() {
       : { text: 'Done',stop: 'end',calls: [] } };
   },async execute() { throw new Error('unexpected-non-file-tool'); } });
   assert.equal(result.terminal, mode === 'unsettled-write' ? 'blocked-unknown' : 'completed');
+  if (read) assert.equal(result.tools[0]!.result!.outcome, 'success');
   if (decision === 'approved') assert.equal(readFileSync(join(root!,fileName),'utf8'),content);
   const queuedRecord = queued && probe.store.captureMemory(probe.activity, queued, 'A separate delivery is pending.',
     { type: 'fact', scope: { kind: 'session', id: probe.binding.sessionId, resolved: false }, appliesTo: [] }).record.recordId;
