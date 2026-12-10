@@ -2234,6 +2234,7 @@ export class ProbeStore {
 
   sealRecoveredWorkerRequest(coordinator: string, runId: string): void {
     check(this.#assertCoordinator(coordinator).state === 'exclusive', 'maintenance-not-exclusive');
+    const projectId = requireProject(this.#binding);
     check(this.acquireMaintenance(coordinator).acquired && this.fence().state === 'exclusive', 'maintenance-residuals-or-participants');
     this.#assertNoPendingRestore();
     this.#assertNoSnapshotCleanup();
@@ -2241,8 +2242,8 @@ export class ProbeStore {
     this.#transaction(() => {
       const fence = this.#assertCoordinator(coordinator);
       check(fence.state === 'exclusive' && fence.coordinator_activity && fence.coordinator_stream, 'maintenance-not-exclusive');
-      check(this.#readStream(fence.coordinator_stream).projectId === this.#binding.projectId, 'request-scope-mismatch');
-      check(this.currentBinding().projectId === this.#binding.projectId, 'session-binding-changed');
+      check(this.#readStream(fence.coordinator_stream).projectId === projectId, 'request-scope-mismatch');
+      check(this.currentBinding().projectId === projectId, 'session-binding-changed');
       const ledger = this.#readProjectRequestLedger(runId);
       check(ledger.recovery && ledger.run.ownerKind !== 'session', 'recovered-worker-required');
       this.#sealRun(ledger.run, fence.coordinator_activity);

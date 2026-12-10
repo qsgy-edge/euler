@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { createSandbox } from '../src/sandbox.ts';
+import { createSandbox, createSessionSandbox } from '../src/sandbox.ts';
 import { openProbe } from '../src/probe.ts';
 
 function child(path: string, args: string[]) {
@@ -96,6 +97,23 @@ test('only an explicit maintenance seal closes the selected recovered worker req
     assert.throws(() => observer.store.register(owner), /recovered-stream-blocked/);
     assert.deepEqual(readFileSync(receiver), before);
   } finally { observer.close(); }
+});
+
+test('a maintenance seal needs a bound project even for a recovered unbound worker', t => {
+  const sandbox = createSessionSandbox(randomUUID(), randomUUID());
+  t.after(() => rmSync(sandbox.root, { recursive: true, force: true }));
+  const work = child('apps/cli/test/support/backup-worker.ts', [sandbox.root, 'unknown']);
+  assert.equal(work.status, 0, JSON.stringify(work.events) + work.stderr);
+  const target = work.events[0]!;
+  const snapshot = cli(sandbox.root, 'backup').find(e => e.event === 'backup-result').snapshot;
+  cli(sandbox.root, 'restore-snapshot', '--snapshot', snapshot.id);
+  const denied = maintain(sandbox.root, null, 'seal-recovered ' + target.runId, 'release');
+  assert.ok(denied.some(e => e.event === 'maintenance-seal-denied' && e.reason === 'project-unbound'));
+  const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'), { readOnly: true });
+  try {
+    assert.equal(db.prepare('SELECT state FROM request_runs WHERE run_id=?').get(target.runId)?.state, 'authorized');
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM request_events WHERE run_id=? AND kind='run-sealed'").get(target.runId)?.n, 0);
+  } finally { db.close(); }
 });
 
 test('damaged canonical history blocks a recovered worker seal and marks the store unhealthy', t => {
