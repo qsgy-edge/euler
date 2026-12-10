@@ -173,6 +173,31 @@ function legacyRead(db: DatabaseSync, writer: string, reader: { runId: string; r
     .run(ack.binding.sessionId, ack.eventId, reader.runId, 'read-result', ack.contentHash, writer, 'project-output');
 }
 
+test('unreadable retained delivery evidence leaves snapshot preparation discardable', { skip: process.platform !== 'win32' }, t => {
+  const sandbox = createSandbox(), root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-retained-delivery-')));
+  t.after(() => { rmSync(sandbox.root, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); });
+  const operate = (mode: string) => worker(sandbox.root, 'apps/cli/test/support/backup-file-worker.ts', root, 'approved', 'Local version.', mode);
+  const writer = operate('remember-grant');
+  const snapshot = runBackupCli(sandbox.root, 'backup').events.find(e => e.event === 'backup-result')!.snapshot;
+  const reader = operate('later-read');
+  const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'));
+  try { legacyRead(db, writer.runId, reader); } finally { db.close(); }
+  const archive = join(sandbox.root, 'session-' + reader.readback.binding.sessionId + '.jsonl');
+  writeFileSync(archive, Buffer.from([0xff]));
+  const result = runBackupCli(sandbox.root, 'restore-snapshot', ['--snapshot', snapshot.id]);
+  assert.equal(result.status, 1, result.stdout);
+  const after = new DatabaseSync(join(sandbox.root, 'probe.sqlite'), { readOnly: true });
+  let operationId;
+  try {
+    const pending = after.prepare('SELECT operation_id,state FROM store_restores').get()!;
+    assert.equal(pending.state, 'preparing');
+    operationId = String(pending.operation_id);
+    assert.equal(after.prepare('SELECT 1 FROM store_recovery_events LIMIT 1').get(), undefined);
+  } finally { after.close(); }
+  worker(sandbox.root, 'apps/cli/test/support/backup-worker.ts', 'discard-recovery', operationId);
+  assert.deepEqual(readFileSync(archive), Buffer.from([0xff]));
+});
+
 for (const fault of ['intact', 'retired version', 'delivered read']) test(`legacy read registration is audited without granting deletion authority: ${fault}`, { skip: process.platform !== 'win32' }, t => {
   const sandbox = createSandbox(), root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-legacy-version-')));
   t.after(() => { rmSync(sandbox.root, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); });

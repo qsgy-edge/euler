@@ -976,7 +976,7 @@ export class ProbeStore {
         check(manifest.recoveryId === plan.operationId && manifest.snapshotId === snapshotId
           && JSON.stringify(manifest.directory) === JSON.stringify(plan.original)
           && plan.original.path === join(resources.root.path, 'recovery-' + plan.operationId), 'snapshot-cleanup-evidence-gap');
-        store.discardRecoveryOriginal(coordinator, manifest);
+        store.#finishApprovedRecoveryCleanup(coordinator, manifest);
       }
       store.beginSnapshotRecovery(coordinator, snapshotId);
       check(store.acquireMaintenance(coordinator).acquired, 'maintenance-residuals-or-participants');
@@ -1939,7 +1939,7 @@ export class ProbeStore {
     // An unrelated session or already-open run must not bypass an unresolved
     // request in the same principal/project. An explicit recovery successor
     // consumes that recovery decision; any unknown in the successor blocks again.
-    const blockers = this.#db.prepare(`SELECT DISTINCT r.run_id,s.owner_kind,s.owner_id FROM request_runs r
+    const blockers = this.#db.prepare(`SELECT DISTINCT r.run_id,r.owner_kind,r.owner_id,s.owner_kind AS stream_kind,s.owner_id AS stream_owner FROM request_runs r
       JOIN execution_streams s ON s.stream_id=r.stream_id
       WHERE (s.project_id=? OR (s.owner_kind='session' AND s.owner_id=?)) AND s.principal_id=? AND r.run_id!=? AND r.redacted=0
       AND (EXISTS(SELECT 1 FROM request_attempts a WHERE a.run_id=r.run_id AND a.outcome='unknown-sent')
@@ -1949,6 +1949,7 @@ export class ProbeStore {
             OR EXISTS(SELECT 1 FROM request_events e WHERE e.run_id=r.run_id AND e.kind='agent/event@v1' AND json_extract(e.payload,'$.event.result.outcome')='unknown'))))
       AND NOT EXISTS(SELECT 1 FROM request_runs child WHERE child.related_run_id=r.run_id)`)
       .all(stream.projectId, this.#binding.sessionId, stream.principalId, currentRunId ?? '');
+    check(blockers.every(row => row.owner_kind === row.stream_kind && row.owner_id === row.stream_owner), 'stream-owner-evidence-gap');
     check(blockers.every(row => ownerRecoveryReceipt(this.#db, String(row.owner_kind), String(row.owner_id))
       || row.run_id === relatedRunId || this.#liveCapture(String(row.run_id))
       || this.#historianParentIsLive(activity, String(row.run_id))), 'request-recovery-required');
@@ -7528,9 +7529,17 @@ export class ProbeStore {
         .run(payload, sha256(payload), manifest.recoveryId!);
       return false;
     });
-    if (settled) return;
+    if (!settled) this.#finishApprovedRecoveryCleanup(coordinator, manifest);
+  }
+
+  #finishApprovedRecoveryCleanup(coordinator: string, manifest: SnapshotCleanupManifest): void {
     this.#transaction(() => {
       check(this.#assertCoordinator(coordinator).state === 'exclusive', 'maintenance-not-exclusive');
+      const row = this.#db.prepare("SELECT cleanup,cleanup_digest FROM store_restores WHERE operation_id=? AND snapshot_id=? AND state IN ('complete','preparing') AND original_deleted=0")
+        .get(manifest.recoveryId!, manifest.snapshotId);
+      const payload = JSON.stringify(manifest);
+      check(row && row.cleanup === payload && row.cleanup_digest === sha256(payload)
+        && manifest.directory.path === join(this.#resources.root.path, 'recovery-' + manifest.recoveryId), 'snapshot-cleanup-evidence-gap');
       removeSnapshotFiles(manifest); syncSnapshotDirectory(this.#resources.root.path);
       this.#db.prepare(`UPDATE store_restores SET original_deleted=1,cleanup=NULL,cleanup_digest=NULL,
         state=CASE WHEN state='preparing' THEN 'cancelled' ELSE state END WHERE operation_id=?`).run(manifest.recoveryId!);
@@ -7599,6 +7608,12 @@ export class ProbeStore {
     });
   }
 
+  #replacedSessions(snapshot: StoreSnapshot, sources: BoundSource[]) {
+    return new Set(sources.filter(owner => snapshot.files.some(file => file.role === 'source'
+      && file.source.path === owner.source.path && file.source.identity.dev === owner.source.identity.dev
+      && file.source.identity.ino === owner.source.identity.ino)).map(owner => owner.binding.sessionId));
+  }
+
   #prepareRecovery(coordinator: string, snapshotId: string): SnapshotRecoveryPlan {
     const row = this.#transaction(() => {
       check(this.#assertCoordinator(coordinator).state === 'exclusive', 'maintenance-not-exclusive');
@@ -7654,6 +7669,19 @@ export class ProbeStore {
         originals.push({ ...file, hash: sha256(bytes), bytes: bytes.length });
       };
       for (const file of preparation.files) save(file);
+      if (Number(this.#db.prepare('PRAGMA user_version').get()!.user_version) >= 36
+        && this.#db.prepare('SELECT 1 FROM file_version_reads LIMIT 1').get()) {
+        // Delivery witnesses retained from the live generation must survive the final audit.
+        // Check their preserved bytes before the owner loses the option to discard preparation.
+        const replaced = this.#replacedSessions(preparation.snapshot, preparation.sources);
+        auditFileEvidence(this.#db, () => preparation.sources.filter(owner => !replaced.has(owner.binding.sessionId)).map(owner => {
+          const saved = originals.find(file => file.role === 'source' && file.source.path === owner.source.path
+            && file.source.identity.dev === owner.source.identity.dev && file.source.identity.ino === owner.source.identity.ino);
+          check(saved, 'snapshot-recovery-evidence-gap');
+          const path = join(original.path, saved.name);
+          return { binding: owner.binding, source: { path, identity: fileIdentity(path) } };
+        }), replaced);
+      }
       const wal = this.#resources.store.path + '-wal';
       if (existsSync(wal)) save({ source: { path: wal, identity: fileIdentity(wal) }, name: 'store.sqlite-wal', role: 'source' });
       else if (existsSync(join(original.path, 'store.sqlite-wal'))) unlinkSync(join(original.path, 'store.sqlite-wal'));
@@ -7714,6 +7742,17 @@ export class ProbeStore {
     try {
       const originalVersion = checkStoreSchema(current, probeSchemaDigest, this.#storeId, this.#appId, userInfo().username, true);
       recoveryReceipts(current);
+      const row = current.prepare("SELECT * FROM store_restores WHERE operation_id=? AND state='preparing'").get(plan.operationId);
+      check(row, 'snapshot-recovery-evidence-gap');
+      const prepared = this.#readRecoveryPreparation(row);
+      check(JSON.stringify(prepared.original) === JSON.stringify(plan.original) && JSON.stringify(prepared.snapshot) === JSON.stringify(plan.snapshot)
+        && JSON.stringify(prepared.receipt) === JSON.stringify(plan.receipt), 'snapshot-recovery-evidence-gap');
+      const originals = new Map(plan.originals.map(file => [file.name, file]));
+      check(originals.size === prepared.files.length + Number(Boolean(wal)) && prepared.files.every(file => {
+        const saved = originals.get(file.name);
+        return saved && saved.role === file.role && saved.source.path === file.source.path
+          && saved.source.identity.dev === file.source.identity.dev && saved.source.identity.ino === file.source.identity.ino;
+      }), 'snapshot-recovery-evidence-gap');
       const snapshot = new DatabaseSync(':memory:');
       try {
         // Node 24.18's SQLite API can read the exact rollback-journal image produced by backup.
@@ -7800,9 +7839,7 @@ export class ProbeStore {
         if (hasVersions) {
           // The stage already has the selected archives' own read witnesses. For archives kept
           // in place, bring their witnesses from the live database, including after takeover.
-          const replaced = new Set(plan.sources.filter(owner => plan.snapshot.files.some(f => f.role === 'source'
-            && f.source.path === owner.source.path && f.source.identity.dev === owner.source.identity.dev
-            && f.source.identity.ino === owner.source.identity.ino)).map(owner => owner.binding.sessionId));
+          const replaced = this.#replacedSessions(plan.snapshot, plan.sources);
           for (const row of this.#db.prepare('SELECT * FROM file_version_reads').all()) if (!replaced.has(String(row.session_id))) {
             const prior = stage.prepare('SELECT * FROM file_version_reads WHERE session_id=? AND event_id=?').get(row.session_id!,row.event_id!);
             check(!prior || JSON.stringify(prior) === JSON.stringify(row), 'file-cleanup-evidence-gap');

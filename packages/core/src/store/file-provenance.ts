@@ -66,7 +66,7 @@ export function checkFileReadDelivery(edge: WitnessRow, writer: ControlledFile, 
     && receipt.byteLength === writer.writeProof!.bytes && sha256(content) === writer.writeProof!.hash, 'file-read-evidence-gap');
 }
 
-export function auditFileEvidence(db: DatabaseSync, archives: () => BoundSource[]): void {
+export function auditFileEvidence(db: DatabaseSync, archives: () => BoundSource[], replacedSessions?: ReadonlySet<string>): void {
   const versions = new Map(db.prepare('SELECT * FROM file_versions').all().map(row => {
     const version = fileVersion(row);
     return [JSON.stringify([version.runId, version.callId]), version];
@@ -74,6 +74,7 @@ export function auditFileEvidence(db: DatabaseSync, archives: () => BoundSource[
   const sessions = new Map<string, Map<string, WitnessRow>>();
   for (const edge of db.prepare('SELECT * FROM file_version_reads').all()) {
     const session = String(edge.session_id), event = String(edge.event_id), run = String(edge.reader_run), call = String(edge.call_id);
+    if (replacedSessions?.has(session)) continue;
     check((event === sourceEventId('tool-result', run, call) || event === sourceEventId('file-reconciliation', run, call))
       && /^[a-f0-9]{64}$/u.test(String(edge.result_hash)), 'file-read-evidence-gap');
     const entries = sessions.get(session) ?? new Map<string, WitnessRow>();
