@@ -201,7 +201,7 @@ test('case spellings of the same physical output share one current writer', { sk
   } finally { f.close(); }
 });
 
-for (const scenario of ['independent overwrite', 'unwitnessed readback', 'same-byte mapped overwrite', 'unsettled writer']) test(`after writer ledger redaction: ${scenario}`, { skip: process.platform !== 'win32' }, async t => {
+for (const scenario of ['independent overwrite', 'unwitnessed readback', 'interrupted readback', 'same-byte mapped overwrite', 'unsettled writer']) test(`after writer ledger redaction: ${scenario}`, { skip: process.platform !== 'win32' }, async t => {
   const sandbox = createSandbox(), root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-retained-file-')));
   t.after(() => { rmSync(sandbox.root, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); });
   const operate = (mode: string) => worker(sandbox.root, 'apps/cli/test/support/backup-file-worker.ts', root, 'approved', 'Current result', mode);
@@ -233,7 +233,7 @@ for (const scenario of ['independent overwrite', 'unwitnessed readback', 'same-b
       } finally { $map.Dispose() }`], { encoding: 'utf8', env: { ...process.env, EULER_TEST_OUTPUT: join(root, 'result.md') } });
     assert.equal(mapped.status, 0, mapped.stderr);
   }
-  const readback = scenario !== 'independent overwrite' && operate('read').readback;
+  const readback = scenario !== 'independent overwrite' && operate(scenario === 'interrupted readback' ? 'interrupted-read' : 'read').readback;
   const store = openMaintenanceStore(sandbox), coordinator = randomUUID();
   try {
     store.beginMaintenance(coordinator); assert.ok(store.acquireMaintenance(coordinator).acquired);

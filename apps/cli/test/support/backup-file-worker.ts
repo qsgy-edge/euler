@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { AgentRun, DEFAULT_BUDGET, fileIdentity, GuidanceSession, requireProject } from '@euler/core';
+import { AgentRun, DEFAULT_BUDGET, fileIdentity, GuidanceSession, requireProject, sourceEventId } from '@euler/core';
 import type { FileCapability } from '@euler/core';
 import { openSandbox, bindingOf, createSandboxSession } from '../../src/sandbox.ts';
 import { backupSandbox } from '../../src/backup.ts';
@@ -77,6 +77,25 @@ async function ordinaryFileRun() {
     }
     return decision === 'rejected' ? 'rejected' : 'approved';
   });
+  if (mode === 'interrupted-read') {
+    const call = { id: 'read-result', name: 'file.read', arguments: { path: fileName } };
+    const request = run.nextModel()!, attempt = run.startModel(request, request.payload);
+    assert.ok(run.maySend(attempt.attemptId, request.payload));
+    run.finishModel(attempt.attemptId, { text: '', stop: 'tools', calls: [call] });
+    const opened = await host.prepareFile!(call, files, run.signal);
+    try {
+      run.presentFile(call.id, opened.target); assert.ok(run.startTool(call.id));
+      const receipt = await opened.execute(), append = probe.archive.append.bind(probe.archive);
+      assert.equal(receipt.text, content);
+      probe.archive.append = (...args) => { append(...args); throw new Error('lost-result-ack'); };
+      try { assert.throws(() => run.finishFile(call.id, receipt), /lost-result-ack/); }
+      finally { probe.archive.append = append; }
+      const readback = probe.archive.lookup(sourceEventId('tool-result', run.runId, call.id));
+      assert.ok(readback); assert.ok(!run.status().tools[0]!.result);
+      console.log(JSON.stringify({ readback }));
+    } finally { opened.close(); }
+    return;
+  }
   const result = await pumpAgent(run,{ ...host, async prepareFile(call, capability, signal) {
     const file = await host.prepareFile!(call, capability, signal);
     if (mode !== 'unsettled-write') return file;

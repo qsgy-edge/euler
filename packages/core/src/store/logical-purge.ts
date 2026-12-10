@@ -693,12 +693,12 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
           const possible = readWriters(writers, beforeRead, lastEvent);
           if (!possible.length) continue;
           const writer = possible[0]!, proof = writer.writeProof;
-          const completed = endOf(writer);
+          const completed = writes.get(writer);
           const content = fileReceiptContent(receipt.text, receipt.byteLength);
-          // The retained card and result identify the reader. Only an already completed, unique
-          // write matching that physical target and the delivered bytes can establish its origin.
+          // A retained card identifies the reader; a surviving event address alone cannot
+          // replace the writer's completed ledger evidence or a reserved delivery witness.
           const verified = possible.length === 1 && proof !== undefined && copy.existingIdentity !== null
-            && completed !== undefined && completed < beforeRead
+            && completed !== undefined && completed.order < beforeRead && completed.text === content
             && writer.ownerId === source.binding.ownerId && writer.projectId === source.binding.projectId
             && relative(writer.path, copy.path) === '' && copy.existingIdentity.dev === receipt.identity.dev && copy.existingIdentity.ino === receipt.identity.ino
             && content !== undefined && proof.bytes === receipt.byteLength && proof.hash === sha256(content);
