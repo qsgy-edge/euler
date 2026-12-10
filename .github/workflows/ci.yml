@@ -1,12 +1,16 @@
 name: Shared checks
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  check:
+  tests:
     strategy:
       fail-fast: false
       matrix:
@@ -43,66 +47,192 @@ jobs:
           node --test --test-concurrency=1 apps/cli/test/file-cli.test.ts apps/cli/test/file-tools.test.ts apps/cli/test/guidance.test.ts 2>&1 | Tee-Object -FilePath artifacts/verification-windows-system-temp.log
           exit $LASTEXITCODE
       - name: Record synthetic observations
-        if: always()
+        if: ${{ !cancelled() }}
         run: npm run evidence
-      - name: Record scoped memory observations
-        if: always()
-        run: npm run evidence:memory
       - name: Record process and maintenance observations
-        if: always()
+        if: ${{ !cancelled() }}
         run: npm run evidence:maintenance
-      - name: Record persistence transaction and recovery observations
-        if: always()
-        run: npm run evidence:persistence
-      - name: Record controlled guidance observations
-        if: always()
-        run: npm run evidence:guidance
-      - name: Record source recovery observations
-        if: always()
-        run: npm run evidence:source-recovery
-      - name: Record owner memory fast lane observations
-        if: always()
-        run: npm run evidence:owner-memory
-      - name: Record capture verification and analysis handoff observations
-        if: always()
-        run: npm run evidence:capture
-      - name: Record memory promotion, comparison and feedback observations
-        if: always()
-        run: npm run evidence:memory-evolution
-      - name: Record owner correction and recovery observations
-        if: always()
-        run: npm run evidence:memory-correction
-      - name: Record forget suppression and independently approved restore observations
-        if: always()
-        run: npm run evidence:memory-forget
-      - name: Record batch rollback and recovery observations
-        if: always()
-        run: npm run evidence:memory-rollback
-      - name: Record context windows and controlled handoff observations
-        if: always()
-        run: npm run evidence:context
-      - name: Record stable Historian compartment observations
-        if: always()
-        run: npm run evidence:historian
+      - name: Stage shard diagnostics
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          SHARD_OS: ${{ matrix.os }}
+          SHARD_STATUS: ${{ job.status }}
+        run: >-
+          node scripts/ci-artifacts.ts stage --shard tests --os "$SHARD_OS"
+          --commit "$GITHUB_SHA" --status "$SHARD_STATUS" --artifacts artifacts
+          --out "$RUNNER_TEMP/ci-stage"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: stage-${{ matrix.os }}-tests
+          path: ${{ runner.temp }}/ci-stage
+          include-hidden-files: true
+          retention-days: 1
+          if-no-files-found: error
+
+  evidence-cleanup:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.18.0
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Use runner scratch storage for Windows fixtures
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
       - name: Record verified snapshot and recovery gap observations
-        if: always()
+        if: ${{ !cancelled() }}
         run: npm run evidence:backup
-      - name: Record logical purge and continuation observations
-        if: always()
-        run: npm run evidence:purge
       - name: Record source archive cleanup and crash continuation observations
-        if: always()
+        if: ${{ !cancelled() }}
         run: npm run evidence:source-cleanup
       - name: Record controlled cleanup, SQLite maintenance and non-resurrection observations
-        if: always()
+        if: ${{ !cancelled() }}
         run: npm run evidence:controlled-cleanup
-      - name: Record synthetic HTTP provider measurement observations
-        if: always()
-        run: npm run evidence:provider
+      - name: Stage shard diagnostics
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          SHARD_OS: ${{ matrix.os }}
+          SHARD_STATUS: ${{ job.status }}
+        run: >-
+          node scripts/ci-artifacts.ts stage --shard evidence-cleanup --os "$SHARD_OS"
+          --commit "$GITHUB_SHA" --status "$SHARD_STATUS" --artifacts artifacts
+          --out "$RUNNER_TEMP/ci-stage"
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: ${{ !cancelled() }}
+        with:
+          name: stage-${{ matrix.os }}-evidence-cleanup
+          path: ${{ runner.temp }}/ci-stage
+          include-hidden-files: true
+          retention-days: 1
+          if-no-files-found: error
+
+  evidence-core:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.18.0
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Use runner scratch storage for Windows fixtures
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+      - name: Record scoped memory observations
+        if: ${{ !cancelled() }}
+        run: npm run evidence:memory
+      - name: Record persistence transaction and recovery observations
+        if: ${{ !cancelled() }}
+        run: npm run evidence:persistence
+      - name: Record controlled guidance observations
+        if: ${{ !cancelled() }}
+        run: npm run evidence:guidance
+      - name: Record source recovery observations
+        if: ${{ !cancelled() }}
+        run: npm run evidence:source-recovery
+      - name: Record owner memory fast lane observations
+        if: ${{ !cancelled() }}
+        run: npm run evidence:owner-memory
+      - name: Record capture verification and analysis handoff observations
+        if: ${{ !cancelled() }}
+        run: npm run evidence:capture
+      - name: Record memory promotion, comparison and feedback observations
+        if: ${{ !cancelled() }}
+        run: npm run evidence:memory-evolution
+      - name: Record owner correction and recovery observations
+        if: ${{ !cancelled() }}
+        run: npm run evidence:memory-correction
+      - name: Record forget suppression and independently approved restore observations
+        if: ${{ !cancelled() }}
+        run: npm run evidence:memory-forget
+      - name: Record batch rollback and recovery observations
+        if: ${{ !cancelled() }}
+        run: npm run evidence:memory-rollback
+      - name: Record context windows and controlled handoff observations
+        if: ${{ !cancelled() }}
+        run: npm run evidence:context
+      - name: Record stable Historian compartment observations
+        if: ${{ !cancelled() }}
+        run: npm run evidence:historian
+      - name: Record logical purge and continuation observations
+        if: ${{ !cancelled() }}
+        run: npm run evidence:purge
+      - name: Record synthetic HTTP provider measurement observations
+        if: ${{ !cancelled() }}
+        run: npm run evidence:provider
+      - name: Stage shard diagnostics
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          SHARD_OS: ${{ matrix.os }}
+          SHARD_STATUS: ${{ job.status }}
+        run: >-
+          node scripts/ci-artifacts.ts stage --shard evidence-core --os "$SHARD_OS"
+          --commit "$GITHUB_SHA" --status "$SHARD_STATUS" --artifacts artifacts
+          --out "$RUNNER_TEMP/ci-stage"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: stage-${{ matrix.os }}-evidence-core
+          path: ${{ runner.temp }}/ci-stage
+          include-hidden-files: true
+          retention-days: 1
+          if-no-files-found: error
+
+  check:
+    needs: [tests, evidence-cleanup, evidence-core]
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.18.0
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: stage-${{ matrix.os }}-*
+          path: ${{ runner.temp }}/ci-download
+          merge-multiple: false
+      - name: Merge shard diagnostics
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          SHARD_OS: ${{ matrix.os }}
+        run: >-
+          node scripts/ci-artifacts.ts merge --os "$SHARD_OS" --commit "$GITHUB_SHA"
+          --shards tests,evidence-cleanup,evidence-core --input "$RUNNER_TEMP/ci-download"
+          --output artifacts --result "$RUNNER_TEMP/ci-result.json"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
         with:
           name: synthetic-${{ matrix.os }}
           path: artifacts/
           include-hidden-files: true
-          if-no-files-found: error
+          if-no-files-found: warn
+      - name: Verify shard receipts
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: node scripts/ci-artifacts.ts verify --result "$RUNNER_TEMP/ci-result.json"
