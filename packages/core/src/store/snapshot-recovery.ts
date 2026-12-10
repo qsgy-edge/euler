@@ -231,7 +231,7 @@ export function recoverySourceOwners(snapshot: DatabaseSync, current: BoundSourc
 
 export function freezeSourceReads(operationId: string, db: DatabaseSync, current: DatabaseSync, owner: BoundSource, bytes: Buffer): SourceReadCoverage {
   const { sessionId } = owner.binding;
-  const [header, ...rows] = bytes.toString('utf8').split('\n');
+  const [header, ...rows] = new TextDecoder('utf-8', { fatal: true }).decode(bytes).split('\n');
   const empty = { local: [], restricted: [], projectId: null };
   const identity = JSON.parse(header!);
   if (identity.schema !== 'cli-session@1' || !sameBinding(identity.binding, owner.binding)) return empty;

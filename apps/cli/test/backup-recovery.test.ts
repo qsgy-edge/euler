@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { runBackupCli } from './support/backup-cli.ts';
-import { readFileSync, rmSync } from 'node:fs';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
@@ -22,6 +22,20 @@ test(`${kind} snapshot selection does not close a healthy sandbox`, () => {
     const next = cli(sandbox.root,'run');
     assert.equal(next.status,0,JSON.stringify(next.events));
   } finally { rmSync(sandbox.root,{recursive:true,force:true}); }
+});
+
+test('backup and restore preserve a supported UTF-8 BOM on the archive header', t => {
+  const sandbox = createSandbox();
+  t.after(() => rmSync(sandbox.root, { recursive: true, force: true }));
+  const path = join(sandbox.root, 'session.jsonl');
+  const original = Buffer.concat([Buffer.from('\uFEFF'), readFileSync(path)]);
+  writeFileSync(path, original);
+  const backup = cli(sandbox.root, 'backup');
+  assert.equal(backup.status, 0, backup.stdout + backup.stderr);
+  const snapshot = backup.events.find(event => event.event === 'backup-result').snapshot;
+  const restored = cli(sandbox.root, 'restore-snapshot', '--snapshot', snapshot.id);
+  assert.equal(restored.status, 0, restored.stdout + restored.stderr);
+  assert.deepEqual(readFileSync(path), original);
 });
 
 test('invalid selection preserves a pending recovery and its admission block', () => {
