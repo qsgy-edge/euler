@@ -127,7 +127,7 @@ export function writeInterval(writer: ControlledFile, events: ReadonlyArray<Reco
 // Reserve the address and digest of this delivery before appending it. A reservation without
 // matching archive bytes is not a delivery. Missing or overlapping intervals prove no edge.
 export function reserveFileRead(db: DatabaseSync, sessionId: string, runId: string, eventId: string, resultHash: string,
-  admission: FileAdmission, admissionId: string, receipt: FileReceipt) {
+  admission: FileAdmission, admissionId: string, receipt: FileReceipt, controlledFiles: () => ControlledFile[]) {
   check(admission.target.identity && admission.target.identity.dev === receipt.identity.dev
     && admission.target.identity.ino === receipt.identity.ino, 'file-receipt-mismatch');
   if (typeof receipt.text !== 'string') return;
@@ -157,8 +157,21 @@ export function reserveFileRead(db: DatabaseSync, sessionId: string, runId: stri
     || w.root.identity.dev !== admission.root.identity.dev || w.root.identity.ino !== admission.root.identity.ino
     || relative(w.parent.path, admission.target.parent.path) !== '' || JSON.stringify(w.parent.identity) !== JSON.stringify(admission.target.parent.identity)
     || w.writeProof!.hash !== sha256(content) || w.writeProof!.bytes !== receipt.byteLength) return;
-  const live = db.prepare('SELECT redacted FROM request_runs WHERE run_id=?').get(w.runId);
-  if (live?.redacted !== 0) return;
+  const writerRun = db.prepare('SELECT redacted FROM request_runs WHERE run_id=?').get(w.runId);
+  if (!writerRun) return;
+  if (writerRun.redacted === 1) {
+    // Successful ordinary writes were ordered above. An unsettled write or a publication
+    // on the same resource is also a possible writer unless it predates this version.
+    for (const file of controlledFiles()) {
+      if (!file.started || file.state === 'no_effect') continue;
+      const sameTarget = file.identity ? file.identity.dev === receipt.identity.dev && file.identity.ino === receipt.identity.ino
+        : relative(file.path, admission.target.path) === '';
+      if (!sameTarget || candidates.some(v => v.runId === file.runId && v.callId === file.callId)) continue;
+      const endId = file.publicationReceipt?.completedEventId ?? file.writeProof?.completedEventId;
+      const end = endId && db.prepare('SELECT rowid AS ordinal FROM request_events WHERE event_id=?').get(endId)?.ordinal;
+      if (file.state !== 'recorded' || typeof end !== 'number' || end >= Number(current.start)) return;
+    }
+  }
   db.prepare('INSERT INTO file_version_reads VALUES (?,?,?,?,?,?,?)')
     .run(sessionId,eventId,runId,admission.callId,resultHash,w.runId,w.callId);
 }

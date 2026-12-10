@@ -201,11 +201,11 @@ test('case spellings of the same physical output share one current writer', { sk
   } finally { f.close(); }
 });
 
-for (const read of [false, true]) test(`retained success with an erased ledger does not prove ${read ? 'a live readback version' : 'an independent overwrite'}`, { skip: process.platform !== 'win32' }, async t => {
+for (const scenario of ['independent overwrite', 'unique readback', 'unsettled writer']) test(`after writer ledger redaction: ${scenario}`, { skip: process.platform !== 'win32' }, async t => {
   const sandbox = createSandbox(), root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-retained-file-')));
   t.after(() => { rmSync(sandbox.root, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); });
   const operate = (mode: string) => worker(sandbox.root, 'apps/cli/test/support/backup-file-worker.ts', root, 'approved', 'Current result', mode);
-  if (!read) operate('');
+  if (scenario === 'independent overwrite') operate('');
   const writer = operate('queued');
   const target = worker(sandbox.root, 'apps/cli/test/support/purge-worker.ts', 'project-output', 'qualified');
   const first = startCli(['purge', '--sandbox', sandbox.root, '--record', writer.queuedRecord]);
@@ -213,16 +213,29 @@ for (const read of [false, true]) test(`retained success with an erased ledger d
     const preview = await first.waitFor('purge-preview'); await sendCommand(first, String(preview.phrase), 'purge-result');
     assert.equal((await sendCommand(first, 'cleanup', 'purge-result')).status, 'controlled-complete');
   } finally { first.child.stdin.end(); await first.exit; }
-  const readback = read && operate('read').readback;
+  if (scenario === 'unsettled writer') {
+    operate('unsettled-write');
+    assert.throws(() => operate('later-read'), /request-recovery-required/);
+    const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'), { readOnly: true });
+    try {
+      assert.equal(db.prepare('SELECT count(*) AS n FROM file_version_reads').get()!.n, 0);
+    } finally { db.close(); }
+    return;
+  }
+  const readback = scenario === 'unique readback' && operate('read').readback;
   const store = openMaintenanceStore(sandbox), coordinator = randomUUID();
   try {
     store.beginMaintenance(coordinator); assert.ok(store.acquireMaintenance(coordinator).acquired);
     const carriers = readPurgeCarriers(sandbox, store, coordinator);
-    assert.throws(() => store.previewPurge(coordinator, target.recordId, carriers),
-      read ? /purge-file-read-ownership-unresolved/ : /purge-file-write-ownership-unresolved/);
-    assert.equal(store.purgeStatus(coordinator), null);
+    if (scenario === 'unique readback') {
+      const { manifest } = store.previewPurge(coordinator, target.recordId, carriers);
+      assert.equal(manifest.database.find(t => t.table === 'file_version_reads')?.count, 1);
+      assert.ok(manifest.carriers.some(c => c.entries.some(e => e.id === readback.eventId && e.hash === readback.hash)));
+    } else {
+      assert.throws(() => store.previewPurge(coordinator, target.recordId, carriers), /purge-file-write-ownership-unresolved/);
+      assert.equal(store.purgeStatus(coordinator), null);
+    }
     assert.equal(readFileSync(join(root, 'result.md'), 'utf8'), 'Current result');
-    if (readback) assert.ok(carriers.some(c => c.entries.some(e => e.source?.locator === readback.locator)));
   } finally { store.close(); }
 });
 

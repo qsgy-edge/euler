@@ -2701,7 +2701,8 @@ export class ProbeStore {
       const envelope = JSON.parse(bytes);
       check(reconciled ? bytes === JSON.stringify(receipt) : envelope.callId === callId && envelope.outcome === 'success'
         && envelope.modelResult === JSON.stringify(receipt), 'file-receipt-mismatch');
-      reserveFileRead(this.#db, this.#binding.sessionId, runId, eventId, sha256(bytes), declaration.event.admission, declaration.id, receipt);
+      reserveFileRead(this.#db, this.#binding.sessionId, runId, eventId, sha256(bytes), declaration.event.admission, declaration.id, receipt,
+        () => this.#controlledFiles());
     });
   }
 

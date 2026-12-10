@@ -70,13 +70,18 @@ async function ordinaryFileRun() {
   let count = 0;
   let snapshotId: string | undefined;
   let queued: ReturnType<typeof run.receive> | undefined;
-  const result = await pumpAgent(run,{ ...createFileToolHost(async () => {
+  const host = createFileToolHost(async () => {
     if (mode === 'snapshot-pending') {
       const saved = await backupSandbox(sandbox);
       assert.ok(saved.snapshot); snapshotId = saved.snapshot.id;
     }
     return decision === 'rejected' ? 'rejected' : 'approved';
-  }), async *stream(request,_signal,send) {
+  });
+  const result = await pumpAgent(run,{ ...host, async prepareFile(call, capability, signal) {
+    const file = await host.prepareFile!(call, capability, signal);
+    if (mode !== 'unsettled-write') return file;
+    return { ...file, async execute() { await file.execute(); throw new Error('lost-completion'); } };
+  }, async *stream(request,_signal,send) {
     send(request.payload);
     if (mode === 'queued' && count === 1) queued = run.receive(randomUUID(), 'Check a separate delivery later.', 'queue');
     const call = read ? { id: 'read-result', name: 'file.read', arguments: { path: 'result.md' } }
@@ -85,7 +90,7 @@ async function ordinaryFileRun() {
       ? { text: '',stop: 'tools',calls: [call] }
       : { text: 'Done',stop: 'end',calls: [] } };
   },async execute() { throw new Error('unexpected-non-file-tool'); } });
-  assert.equal(result.terminal,'completed');
+  assert.equal(result.terminal, mode === 'unsettled-write' ? 'blocked-unknown' : 'completed');
   if (decision === 'approved') assert.equal(readFileSync(join(root!,fileName),'utf8'),content);
   const queuedRecord = queued && probe.store.captureMemory(probe.activity, queued, 'A separate delivery is pending.',
     { type: 'fact', scope: { kind: 'session', id: probe.binding.sessionId, resolved: false }, appliesTo: [] }).record.recordId;
