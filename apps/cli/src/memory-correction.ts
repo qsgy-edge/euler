@@ -1,4 +1,5 @@
-import { AgentRun, MemoryCorrections, check, isLiveMemoryOperation, parseCorrectionCommand } from '@euler/core';
+import { AgentRun, MemoryCorrections, check, hasOpposingMemoryDirections, isLiveMemoryOperation, isUntypedRemember,
+  parseCorrectionCommand, parseOwnerStatement } from '@euler/core';
 import type { CorrectionInput, CorrectionReply, MemoryPresentation, ToolCall } from '@euler/core';
 import { configuredTransport, verifyTransportPrerequisites } from './model-transport.ts';
 import { pumpAgent } from './agent-pump.ts';
@@ -40,6 +41,7 @@ export class CorrectionHost {
     if (options.explicitOnly) return parseCorrectionCommand(text) ? this.core.receive(text, options.deferArchive) : null;
     if (text.trim() === 'stop') { this.#setupAbort.abort(); this.#run?.cancel(); return null; }
     return /^(inspect|correct|forget|restore|rollback|purge|commit|cancel|replay|model)(?: |$)/.test(text.trim()) || /^(把 |不要|别|是否|帮我判断|恢复被|撤销彻底|隐私清除|彻底清除|永久删除|do not |don't )/i.test(text)
+      || (hasOpposingMemoryDirections(text) && !parseOwnerStatement(text) && !isUntypedRemember(text) && !/^(?:ask|propose) /.test(text.trim()))
       ? this.core.receive(text) : null;
   }
 
@@ -117,6 +119,7 @@ export class CorrectionHost {
     }
     const delivered = await this.deliver();
     await emit('memory-result', { ...reply.result, ...(delivered ? {} : { status: 'error', reason: 'operation-presentation-recovery-required' }), canonical: reply.canonical,
+      ...(delivered && reply.result.reason === 'opposing-directions' ? { note: '请只保留一个方向后重述。' } : {}),
       ...('verification' in reply ? { verification: reply.verification } : {}) });
   }
 
