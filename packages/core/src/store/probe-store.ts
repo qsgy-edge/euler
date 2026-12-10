@@ -7778,7 +7778,7 @@ export class ProbeStore {
           && original.source.identity.dev === file.identity!.dev && original.source.identity.ino === file.identity!.ino), 'file-cleanup-evidence-gap');
         plan.controlledFiles = this.#recoveryPublications(files, snapshot, current);
         // Legacy evidence can restrict a proven read, never grant one by itself.
-        if (originalVersion < 38 && plan.sourceReads) limitLegacyReadCoverage(reads, plan.sourceReads);
+        if (originalVersion < 38 && plan.sourceReads) limitLegacyReadCoverage(reads, plan.sourceReads, originalVersion);
         if (plan.readSetDigest !== undefined) {
           // An installed takeover has already discarded the legacy plan's detailed ceiling.
           limitLegacyReadCoverage(reads, storedReads(this.#db, plan.operationId));

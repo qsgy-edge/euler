@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { createSandbox } from '../src/sandbox.ts';
+import { limitLegacyReadCoverage } from '../../../packages/core/src/store/snapshot-recovery.ts';
 
 function cli(root: string, command: string, ...args: string[]) {
   return runBackupCli(root, command, args);
@@ -22,6 +23,14 @@ test(`${kind} snapshot selection does not close a healthy sandbox`, () => {
     const next = cli(sandbox.root,'run');
     assert.equal(next.status,0,JSON.stringify(next.events));
   } finally { rmSync(sandbox.root,{recursive:true,force:true}); }
+});
+
+test('an early v34 list admits only listed, independently local entries and certifies no prefix', () => {
+  const classified = { session: { projectId: 'project', local: ['listed', 'unlisted'], restricted: ['grant-scoped'],
+    prefix: { bytes: 128, key: 'whole-archive' } } };
+  const legacy = { session: ['grant-scoped', 'not-classified', 'listed'] };
+  limitLegacyReadCoverage(classified, legacy, 34);
+  assert.deepEqual(classified.session, { projectId: 'project', local: ['listed'], restricted: [] });
 });
 
 test('backup and restore preserve a supported UTF-8 BOM on the archive header', t => {
