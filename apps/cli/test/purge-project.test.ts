@@ -34,7 +34,7 @@ function seed(writers: number, decision: string, sourceCopy: 'text' | 'qualified
     close: () => { store.close(); rmSync(sandbox.root, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); } };
 }
 
-for (const mode of ['file.read', 'BOM', 'later-catalog', 'later-activation']) test(`restoring a snapshot cannot silently omit a later file copy: ${mode}`, { skip: process.platform !== 'win32' }, async t => {
+for (const mode of ['file.read', 'BOM', 'external rewrite', 'external append', 'later-catalog', 'later-activation', 'later-catalog-edited', 'later-activation-edited']) test(`restoring a snapshot cannot silently omit a later file copy: ${mode}`, { skip: process.platform !== 'win32' }, async t => {
   const sandbox = createSandbox(), root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-restored-output-')));
   t.after(() => { rmSync(sandbox.root, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); });
   const fileWorker = 'apps/cli/test/support/backup-file-worker.ts';
@@ -47,17 +47,51 @@ for (const mode of ['file.read', 'BOM', 'later-catalog', 'later-activation']) te
   const saved = runBackupCli(sandbox.root, 'backup');
   assert.equal(saved.status, 0, saved.stderr);
   const snapshot = saved.events.find(e => e.event === 'backup-result')!.snapshot;
-  const { readback } = worker(sandbox.root, fileWorker, root, 'approved', content, skill ? mode : 'later-read', name);
+  let observed = content;
+  if (mode === 'external rewrite') observed = 'Different external report.';
+  if (mode === 'external append' || mode.endsWith('-edited')) observed += ' More.';
+  if (observed !== content) writeFileSync(join(root, name), observed);
+  const { readback } = worker(sandbox.root, fileWorker, root, 'approved', observed, skill ? mode.replace('-edited', '') : 'later-read', name);
   const restored = runBackupCli(sandbox.root, 'restore-snapshot', ['--snapshot', snapshot.id]);
   assert.equal(restored.status, 0, restored.stderr + restored.stdout);
   worker(sandbox.root, 'apps/cli/test/support/backup-worker.ts', 'discard-recovery', restored.events.find(e => e.event === 'snapshot-restored')!.receipt.operationId);
+  const current = observed === content ? content : 'Independent final write.';
+  if (observed !== content) worker(sandbox.root, fileWorker, root, 'approved', current, 'later-write', name);
   const purge = runBackupCli(sandbox.root, 'purge', ['--record', recordId]);
   const preview = purge.events.find(e => e.event === 'purge-preview');
-  assert.equal(preview, undefined);
+  assert.ok(!preview, 'an unresolved recovered read must block before approval');
   assert.equal(purge.events.find(e => e.event === 'purge-rejected')?.reason, 'purge-file-read-ownership-unresolved');
-  assert.equal(readFileSync(join(root, name), 'utf8'), content);
+  assert.equal(readFileSync(join(root, name), 'utf8'), current);
   const archive = join(sandbox.root, 'session-' + readback.binding.sessionId + '.jsonl');
   assert.ok(readFileSync(archive, 'utf8').includes(readback.eventId));
+});
+
+for (const restored of [false, true]) for (const order of ['read before overwrite', 'overwrite before read']) test(`different bytes do not order a file copy: ${order}, restore=${restored}`, { skip: process.platform !== 'win32' }, t => {
+  const sandbox = createSandbox(), root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-read-order-')));
+  t.after(() => { rmSync(sandbox.root, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); });
+  const operate = (content: string, mode: string) => worker(sandbox.root, 'apps/cli/test/support/backup-file-worker.ts', root, 'approved', content, mode);
+  const { target } = operate('AAA', 'remember-grant');
+  if (order === 'overwrite before read') operate('Independent version.', '');
+  writeFileSync(join(root, 'result.md'), 'BBB');
+  const { readback } = operate('BBB', 'later-read');
+  operate('CCC', '');
+  if (restored) {
+    const backup = runBackupCli(sandbox.root, 'backup'); assert.equal(backup.status, 0, backup.stdout + backup.stderr);
+    const saved = backup.events.find(e => e.event === 'backup-result')!.snapshot;
+    const restore = runBackupCli(sandbox.root, 'restore-snapshot', ['--snapshot', saved.id]);
+    assert.equal(restore.status, 0, restore.stdout + restore.stderr);
+    worker(sandbox.root, 'apps/cli/test/support/backup-worker.ts', 'discard-recovery', restore.events.find(e => e.event === 'snapshot-restored')!.receipt.operationId);
+  }
+  const purge = runBackupCli(sandbox.root, 'purge', ['--record', target]);
+  const preview = purge.events.find(e => e.event === 'purge-preview');
+  if (order === 'read before overwrite') {
+    assert.ok(!preview);
+    assert.equal(purge.events.find(e => e.event === 'purge-rejected')?.reason, 'purge-file-read-ownership-unresolved');
+  } else {
+    assert.ok(preview, JSON.stringify(purge.events.map(e => e.reason)));
+    assert.ok(!preview.manifest.carriers.some((c: { entries: { id: string }[] }) => c.entries.some(entry => entry.id === readback.eventId)));
+  }
+  assert.equal(readFileSync(join(root, 'result.md'), 'utf8'), 'CCC');
 });
 
 test('an interrupted guidance snapshot still blocks retiring the originating file version', { skip: process.platform !== 'win32' }, t => {

@@ -14,7 +14,7 @@ const [sandboxPath, root, decision = 'approved', content = 'EULER-T20 controlled
 const sandbox = openSandbox(sandboxPath!);
 const budget = { ...DEFAULT_BUDGET, contextLimit: 32000, maxTotalTokens: 128000, maxToolCalls: 8, maxModelAttempts: 3, toolTimeoutMs: 2000, wallClockMs: 30000 };
 const laterSkill = mode === 'later-catalog' || mode === 'later-activation' || mode === 'interrupted-activation';
-const laterSession = mode === 'later-read' || mode === 'remember-read-presentation' || laterSkill;
+const laterSession = mode === 'later-read' || mode === 'later-write' || mode === 'remember-read-presentation' || laterSkill;
 const binding = laterSession ? { ...bindingOf(sandbox), sessionId: randomUUID(), branchId: randomUUID() } : bindingOf(sandbox);
 if (laterSession) createSandboxSession(sandbox, binding);
 const probe = openProbe(sandbox, budget, undefined, binding);

@@ -7,7 +7,7 @@ import type { SourceAck } from '../contracts.ts';
 import { recoveryReadKey, readRecoveryCoverage } from './snapshot-recovery.ts';
 import type { BoundFile, BoundSource, MemoryRecord, SourceSearchHit, SourceUnitExcerpt } from './probe-store.ts';
 import type { ControlledFile, FilePresentation, FileReceipt } from '../context/file-contract.ts';
-import { checkFileReadDelivery, fileReceiptContent, fileVersion, writeInterval } from './file-provenance.ts';
+import { checkFileReadDelivery, fileVersion, writeInterval } from './file-provenance.ts';
 import type { InstructionSnapshot } from '../context/guidance-session.ts';
 import type { SnapshotCleanupManifest } from './snapshots.ts';
 import { parseAnalysisArtifact } from '../context/analysis-artifacts.ts';
@@ -536,7 +536,7 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
     for (const entry of page.entries) for (const { carrier, writers } of files) {
       if (typeof entry?.ref?.entryLocator !== 'string' || relative(entry.ref.entryLocator, carrier.file.path) !== '') continue;
       const inWindow = readWriters(writers, toolStarts.get(JSON.stringify([runId, callId])) ?? opened.get(runId) ?? 0, latest);
-      const possible = inWindow.filter(w => w.ownerId === entry.ref.ownerId && w.writeProof?.hash === entry.ref.hash
+      const possible = inWindow.filter(w => w.ownerId === entry.ref.ownerId
         && (prepared.has(writerKey(w)) || !livePreparations.has(writerKey(w))));
       if (possible.length) reads.push({ writers: possible, source: ack, runId });
     }
@@ -1527,16 +1527,12 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
   }
   const writes = db.prepare('SELECT rowid AS _rowid,* FROM controlled_file_writes').all();
   const { writtenCalls, fileGrantRuns, locators } = ownership();
-  const affectedFileVersions = new Set<string>(), affectedIdentities = new Set<string>();
-  const affectedPaths = new Map<string, ControlledFile[]>();
+  const affectedIdentities = new Set<string>(), affectedWriters: ControlledFile[] = [];
   for (const { row, writer } of versions) {
     if (!targetWriter(writer, writtenCalls, fileGrantRuns, locators)) continue;
     (selected.get('file_versions') ?? selected.set('file_versions', []).get('file_versions')!).push(row);
-    const proof = writer.writeProof!;
     affectedIdentities.add(JSON.stringify([writer.identity!.dev, writer.identity!.ino]));
-    affectedFileVersions.add(JSON.stringify([writer.identity!.dev, writer.identity!.ino, proof.bytes, proof.hash]));
-    const paths = affectedPaths.get(proof.hash) ?? [];
-    paths.push(writer); affectedPaths.set(proof.hash, paths);
+    affectedWriters.push(writer);
   }
   for (const edge of edges) {
     const source = delivery(edge);
@@ -1558,9 +1554,9 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     check(!rowValues.get(row)!.some(value => qualifiedSources.has(value) && removedSources.has(value)
       && !((table === 'request_events' || table === 'request_attempts') && row.attempt_id === value && sessionAttempts.get(value)?.run_id === row.run_id)),
     'purge-unqualified-source-reference');
-  // Restore can retain a source archive without its producing request ledger. Physical
-  // identity and bytes identify a possible copy, not authority to delete that entry.
-  if (affectedFileVersions.size) {
+  // A retained archive with no producing ledger has no proven read interval. A later
+  // overwrite, or a different digest (including after an append), cannot exclude it.
+  if (affectedIdentities.size) {
     const recovered = new Set(db.prepare("SELECT owner_id FROM store_recovered_owners WHERE kind='session'").all().map(r => r.owner_id));
     for (const carrier of carriers) if (carrier.role === 'source') for (const entry of carrier.entries) {
       const source = entry.source;
@@ -1572,7 +1568,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
         for (const block of snapshot.guidance) {
           if (typeof block?.version !== 'string' || typeof block.text !== 'string') continue;
           const [dev, ino] = block.version.split(':');
-          check(!affectedFileVersions.has(JSON.stringify([dev, ino, block.byteLength, block.hash])), 'purge-file-read-ownership-unresolved');
+          check(!affectedIdentities.has(JSON.stringify([dev, ino])), 'purge-file-read-ownership-unresolved');
         }
         continue;
       }
@@ -1586,14 +1582,11 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
       if (receipt?.status === 'available' && Array.isArray(receipt.entries)) for (const item of receipt.entries) {
         const ref = item?.ref;
         if (typeof ref?.entryLocator !== 'string') continue;
-        check(!affectedPaths.get(ref.hash)?.some(w => ref.ownerId === w.ownerId && relative(ref.entryLocator, w.path) === ''),
+        check(!affectedWriters.some(w => ref.ownerId === w.ownerId && relative(ref.entryLocator, w.path) === ''),
           'purge-file-read-ownership-unresolved');
       }
-      if (typeof receipt?.text !== 'string' || !affectedIdentities.has(JSON.stringify([receipt.identity?.dev, receipt.identity?.ino]))) continue;
-      const content = fileReceiptContent(receipt.text, receipt.byteLength);
-      check(content !== undefined, 'purge-file-read-ownership-unresolved');
-      const version = JSON.stringify([receipt.identity.dev, receipt.identity.ino, receipt.byteLength, sha256(content)]);
-      check(!affectedFileVersions.has(version), 'purge-file-read-ownership-unresolved');
+      if (typeof receipt?.text === 'string')
+        check(!affectedIdentities.has(JSON.stringify([receipt.identity?.dev, receipt.identity?.ino])), 'purge-file-read-ownership-unresolved');
     }
   }
   for (const carrier of carriers) if (carrier.role === 'project-output') {
