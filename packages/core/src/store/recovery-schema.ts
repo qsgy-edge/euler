@@ -39,7 +39,8 @@ CREATE TRIGGER immutable_store_recovery_owner_seals_delete BEFORE DELETE ON stor
 WHEN euler_purge_writer()!=1 BEGIN SELECT RAISE(ABORT,'append-only'); END;`;
 const ownerIssues = `CREATE TABLE store_owner_issues (
   kind TEXT NOT NULL CHECK(kind IN ('job','maintenance','migration')), owner_id TEXT NOT NULL,
-  operation_id TEXT NOT NULL REFERENCES store_recovery_events(operation_id), digest TEXT NOT NULL CHECK(length(digest)=64),
+  operation_id TEXT NOT NULL REFERENCES store_recovery_events(operation_id),
+  purpose TEXT NOT NULL CHECK(purpose='worker' OR (purpose='coordinator' AND kind='maintenance')), digest TEXT NOT NULL CHECK(length(digest)=64),
   PRIMARY KEY(kind,owner_id)
 ) STRICT;
 CREATE TRIGGER owned_store_owner_issues_insert BEFORE INSERT ON store_owner_issues

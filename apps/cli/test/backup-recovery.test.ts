@@ -111,6 +111,8 @@ test('restoring a verified snapshot preserves the damaged original and blocks ev
     const status = cli(sandbox.root, 'request-status', '--request', oldRun).events.find(event => event.event === 'request-status');
     assert.deepEqual(status.recovery, receipt.receipt);
     assert.match(status.warning, /snapshot/);
+    const sealed = cli(sandbox.root, 'request-seal', '--request', oldRun);
+    assert.equal(sealed.status, 0, sealed.stdout + sealed.stderr);
     const old = cli(sandbox.root, 'request-resume', '--request', oldRun, '--accept-duplicate-risk');
     assert.equal(old.status, 1);
     assert.equal(old.events.find(event => event.event === 'error').reason, 'recovered-stream-blocked');

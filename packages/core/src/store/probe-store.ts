@@ -20,7 +20,7 @@ import { checkSqliteSnapshot, deleteSnapshot, inspectSnapshotFiles, removeSnapsh
 import type { SnapshotFile, StoreSnapshot, SnapshotCleanupManifest } from './snapshots.ts';
 import { auditFileEvidence, fileProvenanceDDL, fileVersion, physicalVersions } from './file-provenance.ts';
 import { checkStoreSchema, convertRecoveryStage, recoveryReadDDL } from './recovery-schema.ts';
-import { copyRecoveryHistory, ownerIssueDigest, ownerRecoveryReceipt, sealRecoveryOwner, storedReads, limitLegacyReadCoverage, recoveryReadDigest, writeRecoveryReads, frozenRecoveryOwners, freezeSourceReads, recoverySourceOwners, recoveryAllowsRead, recoveryFileNames, recoveryReadProject, recoveryReceipts, readRecoveryPlanMetadata, restoreFile } from './snapshot-recovery.ts';
+import { copyRecoveryHistory, ownerIssueDigest, recoveryOwnerKey, ownerRecoveryReceipt, sealRecoveryOwner, storedReads, limitLegacyReadCoverage, recoveryReadDigest, writeRecoveryReads, frozenRecoveryOwners, freezeSourceReads, recoverySourceOwners, recoveryAllowsRead, recoveryFileNames, recoveryReadProject, recoveryReceipts, readRecoveryPlanMetadata, restoreFile } from './snapshot-recovery.ts';
 import type { SnapshotRecoveryPlan, SnapshotRecoveryPreparation, SnapshotRecoveryReceipt } from './snapshot-recovery.ts';
 import type { ControlledFile, FileReceipt } from '../context/file-contract.ts';
 import { API_VERSION, check, localProjects, localScope, requireProject, sameBinding, sha256, sourceEventId, uuid, validateBudget } from '../contracts.ts';
@@ -276,6 +276,13 @@ interface Fence {
   coordinator_stream: string | null;
   coordinator_activity: string | null;
 }
+
+// Shared pre-LIMIT filter for pending work. A damaged candidate cannot starve an unrelated job.
+const runnableCaptureJob = `NOT EXISTS(SELECT 1 FROM store_recovered_owners WHERE kind='job' AND owner_id=j.job_id)
+  AND NOT EXISTS(SELECT 1 FROM store_recovery_owner_seals WHERE owner_key=euler_job_key(j.job_id))
+  AND (NOT EXISTS(SELECT 1 FROM store_recovery_events) OR EXISTS(SELECT 1 FROM store_owner_issues i WHERE i.kind='job'
+    AND i.owner_id=j.job_id AND i.operation_id=(SELECT operation_id FROM store_recovery_events ORDER BY rowid DESC LIMIT 1)
+    AND i.purpose='worker' AND i.digest=euler_job_issue_digest(j.job_id,i.operation_id)))`;
 
 const DDL = `
 CREATE TABLE schema_meta (
@@ -1716,7 +1723,8 @@ export class ProbeStore {
 
   #registerSqlFunctions(): void {
     this.#db.function('euler_store_writer', () => this.#depth > 0 ? 1 : 0);
-    this.#db.function('euler_job_runnable', id => ownerRecoveryReceipt(this.#db, 'job', String(id)) ? 0 : 1);
+    this.#db.function('euler_job_key', { deterministic: true }, id => recoveryOwnerKey('job', String(id)));
+    this.#db.function('euler_job_issue_digest', { deterministic: true }, (id, op) => ownerIssueDigest('job', String(id), String(op), 'worker'));
     this.#db.function('euler_purge_writer', () => this.#depth > 0 && this.#purging ? 1 : 0);
     this.#db.function('euler_memory_text_matches', { deterministic: true }, (text, hash, indexed) =>
       typeof text === 'string' && sha256(text) === hash && indexedMemoryText(text) === indexed ? 1 : 0);
@@ -1758,11 +1766,11 @@ export class ProbeStore {
     return row as unknown as Fence;
   }
 
-  #issueOwner(kind: Exclude<ExecutionOwner['kind'], 'session'>): string {
+  #issueOwner(kind: Exclude<ExecutionOwner['kind'], 'session'>, purpose: 'worker' | 'coordinator' = 'worker'): string {
     const id = randomUUID();
     const latest = this.#db.prepare('SELECT operation_id FROM store_recovery_events ORDER BY rowid DESC LIMIT 1').get();
-    if (latest) this.#db.prepare('INSERT INTO store_owner_issues VALUES (?,?,?,?)')
-      .run(kind, id, latest.operation_id!, ownerIssueDigest(kind, id, String(latest.operation_id)));
+    if (latest) this.#db.prepare('INSERT INTO store_owner_issues VALUES (?,?,?,?,?)')
+      .run(kind, id, latest.operation_id!, purpose, ownerIssueDigest(kind, id, String(latest.operation_id), purpose));
     return id;
   }
 
@@ -2205,8 +2213,11 @@ export class ProbeStore {
 
   sealRequestRun(activity: Activity, runId: string): RequestRun {
     return this.withActivity(activity, () => {
-      this.#assertStreamNotRecovered(activity.streamId);
       const run = this.#requestRun(activity, runId);
+      // Explicit sealing may close an intact recovered ledger; it never settles an attempt.
+      const stream = this.#readStream(run.streamId);
+      check(run.ownerKind === stream.ownerKind && run.ownerId === stream.ownerId, 'stream-owner-evidence-gap');
+      ownerRecoveryReceipt(this.#db, stream.ownerKind, stream.ownerId);
       if (run.state === 'sealed') return run;
       this.#db.prepare("UPDATE request_runs SET state='sealed' WHERE run_id=?").run(runId);
       this.#requestEvent(runId, 'run-sealed', null, JSON.stringify({ schema: 'run-sealed@1', runId,
@@ -3445,7 +3456,7 @@ export class ProbeStore {
         LEFT JOIN capture_scope_resolutions r ON r.job_id=j.job_id
         WHERE j.source_owner=? AND j.consumer='memory' AND j.task_id IS ? AND a.ordinal<=?
           AND coalesce(w.lease_until,0)<=?
-          AND euler_job_runnable(j.job_id)
+          AND ${runnableCaptureJob}
           AND ((r.job_id IS NOT NULL AND w.reason='host-info-unavailable' AND ?=1)
             OR (r.job_id IS NULL AND (w.stage IS NULL OR w.stage IN ('pending','blocked'))
               AND (w.reason IS NULL OR w.reason IN ('scope-unresolved','memory-type-required','capture-route-unavailable','host-info-unavailable'))))
@@ -3521,7 +3532,7 @@ export class ProbeStore {
         LEFT JOIN capture_work w ON w.job_id=j.job_id
         WHERE s.owner_id=? AND (coalesce((SELECT project_id FROM capture_scope_resolutions sr WHERE sr.job_id=j.job_id),json_extract(j.payload,'$.source.binding.projectId')) IS ?
           OR (j.source_owner=? AND json_extract(j.payload,'$.source.binding.projectId') IS NULL)) AND j.consumer=? AND (?=0 OR ((j.status='pending' OR EXISTS(SELECT 1 FROM capture_scope_resolutions sr WHERE sr.job_id=j.job_id)) AND (w.stage IS NULL OR w.stage IN ('pending','proposing','verifying','comparing'))
-          AND euler_job_runnable(j.job_id)))
+          AND ${runnableCaptureJob}))
           AND (json_extract(j.payload,'$.scope.kind') IS NOT 'session' OR j.source_owner=?
             OR EXISTS(SELECT 1 FROM capture_scope_resolutions sr WHERE sr.job_id=j.job_id))
           AND (j.consumer='memory' OR j.source_owner=?)
@@ -8546,7 +8557,7 @@ export class ProbeStore {
         // The caller's coordinator token owns the fence, not a post-restore execution identity.
         const issued = this.#db.prepare('PRAGMA user_version').get()!.user_version === 39
           && this.#db.prepare('SELECT 1 FROM store_recovery_events LIMIT 1').get();
-        const ownerId = issued ? this.#issueOwner('maintenance') : coordinator;
+        const ownerId = issued ? this.#issueOwner('maintenance', 'coordinator') : coordinator;
         streamId = this.#ensureStream('maintenance', ownerId, coordinator).streamId;
       }
       this.#readStream(streamId);

@@ -151,8 +151,8 @@ export function sealRecoveryOwner(db: DatabaseSync, kind: string, id: string, op
   if (result.changes) db.prepare('INSERT INTO store_recovery_owner_seals VALUES (?,?)').run(recoveryOwnerKey(kind, id), operationId);
 }
 
-export function ownerIssueDigest(kind: string, id: string, operationId: string) {
-  return sha256(JSON.stringify([kind, id, operationId]));
+export function ownerIssueDigest(kind: string, id: string, operationId: string, purpose: string) {
+  return sha256(JSON.stringify([kind, id, operationId, purpose]));
 }
 
 export function ownerRecoveryReceipt(db: DatabaseSync, kind: string, id: string) {
@@ -166,8 +166,9 @@ export function ownerRecoveryReceipt(db: DatabaseSync, kind: string, id: string)
       const session = db.prepare('SELECT registered_after_recovery FROM sessions WHERE session_id=?').get(id);
       check(session?.registered_after_recovery === latest.operation_id, 'snapshot-recovery-evidence-gap');
     } else {
-      const issue = db.prepare('SELECT operation_id,digest FROM store_owner_issues WHERE kind=? AND owner_id=?').get(kind, id);
-      check(issue && issue.operation_id === latest.operation_id && issue.digest === ownerIssueDigest(kind, id, String(latest.operation_id)), 'snapshot-recovery-evidence-gap');
+      const issue = db.prepare('SELECT operation_id,purpose,digest FROM store_owner_issues WHERE kind=? AND owner_id=?').get(kind, id);
+      check(issue && issue.purpose === 'worker' && issue.operation_id === latest.operation_id
+        && issue.digest === ownerIssueDigest(kind, id, String(latest.operation_id), 'worker'), 'snapshot-recovery-evidence-gap');
     }
     return undefined;
   }
@@ -236,9 +237,21 @@ export function recoveryReceipts(db: DatabaseSync): Map<string, SnapshotRecovery
     result.set(key, receipts.get(operationId)!);
   }
   if (version >= 39) {
+    const issued = new Set<string>();
     for (const issue of db.prepare('SELECT * FROM store_owner_issues').all()) {
-      check(issue.operation_id === latest && issue.digest === ownerIssueDigest(String(issue.kind), String(issue.owner_id), String(latest))
-        && !expected.has(`${issue.kind}/${issue.owner_id}`), 'snapshot-recovery-evidence-gap');
+      const key = `${issue.kind}/${issue.owner_id}`;
+      check(issue.operation_id === latest && issue.digest === ownerIssueDigest(String(issue.kind), String(issue.owner_id), String(latest), String(issue.purpose))
+        && !expected.has(key), 'snapshot-recovery-evidence-gap');
+      issued.add(key);
+    }
+    if (latest) {
+      for (const row of db.prepare(`SELECT owner_kind AS kind,owner_id FROM execution_streams WHERE redacted=0 AND owner_kind!='session'
+        UNION SELECT 'job',job_id FROM capture_jobs`).all()) {
+        const key = `${row.kind}/${row.owner_id}`;
+        check(result.has(key) || issued.has(key), 'snapshot-recovery-evidence-gap');
+      }
+      for (const row of db.prepare('SELECT session_id,registered_after_recovery FROM sessions').all())
+        check(result.has('session/' + row.session_id) || row.registered_after_recovery === latest, 'snapshot-recovery-evidence-gap');
     }
   }
   if (version >= 38) {
