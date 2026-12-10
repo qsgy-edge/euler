@@ -61,11 +61,11 @@ export function recoveryReadDigest(reads?: RecoverySourceReads) {
 
 // Older prepared operations may have classified less of the archive. Intersect
 // with their ceiling only after independently classifying the frozen bytes.
-export function limitLegacyReadCoverage(reads: RecoverySourceReads, ceiling: RecoverySourceReads, preparedVersion?: number) {
+export function limitLegacyReadCoverage(reads: RecoverySourceReads, ceiling: RecoverySourceReads, originalStoreSchemaVersion?: number) {
   const limits = normalizedReads(ceiling);
   for (const [id, entry] of Object.entries(normalizedReads(reads))) {
     const listed = ceiling[id];
-    if (preparedVersion === 34 && Array.isArray(listed)) {
+    if (originalStoreSchemaVersion === 34 && Array.isArray(listed)) {
       // The old list supplies membership only. Scope and binding come from the frozen archive.
       const keys = new Set(listed), local = entry.local.filter(key => keys.has(key));
       reads[id] = { local, restricted: [], projectId: local.length ? entry.projectId : null };
