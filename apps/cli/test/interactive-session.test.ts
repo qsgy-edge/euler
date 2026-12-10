@@ -12,6 +12,8 @@ import { openSandbox } from '../src/sandbox.ts';
 import { openProbe } from '../src/probe.ts';
 import { startCli, sendCommand } from '../src/process-driver.ts';
 
+const prerequisiteFixture = new URL('./support/capture-prerequisite-fixture.mjs', import.meta.url).href;
+
 function temporary(t: TestContext, prefix: string) {
   const path = realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
   t.after(() => rmSync(path, { recursive: true, force: true }));
@@ -82,6 +84,9 @@ test('configured ordinary stdin reaches the durable archive and HTTP route uncha
   try {
     const ready = await cli.waitFor('session-ready');
     assert.ok(ready.route, JSON.stringify(cli.observations));
+    const prerequisite = await cli.waitFor('session-prerequisites');
+    assert.equal(prerequisite.passed, true);
+    assert.ok((prerequisite.command as string[]).includes('apps/cli/test/model-transport.test.ts'));
     const result = await sendCommand(cli, first, 'session-result');
     assert.equal(result.terminal, 'completed', JSON.stringify(cli.observations));
     assert.equal(result.text, 'Synthetic answer 1');
@@ -189,7 +194,8 @@ test('configured model and approved native files share one bound session with gu
     authNamespace: 'synthetic-test', credentialEnv: 'EULER_SESSION_TEST_KEY', contextWindow: 32000, maxTokens: 1024,
     authorization: 'synthetic-test-only', budget: AGENT_BUDGET }));
   const cli = startCli(['session', '--sandbox', session.root, '--transport-config', config], 150000, undefined,
-    { ...process.env, EULER_SESSION_TEST_KEY: 'synthetic-session-test-key' });
+    { ...process.env, EULER_SESSION_TEST_KEY: 'synthetic-session-test-key',
+      T13_PREREQUISITE_FIXTURE: 'accept', T13_PREREQUISITE_TARGETS: 'session', NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${prerequisiteFixture}` });
   try {
     const ready = await cli.waitFor('session-ready');
     assert.equal(ready.files, 'windows-handles');
@@ -237,7 +243,8 @@ test('configured capture and Historian drain through the ordinary session and pr
     authNamespace: 'synthetic-test', credentialEnv: 'EULER_SESSION_TEST_KEY', contextWindow: 32000, maxTokens: 1024,
     authorization: 'synthetic-test-only', captureCapability: 'standard', budget: AGENT_BUDGET }));
   const cli = startCli(['session', '--sandbox', session.root, '--transport-config', config, '--capture-config', config, '--historian-config', config],
-    150000, undefined, { ...process.env, EULER_SESSION_TEST_KEY: 'synthetic-session-test-key' });
+    150000, undefined, { ...process.env, EULER_SESSION_TEST_KEY: 'synthetic-session-test-key',
+      T13_PREREQUISITE_FIXTURE: 'accept', T13_PREREQUISITE_TARGETS: 'session,capture', NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${prerequisiteFixture}` });
   try {
     await cli.waitFor('session-ready');
     await sendCommand(cli, '/bind ' + JSON.stringify({ projectId: randomUUID(), root: null }), 'session-bound');
@@ -250,6 +257,16 @@ test('configured capture and Historian drain through the ordinary session and pr
     assert.ok(drained, JSON.stringify(cli.observations.slice(-4)));
     assert.ok((drained.historian as { stage: string }[]).some(job => job.stage === 'complete'), JSON.stringify(cli.observations));
     assert.ok((drained.capture as { stage: string }[]).some(job => job.stage === 'complete'));
+    for (const target of ['session', 'capture']) {
+      const prerequisite = cli.observations.find(event => event.event === target + '-prerequisites');
+      assert.equal(prerequisite?.passed, true);
+      assert.match((prerequisite.command as string[]).join(' '), new RegExp(target + '-prerequisite-fixture'));
+    }
+    const historian = cli.observations.find(event => event.event === 'historian-prerequisites');
+    assert.equal(historian?.passed, true);
+    const command = historian.command as string[];
+    assert.ok(command.includes('apps/cli/test/capture.test.ts'));
+    assert.ok(command.includes('apps/cli/test/historian.test.ts'));
     assert.equal(bodies.length, 3);
     const probe = openProbe(openSandbox(session.root), AGENT_BUDGET, undefined, undefined, undefined, true);
     try {
@@ -284,12 +301,14 @@ test('configured capture resumes queued owner input at startup and after the nex
   writeFileSync(config, JSON.stringify({ provider: 'fixture', model: 'owner-capture', baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`,
     authNamespace: 'synthetic-test', credentialEnv: 'EULER_SESSION_TEST_KEY', contextWindow: 32000, maxTokens: 1024,
     authorization: 'synthetic-test-only', captureCapability: 'standard', budget: AGENT_BUDGET }));
-  const cli = startCli(['session', '--sandbox', session.root, '--capture-config', config], 150000, undefined,
-    { ...process.env, EULER_SESSION_TEST_KEY: 'synthetic-session-test-key' });
+  const captureEnv = { ...process.env, EULER_SESSION_TEST_KEY: 'synthetic-session-test-key',
+    T13_PREREQUISITE_FIXTURE: 'accept', T13_PREREQUISITE_TARGETS: 'capture', NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${prerequisiteFixture}` };
+  const cli = startCli(['session', '--sandbox', session.root, '--capture-config', config], 150000, undefined, captureEnv);
   try {
     await cli.waitFor('session-ready');
     const started = await Promise.race([cli.waitFor('capture-prerequisites-started'), new Promise<null>(resolve => { const timer = setTimeout(() => resolve(null), 5000); timer.unref(); })]);
     assert.ok(started, 'startup did not schedule the pending owner job');
+    assert.match((started.command as string[]).join(' '), /capture-prerequisite-fixture/);
     const first = await cli.waitFor('capture-queue');
     assert.ok((first.jobs as { stage: string }[]).some(job => job.stage === 'complete'), JSON.stringify(first));
     assert.equal(bodies.length, 1);
@@ -299,8 +318,7 @@ test('configured capture resumes queued owner input at startup and after the nex
     assert.ok((second.jobs as { stage: string }[]).some(job => job.stage === 'complete'), JSON.stringify(second));
     assert.equal(bodies.length, 2);
     const buffered = await createSession(t);
-    const cancelled = startCli(['session', '--sandbox', buffered.root, '--capture-config', config], 150000, undefined,
-      { ...process.env, EULER_SESSION_TEST_KEY: 'synthetic-session-test-key' });
+    const cancelled = startCli(['session', '--sandbox', buffered.root, '--capture-config', config], 150000, undefined, captureEnv);
     try {
       await cancelled.waitFor('session-ready');
       cancelled.child.stdin.write('/bind ' + JSON.stringify({ projectId: randomUUID(), root: null }) + '\n记住：T54 cancelled owner job.\n/cancel\n/drain\n');

@@ -57,10 +57,12 @@ async function fixture(t: TestContext, respond: (response: ServerResponse, ordin
     baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`,
     authNamespace: 'synthetic-test', credentialEnv: 'EULER_RECOVERY_TEST_KEY', contextWindow: 32000, maxTokens: 1024,
     authorization: 'synthetic-test-only', budget }));
+  const prerequisiteFixture = new URL('./support/capture-prerequisite-fixture.mjs', import.meta.url).href;
   async function launch(environment: NodeJS.ProcessEnv = {}) {
-    // Match interactive-session.test.ts: configured startup runs the real prerequisite suite.
     const cli = startCli(['session', '--sandbox', root, '--transport-config', config], 150000, undefined,
-      { ...process.env, EULER_RECOVERY_TEST_KEY: 'synthetic-recovery-key', ...environment });
+      { ...process.env, EULER_RECOVERY_TEST_KEY: 'synthetic-recovery-key', ...environment,
+        T13_PREREQUISITE_FIXTURE: 'accept', T13_PREREQUISITE_TARGETS: 'session',
+        NODE_OPTIONS: `${environment.NODE_OPTIONS ?? process.env.NODE_OPTIONS ?? ''} --import=${prerequisiteFixture}` });
     clients.push(cli);
     const ready = await cli.waitFor('session-ready');
     assert.deepEqual(ready.binding, created!.binding);

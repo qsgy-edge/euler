@@ -184,7 +184,8 @@ test('ordinary CLI delivers single-Han memory and published sources within the c
       authNamespace: 'synthetic', credentialEnv: 'EULER_LITERAL_TEST_KEY', contextWindow: 32000, maxTokens: 1024,
       authorization: 'synthetic-test-only', budget: AGENT_BUDGET }));
     cli = startCli(['session', '--sandbox', sandbox.root, '--transport-config', path], 150000, undefined,
-      { ...process.env, EULER_LITERAL_TEST_KEY: 'synthetic-literal-header' });
+      { ...process.env, EULER_LITERAL_TEST_KEY: 'synthetic-literal-header',
+        T13_PREREQUISITE_FIXTURE: 'accept', T13_PREREQUISITE_TARGETS: 'session', NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${new URL('./support/capture-prerequisite-fixture.mjs', import.meta.url).href}` });
     await cli.waitFor('session-ready');
     await sendCommand(cli, '/task Check the authorized riverbank label', 'session-task');
     const grant = await sendCommand(cli, '/grant ' + JSON.stringify({ projectIds: [allowed, lagging], targets: {}, maxResults: 32, maxBytes: 131072 }), 'session-grant');

@@ -83,6 +83,8 @@ for (const gate of ['full', 'skip-expand', 'reject'] as const) test(`context CLI
   const cli = startCli(['context', '--scenario', 'real', '--sandbox', sandbox.root, '--transport-config', config], 150000, undefined,
     { ...process.env, EULER_CONTEXT_TEST_KEY: 'synthetic-context-key', ...(gate === 'reject' ? {
       T13_PREREQUISITE_FIXTURE: 'reject', NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${prerequisiteFixture}`,
+    } : gate === 'skip-expand' ? {
+      T13_PREREQUISITE_FIXTURE: 'accept', T13_PREREQUISITE_TARGETS: 'context', NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${prerequisiteFixture}`,
     } : {}) });
   try {
     const prerequisite = await cli.waitFor('context-prerequisites');
@@ -97,13 +99,14 @@ for (const gate of ['full', 'skip-expand', 'reject'] as const) test(`context CLI
       assert.equal((await cli.exit).code, 1);
       assert.equal(bodies.length, 0); return;
     }
-    assert.ok((prerequisite.command as string[]).includes('apps/cli/test/context-window.test.ts'));
     if (gate === 'skip-expand') {
+      assert.match((prerequisite.command as string[]).join(' '), /context-prerequisite-fixture/);
       assert.equal((await cli.exit).code, 1); assert.ifError(serverError);
       assert.match(cli.stderr() + JSON.stringify(cli.observations), /context-project-evidence-gap/);
       assert.equal(originBodies.length, 9); assert.equal(targetBodies.length, 0);
       assert.ok(!cli.observations.some(event => event.event === 'context-result')); return;
     }
+    assert.ok((prerequisite.command as string[]).includes('apps/cli/test/context-window.test.ts'));
     const result = await cli.waitFor('context-result');
     assert.equal((await cli.exit).code, 0, cli.stderr());
     assert.ifError(serverError);

@@ -46,7 +46,9 @@ test('ordinary CLI continues an unbound raw owner agreement and stays live with 
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const start = (args: string[]) => {
     const cli = startCli(['session', '--sandbox', sandbox.root, ...args], 150000, undefined,
-      { ...process.env, EULER_SCOPE_TEST_KEY: 'synthetic-scope-only' });
+      { ...process.env, EULER_SCOPE_TEST_KEY: 'synthetic-scope-only', ...(args.length ? {
+        T13_PREREQUISITE_FIXTURE: 'accept', T13_PREREQUISITE_TARGETS: 'session,capture', NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${new URL('./support/capture-prerequisite-fixture.mjs', import.meta.url).href}`,
+      } : {}) });
     clients.push(cli); return cli;
   };
   try {
@@ -95,7 +97,9 @@ test('ordinary CLI resumes untyped capture through HTTP proposal and independent
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const start = (args: string[]) => {
     const cli = startCli(['session', '--sandbox', sandbox.root, ...args], 150000, undefined,
-      { ...process.env, EULER_SCOPE_TEST_KEY: 'synthetic-scope-only' });
+      { ...process.env, EULER_SCOPE_TEST_KEY: 'synthetic-scope-only', ...(args.length ? {
+        T13_PREREQUISITE_FIXTURE: 'accept', T13_PREREQUISITE_TARGETS: 'session,capture', NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${new URL('./support/capture-prerequisite-fixture.mjs', import.meta.url).href}`,
+      } : {}) });
     clients.push(cli); return cli;
   };
   try {

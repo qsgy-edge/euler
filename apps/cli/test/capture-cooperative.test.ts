@@ -161,7 +161,8 @@ for (const command of ['capture-drain', 'agent', 'remember']) test(`${command} w
     const run = async () => {
       const child = startCli([command, '--sandbox', sandbox.root, '--capture-config', configPath,
         ...(command === 'agent' ? ['--scenario', 'plain'] : [])], 150000, undefined,
-      { ...process.env, T14_CAPTURE_INFO_TOKEN: 'SYNTHETIC-CAPTURE-INFO-TOKEN' });
+      { ...process.env, T14_CAPTURE_INFO_TOKEN: 'SYNTHETIC-CAPTURE-INFO-TOKEN',
+        T13_PREREQUISITE_FIXTURE: 'accept', T13_PREREQUISITE_TARGETS: 'capture', NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${new URL('./support/capture-prerequisite-fixture.mjs', import.meta.url).href}` });
       try {
         await child.waitFor('capture-queue');
         if (command === 'remember') child.command('stop');
@@ -175,6 +176,7 @@ for (const command of ['capture-drain', 'agent', 'remember']) test(`${command} w
     mutate("CREATE TRIGGER fail_info BEFORE INSERT ON host_info_batches BEGIN SELECT RAISE(ABORT,'injected-worker-info-failure'); END");
     const waiting = await run();
     assert.ok(waiting.some(event => event.event === 'info-error'));
+    assert.ok(!waiting.some(event => event.event === 'capture-prerequisites-started'));
     assert.equal(payloads.length, 0);
     const queue = waiting.find(event => event.event === 'capture-queue')!.jobs as { jobId: string; stage: string; reason: string }[];
     assert.equal(queue.find(job => job.jobId === jobId)!.reason, 'host-info-recovery-required');
@@ -186,6 +188,9 @@ for (const command of ['capture-drain', 'agent', 'remember']) test(`${command} w
     mutate('DROP TRIGGER fail_info');
     const resumed = await run();
     assert.ok(resumed.some(event => event.event === 'info-notice'));
+    const prerequisite = resumed.find(event => event.event === 'capture-prerequisites');
+    assert.equal(prerequisite?.passed, true);
+    assert.match((prerequisite.command as string[]).join(' '), /capture-prerequisite-fixture/);
     assert.ok(payloads.length > 0);
     const reopened = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
     try {
