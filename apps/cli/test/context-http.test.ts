@@ -23,6 +23,7 @@ for (const gate of ['full', 'skip-expand', 'reject'] as const) test(`context CLI
   let serverError: unknown;
   const server = createServer(async (request, response) => {
     try {
+      request.setEncoding('utf8');
       let body = ''; for await (const chunk of request) body += chunk;
       bodies.push(body);
       assert.equal(request.headers.authorization, 'Bearer synthetic-context-key');
