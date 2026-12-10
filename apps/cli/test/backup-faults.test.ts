@@ -54,29 +54,31 @@ for (const when of ['before', 'after']) test(`a ${when}-snapshot unknown job sta
   } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
 });
 
+function maintain(root: string, session: string | null, ...commands: string[]) {
+  const result = spawnSync(process.execPath, ['apps/cli/src/main.ts', 'maintain', '--sandbox', root,
+    ...(session ? ['--session', session] : [])], {
+    encoding: 'utf8', timeout: 15000, input: [...commands, ''].join('\n'),
+  });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  return result.stdout.trim().split('\n').map(line => JSON.parse(line));
+}
+
 test('only an explicit maintenance seal closes the selected recovered worker request', t => {
   const sandbox = createSandbox();
   t.after(() => rmSync(sandbox.root, { recursive: true, force: true }));
-  function maintain(session: string | null, ...commands: string[]) {
-    const result = spawnSync(process.execPath, ['apps/cli/src/main.ts', 'maintain', '--sandbox', sandbox.root,
-      ...(session ? ['--session', session] : [])], {
-      encoding: 'utf8', timeout: 15000, input: [...commands, 'release', ''].join('\n'),
-    });
-    assert.equal(result.status, 0, result.stderr + result.stdout);
-    return result.stdout.trim().split('\n').map(line => JSON.parse(line));
-  }
   const work = child('apps/cli/test/support/backup-worker.ts', [sandbox.root, 'unknown', 'with-sibling']);
   assert.equal(work.status, 0, work.stderr);
   const target = work.events[0]!;
   const command = 'seal-recovered ' + target.runId;
-  assert.ok(maintain(target.sessionId, command).some(e => e.event === 'maintenance-seal-denied' && e.reason === 'recovered-worker-required'));
+  assert.ok(maintain(sandbox.root, target.sessionId, command, 'release').some(e => e.event === 'maintenance-seal-denied' && e.reason === 'recovered-worker-required'));
   const snapshot = cli(sandbox.root, 'backup').find(e => e.event === 'backup-result').snapshot;
   const restored = cli(sandbox.root, 'restore-snapshot', '--snapshot', snapshot.id).find(e => e.event === 'snapshot-restored');
   const receiver = join(sandbox.root, 'counting-receiver.jsonl'), before = readFileSync(receiver);
   const scoped = child('apps/cli/src/main.ts', ['request-seal', '--sandbox', sandbox.root, '--request', target.runId]);
   assert.notEqual(scoped.status, 0);
-  assert.ok(maintain(null, command).some(e => e.event === 'maintenance-seal-denied' && e.reason === 'request-scope-mismatch'));
-  const events = maintain(target.sessionId, command, command);
+  assert.ok(maintain(sandbox.root, null, command).some(e => e.event === 'maintenance-seal-denied' && e.reason === 'request-scope-mismatch'));
+  assert.ok(maintain(sandbox.root, target.sessionId, command, 'release').some(e => e.event === 'maintenance-seal-denied' && e.reason === 'request-scope-mismatch'));
+  const events = maintain(sandbox.root, target.sessionId, command, command, 'release');
   assert.deepEqual(events.filter(e => e.event === 'maintenance-request-sealed').map(e => e.runId), [target.runId, target.runId]);
   const observer = openProbe(sandbox, undefined, undefined, target.binding, undefined, true);
   try {
@@ -94,6 +96,28 @@ test('only an explicit maintenance seal closes the selected recovered worker req
     assert.throws(() => observer.store.register(owner), /recovered-stream-blocked/);
     assert.deepEqual(readFileSync(receiver), before);
   } finally { observer.close(); }
+});
+
+test('damaged canonical history blocks a recovered worker seal and marks the store unhealthy', t => {
+  const sandbox = createSandbox();
+  t.after(() => rmSync(sandbox.root, { recursive: true, force: true }));
+  const work = child('apps/cli/test/support/backup-worker.ts', [sandbox.root, 'unknown', 'with-sibling']);
+  assert.equal(work.status, 0, work.stderr);
+  const target = work.events[0]!;
+  const snapshot = cli(sandbox.root, 'backup').find(e => e.event === 'backup-result').snapshot;
+  cli(sandbox.root, 'restore-snapshot', '--snapshot', snapshot.id);
+  const archive = join(sandbox.root, 'session-' + target.sessionId + '.jsonl');
+  const original = readFileSync(archive, 'utf8');
+  const changed = original.replace('A post-snapshot synthetic request', 'B post-snapshot synthetic request');
+  assert.notEqual(changed, original);
+  writeFileSync(archive, changed);
+  const denied = maintain(sandbox.root, target.sessionId, 'seal-recovered ' + target.siblingRunId);
+  assert.ok(denied.some(e => e.event === 'maintenance-seal-denied'));
+  const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'), { readOnly: true });
+  try {
+    assert.equal(db.prepare('SELECT health FROM owner_fences').get()?.health, 'failed', JSON.stringify(denied.map(e => [e.event, e.reason])));
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM request_events WHERE run_id=? AND kind='run-sealed'").get(target.siblingRunId)?.n, 0);
+  } finally { db.close(); }
 });
 
 test('explicit sealing preserves an unfinished recovered session attempt', t => {

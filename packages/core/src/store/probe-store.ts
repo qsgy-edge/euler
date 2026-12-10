@@ -2233,21 +2233,20 @@ export class ProbeStore {
   }
 
   sealRecoveredWorkerRequest(coordinator: string, runId: string): void {
-    const sealed = this.#transaction(() => {
+    check(this.#assertCoordinator(coordinator).state === 'exclusive', 'maintenance-not-exclusive');
+    check(this.acquireMaintenance(coordinator).acquired && this.fence().state === 'exclusive', 'maintenance-residuals-or-participants');
+    this.#assertNoPendingRestore();
+    this.#assertNoSnapshotCleanup();
+    this.auditStore(coordinator);
+    this.#transaction(() => {
       const fence = this.#assertCoordinator(coordinator);
       check(fence.state === 'exclusive' && fence.coordinator_activity && fence.coordinator_stream, 'maintenance-not-exclusive');
       check(this.#readStream(fence.coordinator_stream).projectId === this.#binding.projectId, 'request-scope-mismatch');
-      check(fence.health === 'healthy', 'store-integrity-failed');
-      check(!this.#db.prepare("SELECT 1 FROM store_restores WHERE state IN ('preparing','prepared')").get(), 'snapshot-recovery-in-progress');
-      check(!this.#db.prepare("SELECT 1 FROM store_snapshots WHERE cleanup IS NOT NULL UNION ALL SELECT 1 FROM store_restores WHERE cleanup IS NOT NULL LIMIT 1").get(), 'snapshot-cleanup-in-progress');
-      if (!this.acquireMaintenance(coordinator).acquired) return false;
-      check(this.fence().state === 'exclusive', 'maintenance-not-exclusive');
+      check(this.currentBinding().projectId === this.#binding.projectId, 'session-binding-changed');
       const ledger = this.#readProjectRequestLedger(runId);
       check(ledger.recovery && ledger.run.ownerKind !== 'session', 'recovered-worker-required');
       this.#sealRun(ledger.run, fence.coordinator_activity);
-      return true;
     });
-    check(sealed, 'maintenance-residuals-or-participants');
   }
 
   #sealRun(run: RequestRun, activityId: string): RequestRun {
@@ -8821,11 +8820,19 @@ export class ProbeStore {
     return [...unique.values()];
   }
 
+  #assertNoPendingRestore(): void {
+    check(!this.#db.prepare("SELECT 1 FROM store_restores WHERE state IN ('preparing','prepared')").get(), 'snapshot-recovery-in-progress');
+  }
+
+  #assertNoSnapshotCleanup(): void {
+    check(!this.#db.prepare("SELECT 1 FROM store_snapshots WHERE cleanup IS NOT NULL UNION ALL SELECT 1 FROM store_restores WHERE cleanup IS NOT NULL LIMIT 1").get(), 'snapshot-cleanup-in-progress');
+  }
+
   releaseMaintenance(coordinator: string): Fence {
     const released = this.#transaction(() => {
       const fence = this.#assertCoordinator(coordinator);
       check(fence.state === 'exclusive', 'maintenance-not-exclusive');
-      check(!this.#db.prepare("SELECT 1 FROM store_restores WHERE state IN ('preparing','prepared')").get(), 'snapshot-recovery-in-progress');
+      this.#assertNoPendingRestore();
       if (!this.acquireMaintenance(coordinator).acquired) return null;
       return this.#reopenMaintenance();
     });
@@ -8837,14 +8844,14 @@ export class ProbeStore {
   cancelMaintenance(coordinator: string): Fence {
     return this.#transaction(() => {
       this.#assertCoordinator(coordinator);
-      check(!this.#db.prepare("SELECT 1 FROM store_restores WHERE state IN ('preparing','prepared')").get(), 'snapshot-recovery-in-progress');
+      this.#assertNoPendingRestore();
       return this.#reopenMaintenance();
     });
   }
 
   #reopenMaintenance(purge = false): Fence {
     check(!this.#purgeContinuation(), 'purge-cleanup-incomplete');
-    check(!this.#db.prepare("SELECT 1 FROM store_snapshots WHERE cleanup IS NOT NULL UNION ALL SELECT 1 FROM store_restores WHERE cleanup IS NOT NULL LIMIT 1").get(), 'snapshot-cleanup-in-progress');
+    this.#assertNoSnapshotCleanup();
     this.#db.prepare(`UPDATE owner_fences SET state='open',epoch=epoch+1,coordinator=NULL,coordinator_pid=NULL,
       coordinator_incarnation=NULL,coordinator_started_at=NULL,coordinator_activity=NULL,
       coordinator_stream=CASE WHEN ? THEN NULL ELSE coordinator_stream END WHERE store_id=?`).run(purge ? 1 : 0, this.#storeId);
