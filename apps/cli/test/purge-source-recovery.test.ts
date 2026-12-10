@@ -121,15 +121,18 @@ test('an unrelated purge preserves the restored archive read boundary after clea
       const event = db.prepare('SELECT receipt,digest FROM store_recovery_events WHERE operation_id=?').get(receipt.operationId)!;
       assert.equal(event.receipt, JSON.stringify(receipt));
       assert.equal(event.digest, sha256(String(event.receipt)));
-      return db.prepare('SELECT rowid AS id,coverage FROM store_recovery_reads WHERE operation_id=?').get(receipt.operationId)!;
+      return db.prepare('SELECT rowid AS id,session_id,read_key,access FROM store_recovery_reads WHERE operation_id=? ORDER BY rowid').all(receipt.operationId);
     } finally { db.close(); }
   };
   const previous = readEvidence();
+  let approved: number[];
   const purge = startCli(['purge', '--sandbox', sandbox.root, '--record', target.recordId]);
   try {
     const preview = await purge.waitFor('purge-preview') as unknown as PurgePresentation;
     assert.ok([legacy, later].every(item => preview.manifest.inventory.carriers.some(c => c.file.path === item.source.path)));
-    assert.ok(preview.manifest.database.find(t => t.table === 'store_recovery_reads')?.rows.some(r => r.rowid === previous.id && r.action === 'narrow-recovery-reads'));
+    approved = preview.manifest.database.find(t => t.table === 'store_recovery_reads')!.rows.map(r => r.rowid);
+    assert.ok(approved.length && approved.length < previous.length);
+    assert.ok(approved.every(id => previous.some(row => row.id === id)));
     await sendCommand(purge, preview.phrase, 'purge-result');
     assert.equal((await sendCommand(purge, 'cleanup', 'purge-result')).status, 'controlled-complete');
     assert.equal((await purge.exit).code, 0);
@@ -137,7 +140,7 @@ test('an unrelated purge preserves the restored archive read boundary after clea
     if (purge.child.exitCode === null && purge.child.signalCode === null) purge.child.kill();
     await purge.exit;
   }
-  assert.notEqual(readEvidence().coverage, previous.coverage);
+  assert.deepEqual(readEvidence(), previous.filter(row => !approved.includes(Number(row.id))));
   for (const [item, denied] of [[legacy, legacy.unrelated], [later, later.restricted]]) {
     const probe = openProbe(sandbox, undefined, undefined, item.binding, undefined, true);
     try {

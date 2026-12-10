@@ -280,7 +280,7 @@ interface Fence {
 const DDL = `
 CREATE TABLE schema_meta (
   singleton INTEGER PRIMARY KEY CHECK(singleton=1), store_id TEXT NOT NULL REFERENCES owner_fences(store_id),
-  schema_version INTEGER NOT NULL CHECK(schema_version=36), ddl_hash TEXT NOT NULL,
+  schema_version INTEGER NOT NULL CHECK(schema_version=37), ddl_hash TEXT NOT NULL,
   app_id TEXT NOT NULL, os_user TEXT NOT NULL
 ) STRICT;
 CREATE TABLE owner_fences (
@@ -863,7 +863,7 @@ CREATE TRIGGER immutable_evolution_proposals_delete BEFORE DELETE ON evolution_p
 CREATE TRIGGER immutable_search_projection_jobs_update BEFORE UPDATE ON search_projection_jobs BEGIN SELECT RAISE(ABORT,'append-only'); END;
 CREATE TRIGGER immutable_search_projection_jobs_delete BEFORE DELETE ON search_projection_jobs WHEN euler_purge_writer()!=1 BEGIN SELECT RAISE(ABORT,'append-only'); END;
 CREATE INDEX memory_heads_eligibility ON memory_heads(lifecycle, verification, scope_kind, scope_id, scope_resolved);
-PRAGMA user_version=36;
+PRAGMA user_version=37;
 ` + ['project_rule_publications','capture_scope_sources','capture_scope_resolutions','session_project_bindings','workspaces','workspace_projects','memory_discovery_projects','memory_discovery_targets','presentation_targets','activation_batches','schema_meta','sessions','execution_streams','execution_events','memory_applicability','request_events','projects','project_resources','memory_scopes','conflict_sets','conflict_members','verification_evidence','proposal_evidence','proposal_source_units','projection_jobs','feedback_events','source_query_receipts','store_recovery_events','store_recovered_owners'].map(table => `
 CREATE TRIGGER immutable_${table}_update BEFORE UPDATE ON ${table} ${['request_events','execution_events','execution_streams','store_recovery_events'].includes(table) ? 'WHEN euler_purge_writer()!=1 ' : ''}BEGIN SELECT RAISE(ABORT,'append-only'); END;
 CREATE TRIGGER immutable_${table}_delete BEFORE DELETE ON ${table} WHEN euler_purge_writer()!=1 BEGIN SELECT RAISE(ABORT,'append-only'); END;
@@ -942,7 +942,7 @@ export class ProbeStore {
             .run(storeId, binding.ownerId, binding.hostId, resources.root.path, resources.root.identity.dev, resources.root.identity.ino,
               resources.store.path, resources.store.identity.dev, resources.store.identity.ino);
           this.#insertSession(binding, resources.source);
-          this.#db.prepare('INSERT INTO schema_meta VALUES (1,?,36,?,?,?)')
+          this.#db.prepare('INSERT INTO schema_meta VALUES (1,?,37,?,?,?)')
             .run(storeId, probeSchemaDigest, appId, userInfo().username);
         });
       } else {
@@ -964,7 +964,7 @@ export class ProbeStore {
     try {
       // A legacy store cannot be opened by the ordinary maintenance entry point.
       // Resume only an already approved cleanup for this exact backup under its old fence.
-      if (store.#db.prepare('PRAGMA user_version').get()!.user_version !== 36) {
+      if (store.#db.prepare('PRAGMA user_version').get()!.user_version !== 37) {
         const approvals = store.#db.prepare('SELECT * FROM store_restores WHERE cleanup IS NOT NULL').all();
         if (approvals.length) {
           const pending = approvals[0]!;
@@ -987,7 +987,7 @@ export class ProbeStore {
     } finally { store.close(); }
   }
 
-  #registerSourceOwner(db: DatabaseSync, binding: Binding, source: BoundFile): void {
+  #registerSourceOwner(db: DatabaseSync, binding: Binding, source: BoundFile, fresh = false): void {
     for (const [key, value] of Object.entries(binding)) if (key !== 'projectId' || value !== null) uuid(value);
     check(Object.keys(binding).length === 5 && binding.ownerId === this.#binding.ownerId
       && binding.hostId === this.#binding.hostId, 'store-binding-mismatch');
@@ -998,13 +998,16 @@ export class ProbeStore {
       check(!project || project.owner_id === binding.ownerId, 'store-binding-mismatch');
       db.prepare('INSERT OR IGNORE INTO projects VALUES (?,?)').run(binding.projectId, binding.ownerId);
     }
-    db.prepare('INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?)')
+    const columns = 'session_id,branch_id,store_id,owner_id,host_id,project_id,source_path,source_dev,source_ino';
+    db.prepare(fresh ? `INSERT INTO sessions (${columns},registered_after_recovery) VALUES (?,?,?,?,?,?,?,?,?,
+      (SELECT operation_id FROM store_recovery_events ORDER BY rowid DESC LIMIT 1))`
+      : `INSERT INTO sessions (${columns}) VALUES (?,?,?,?,?,?,?,?,?)`)
       .run(binding.sessionId, binding.branchId, this.#storeId, binding.ownerId, binding.hostId, binding.projectId,
         source.path, source.identity.dev, source.identity.ino);
   }
 
   #insertSession(binding: Binding, source: BoundFile): void {
-    this.#registerSourceOwner(this.#db, binding, source);
+    this.#registerSourceOwner(this.#db, binding, source, true);
     if (binding.projectId !== null) {
       this.#db.prepare('INSERT OR IGNORE INTO project_resources VALUES (?,?,?,?)')
         .run(binding.projectId, this.#resources.root.path, this.#resources.root.identity.dev, this.#resources.root.identity.ino);
@@ -7761,7 +7764,7 @@ export class ProbeStore {
         stage.function('euler_store_writer', () => 1);
         stage.function('euler_purge_writer', () => 0);
         stage.exec('PRAGMA foreign_keys=ON; BEGIN IMMEDIATE; PRAGMA defer_foreign_keys=ON;');
-        if (checkStoreSchema(stage, probeSchemaDigest, this.#storeId, this.#appId, userInfo().username, true) !== 36)
+        if (checkStoreSchema(stage, probeSchemaDigest, this.#storeId, this.#appId, userInfo().username, true) !== 37)
           convertRecoveryStage(stage, probeSchemaDigest);
         const copy = (table: string, row: Record<string, unknown>) => {
           const columns = Object.keys(row);
@@ -7780,7 +7783,7 @@ export class ProbeStore {
           this.#registerSourceOwner(stage, item.binding, item.source);
         }
         // Files written after the snapshot remain managed even when their request runs do not survive restore.
-        const hasVersions = this.#db.prepare('PRAGMA user_version').get()!.user_version === 36;
+        const hasVersions = Number(this.#db.prepare('PRAGMA user_version').get()!.user_version) >= 36;
         for (const row of this.#db.prepare(hasVersions ? 'SELECT * FROM file_versions' : 'SELECT * FROM controlled_file_writes').all()) {
           const prior = stage.prepare('SELECT registration,digest FROM file_versions WHERE run_id=? AND call_id=?').get(row.run_id!, row.call_id!);
           check(!prior || prior.registration === row.registration && prior.digest === row.digest, 'file-cleanup-evidence-gap');
@@ -8528,7 +8531,7 @@ export class ProbeStore {
             : tool.started ? 'unknown' : 'not_started' };
       });
     });
-    for (const row of (this.#db.prepare('PRAGMA user_version').get()!.user_version === 36 ? physicalVersions(this.#db)
+    for (const row of (Number(this.#db.prepare('PRAGMA user_version').get()!.user_version) >= 36 ? physicalVersions(this.#db)
       : this.#db.prepare('SELECT * FROM controlled_file_writes ORDER BY run_id,call_id').all())) {
       const registration = fileVersion(row);
       const { writeProof, ...replayed } = registration;

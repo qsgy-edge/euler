@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue } from 'node:sqlite';
 import { check, sameBinding, sha256, sourceEventId } from '../contracts.ts';
 import type { SourceAck } from '../contracts.ts';
-import { recoveryReadKey, readRecoveryCoverage } from './snapshot-recovery.ts';
+import { recoveryReadKey, recoverySessionDigest } from './snapshot-recovery.ts';
 import type { BoundFile, BoundSource, MemoryRecord, SourceSearchHit, SourceUnitExcerpt } from './probe-store.ts';
 import type { ControlledFile, FilePresentation, FileReceipt } from '../context/file-contract.ts';
 import { checkFileReadDelivery, fileVersion, writeInterval } from './file-provenance.ts';
@@ -18,7 +18,7 @@ import { inspectPurgeJson, type PurgeJsonNode } from './purge-json.ts';
 export const PURGE_DATABASE_INVENTORY = {
   control: ['intent_tasks', 'schema_meta', 'owner_fences', 'maintenance_residuals', 'owner_activities', 'sessions', 'projects',
     'project_resources', 'workspaces', 'workspace_projects', 'memory_scopes', 'source_projection_health',
-    'store_recovery_events', 'store_recovery_reads', 'store_recovered_owners', 'execution_streams', 'execution_events', 'controlled_file_writes', 'file_versions', 'file_version_reads'],
+    'store_recovery_events', 'store_recovery_sessions', 'store_recovery_reads', 'store_recovered_owners', 'execution_streams', 'execution_events', 'controlled_file_writes', 'file_versions', 'file_version_reads'],
   content: ['owner_policies', 'project_rule_publications', 'session_project_bindings', 'intent_events', 'intent_heads', 'memory_discovery_grants', 'memory_discovery_projects',
     'memory_discovery_targets', 'source_query_receipts', 'memory_records', 'memory_revisions', 'memory_applicability',
     'capture_scope_sources', 'capture_scope_resolutions', 'capture_jobs', 'compartments', 'capture_work', 'provenance_refs', 'memory_heads', 'memory_events',
@@ -131,7 +131,7 @@ export interface PurgePresentation {
   operationId: string; token: string; nonce: string; phrase: string; manifest: PurgeManifest; digest: string;
 }
 export interface PurgePlan {
-  recoveryUpdates: { table: 'store_recovery_reads' | 'store_recovery_events'; row: Row; value: string }[];
+  recoveryUpdates: { table: 'store_recovery_sessions' | 'store_recovery_events'; row: Row; value: string }[];
   manifest: PurgeManifest; selected: Map<string, Row[]>; detachBatches: Row[]; rotateAttempts: string[]; tokens: Set<string>; qualifiedSources: Map<string, SourceAck[]>; digest: string;
   policyCopyMarkers: string[]; policyRecordIds: string[]; evidence: ArchiveEvidence; affectedRequests: RequestReferences;
 }
@@ -1644,21 +1644,22 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     const value = sha256(JSON.stringify(owners));
     if (value !== row.purged_owners_hash) recoveryUpdates.push({ table: 'store_recovery_events', row, value });
   }
-  for (const row of db.prepare('SELECT rowid AS _rowid,* FROM store_recovery_reads ORDER BY rowid').all()) {
-    const reads = readRecoveryCoverage(row);
-    for (const [ci, carrier] of carriers.entries()) if (carrier.role === 'source') {
-      const erased = new Set(carrier.entries.filter((_, ei) => selectedEntries.has(`${ci}/${ei}`)).map(e =>
-        recoveryReadKey(String(row.operation_id), e.source!.binding.sessionId, e.hash)));
-      if (!erased.size) continue;
-      const owner = sources.find(s => s.source.path === carrier.file.path)!.binding.sessionId, keys = reads[owner];
-      if (!keys) continue;
-      const keep = (key: string) => !erased.has(key);
-      if (Array.isArray(keys)) reads[owner] = keys.filter(keep);
-      else { delete keys.prefix; keys.local = keys.local.filter(keep); keys.restricted = keys.restricted.filter(keep); }
+  const readRows = new Map<number, Row>();
+  for (const session of db.prepare('SELECT rowid AS _rowid,* FROM store_recovery_sessions ORDER BY rowid').all()) {
+    const op = String(session.operation_id), id = String(session.session_id);
+    const carrierIndex = carriers.findIndex(c => c.role === 'source' && sources.some(s => s.binding.sessionId === id && s.source.path === c.file.path));
+    if (carrierIndex < 0) continue;
+    const erased = carriers[carrierIndex]!.entries.filter((_, ei) => selectedEntries.has(`${carrierIndex}/${ei}`));
+    if (!erased.length) continue;
+    if (session.prefix_bytes !== null) recoveryUpdates.push({ table: 'store_recovery_sessions', row: session,
+      value: recoverySessionDigest(op, id, session.project_id, null, null) });
+    for (const entry of erased) {
+      const row = db.prepare('SELECT rowid AS _rowid,* FROM store_recovery_reads WHERE operation_id=? AND session_id=? AND read_key=?')
+        .get(op, id, recoveryReadKey(op, id, entry.hash));
+      if (row) readRows.set(Number(row._rowid), row);
     }
-    const value = JSON.stringify(reads);
-    if (value !== row.coverage) recoveryUpdates.push({ table: 'store_recovery_reads', row, value });
   }
+  if (readRows.size) selected.set('store_recovery_reads', [...readRows.values()]);
   const changedTasks = new Set((selected.get('intent_events') ?? []).map(row => row.intent_id));
   const changedStreams = new Map((selected.get('request_runs') ?? []).map(row => [row.stream_id, row]));
   const database: PurgeManifest['database'] = [...selected].map(([table, chosen]) => ({ table, count: chosen.length,
@@ -1692,7 +1693,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     let item = database.find(item => item.table === table);
     if (!item) { item = { table, count: 0, rows: [] }; database.push(item); }
     item.rows.push({ rowid: Number(row._rowid), hash: sha256(JSON.stringify(row)),
-      action: table === 'store_recovery_reads' ? 'narrow-recovery-reads' : 'seal-recovery-owners' });
+      action: table === 'store_recovery_sessions' ? 'narrow-recovery-reads' : 'seal-recovery-owners' });
     item.count = item.rows.length;
   }
   database.sort((a, b) => a.table.localeCompare(b.table));
@@ -1792,9 +1793,8 @@ export function applyLogicalPurge(db: DatabaseSync, plan: PurgePlan): void {
   // file inventory is retained by the operation before catalog references are removed.
   check(!db.prepare('SELECT 1 FROM store_snapshots UNION ALL SELECT 1 FROM store_restores LIMIT 1').get(), 'purge-database-postcondition-failed');
   for (const { table, row, value } of plan.recoveryUpdates) {
-    if (table === 'store_recovery_reads') {
-      db.prepare('UPDATE store_recovery_reads SET coverage=?,digest=? WHERE operation_id=?')
-        .run(value, sha256(JSON.stringify([row.operation_id, value])), row.operation_id!);
+    if (table === 'store_recovery_sessions') {
+      db.prepare('UPDATE store_recovery_sessions SET prefix_bytes=NULL,prefix_key=NULL,digest=? WHERE rowid=?').run(value, row._rowid!);
     } else db.prepare('UPDATE store_recovery_events SET purged_owners_hash=? WHERE operation_id=?').run(value, row.operation_id!);
   }
   db.exec("INSERT INTO search_fts(search_fts) VALUES ('rebuild')");
