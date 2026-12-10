@@ -1797,6 +1797,16 @@ export function applyLogicalPurge(db: DatabaseSync, plan: PurgePlan): void {
       db.prepare('UPDATE store_recovery_sessions SET prefix_bytes=NULL,prefix_key=NULL,digest=? WHERE rowid=?').run(value, row._rowid!);
     } else db.prepare('UPDATE store_recovery_events SET purged_owners_hash=? WHERE operation_id=?').run(value, row.operation_id!);
   }
+  for (const row of plan.selected.get('store_recovery_reads') ?? [])
+    check(!db.prepare('SELECT 1 FROM store_recovery_reads WHERE operation_id=? AND session_id=? AND read_key=?')
+      .get(row.operation_id!, row.session_id!, row.read_key!), 'purge-database-postcondition-failed');
+  for (const { table, row, value } of plan.recoveryUpdates) {
+    const applied = table === 'store_recovery_sessions'
+      ? db.prepare(`SELECT 1 FROM store_recovery_sessions WHERE operation_id=? AND session_id=? AND project_id IS ?
+          AND prefix_bytes IS NULL AND prefix_key IS NULL AND digest=?`).get(row.operation_id!, row.session_id!, row.project_id!, value)
+      : db.prepare('SELECT 1 FROM store_recovery_events WHERE operation_id=? AND purged_owners_hash=?').get(row.operation_id!, value);
+    check(applied, 'purge-database-postcondition-failed');
+  }
   db.exec("INSERT INTO search_fts(search_fts) VALUES ('rebuild')");
   for (const run of plan.selected.get('request_runs') ?? []) {
     check(db.prepare("SELECT 1 FROM request_runs WHERE run_id=? AND redacted=1 AND state='sealed' AND budget='{}' AND authorization_id='' AND intent_hash IS NULL AND intent_event_id IS NULL AND related_run_id IS NULL").get(run.run_id!), 'purge-database-postcondition-failed');

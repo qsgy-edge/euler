@@ -8,6 +8,8 @@ import { readFileSync, rmSync } from 'node:fs';
 import test from 'node:test';
 import type { PurgePresentation } from '@euler/core';
 import { openProbe } from '../src/probe.ts';
+import { openMaintenanceStore } from '../src/backup.ts';
+import { readPurgeCarriers } from '../src/purge.ts';
 import { runBackupCli } from './support/backup-cli.ts';
 import { createSandbox, createSessionSandbox, createSandboxSession } from '../src/sandbox.ts';
 import type { Binding } from '@euler/core';
@@ -159,6 +161,33 @@ test('an unrelated purge preserves the restored archive read boundary after clea
     } finally { probe.close(); }
   }
 });
+
+for (const [table, mutation] of [['store_recovery_reads', 'DELETE'], ['store_recovery_sessions', 'UPDATE']])
+  test(`logical purge rolls back a skipped ${table} mutation before external cleanup`, t => {
+    const sandbox = createSandbox();
+    t.after(() => rmSync(sandbox.root, { recursive: true, force: true }));
+    const seed = spawnSync(process.execPath, ['apps/cli/test/support/purge-worker.ts', sandbox.root], { encoding: 'utf8' });
+    assert.equal(seed.status, 0, seed.stderr);
+    const { recordId } = JSON.parse(seed.stdout.trim().split('\n').at(-1)!);
+    const saved = runBackupCli(sandbox.root, 'backup');
+    assert.equal(saved.status, 0, saved.stderr);
+    const snapshot = saved.events.find(item => item.event === 'backup-result').snapshot;
+    const restored = runBackupCli(sandbox.root, 'restore-snapshot', ['--snapshot', snapshot.id]);
+    assert.equal(restored.status, 0, restored.stderr);
+    const store = openMaintenanceStore(sandbox), coordinator = randomUUID(), db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'));
+    try {
+      store.beginMaintenance(coordinator); assert.ok(store.acquireMaintenance(coordinator).acquired);
+      db.exec(`CREATE TRIGGER test_skip BEFORE ${mutation} ON ${table} BEGIN SELECT RAISE(IGNORE); END`);
+      const carriers = () => readPurgeCarriers(sandbox, store, coordinator);
+      const preview = store.previewPurge(coordinator, recordId, carriers());
+      assert.ok(preview.manifest.database.some(item => item.table === table && item.count > 0));
+      store.acknowledgePurgePresentation(coordinator, preview.token, preview.digest);
+      assert.throws(() => store.commitPurge(coordinator, store.receivePurgeInput(coordinator, preview.phrase), preview.token, carriers()),
+        /purge-database-postcondition-failed/);
+      assert.equal(store.purgeStatus(coordinator), null);
+      assert.equal(store.previewPurge(coordinator, recordId, carriers()).digest, preview.digest);
+    } finally { db.close(); store.close(); }
+  });
 
 for (const { crash, related, discard, restoreCrash } of [
   { crash: false, related: true, discard: false, restoreCrash: false }, { crash: true, related: true, discard: false, restoreCrash: false },
