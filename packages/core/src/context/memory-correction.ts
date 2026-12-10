@@ -42,6 +42,20 @@ export function parseCorrectionCommand(text: string): CorrectionCommand | null {
   return chinese ? { kind: 'correct', recordId: chinese[1]!, content: chinese[2]! } : null;
 }
 
+const deletionDirection = /删除|清除|\b(?:delet(?:e[ds]?|ing)|purg(?:e[ds]?|ing))\b/i;
+const irreversibleMarker = /彻底|永久|\b(?:permanent(?:ly)?|irreversibl[ey]|purg(?:e[ds]?|ing))\b/i;
+const recoveryDirection = /恢复|撤销|回滚|\b(?:restor(?:e[ds]?|ing)|undo|rollback|roll\s+back)\b/i;
+const irreversibleRecovery = /不可恢复|不可撤销|\b(?:cannot|can['’]t|can\s+not)\s+be\s+(?:restored|undone|rolled\s+back)\b/gi;
+const negatedIrreversible = /(?:并非|不是|不作|不要|别)\s*(?:(?:隐私|彻底|永久)(?:删除|清除)|彻底|永久|不可恢复|不可撤销)|\b(?:not|never|don['’]t)\s+(?:be\s+)?(?:permanent(?:ly)?|irreversibl[ey]|purg(?:e[ds]?|ing))\b/gi;
+
+export function hasOpposingMemoryDirections(text: string): boolean {
+  if (/[?？]/.test(text)) return false;
+  const directions = text.replace(negatedIrreversible, ' ');
+  const outsideMarker = directions.replace(irreversibleRecovery, '');
+  return deletionDirection.test(outsideMarker) && recoveryDirection.test(outsideMarker)
+    && (irreversibleMarker.test(directions) || outsideMarker !== directions);
+}
+
 export function isLiveMemoryOperation(kind: CorrectionCommand['kind']): boolean {
   return kind === 'correct' || kind === 'forget' || kind === 'restore' || kind === 'rollback';
 }
@@ -138,13 +152,11 @@ export class MemoryCorrections {
       const request = live.text.startsWith('model ') ? live.text.slice(6) : live.text;
       if (/^(commit|cancel|replay)(?: |$)/.test(request)) return this.#reject('invalid_identity', 'token-and-actual-text-required');
       if (/^(不要|别|do not |don't )/i.test(request.trim())) return this.#reject('no_op', 'owner-declined');
-      const inquiry = /[?？]/.test(live.text);
-      const outside = request.replaceAll('不可恢复', '').replaceAll('不可撤销', '');
-      if (!inquiry && /(删除|清除|delete|purge)/i.test(outside)
-        && /(彻底|永久|不可恢复|不可撤销|purge)/i.test(live.text) && /(恢复|撤销|回滚|restore|rollback)/i.test(outside)) {
+      if (hasOpposingMemoryDirections(request)) {
         return this.#reject('conflict', 'opposing-directions');
       }
-      if (!inquiry && /(purge|隐私清除|彻底清除|永久删除)/i.test(request)) return this.#reject('unavailable', 'purge-maintenance-required');
+      const inquiry = /[?？]/.test(live.text);
+      if (!inquiry && /\bpurge\b|隐私清除|彻底清除|永久删除/i.test(request.replace(negatedIrreversible, ' '))) return this.#reject('unavailable', 'purge-maintenance-required');
       if (!inquiry && /^rollback(?: |$)/.test(request)) return this.#reject('invalid_identity', 'batch-and-update-identity-required');
       return this.#reject('not_actionable', 'explicit-correction-command-required');
     }

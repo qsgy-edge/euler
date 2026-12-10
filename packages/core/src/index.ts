@@ -1,7 +1,7 @@
 export type { PurgeCarrier, PurgeCarrierEntry, PurgeManifest, PurgeCarrierSelection, PurgeInput, PurgePresentation, PurgeReceipt, PurgeCompletion, PurgeIncomplete, PurgeContinuation, PurgeLinePlan, PurgeLineAck, PurgeLineOwner } from './store/logical-purge.ts';
 export { parseResumeCommand } from './store/purge-json.ts';
 export { PURGE_DATABASE_INVENTORY, purgeValues, inspectPurgeLines, inspectProjectRuleRanges } from './store/logical-purge.ts';
-export { MemoryCorrections, parseCorrectionCommand, isLiveMemoryOperation } from './context/memory-correction.ts';
+export { MemoryCorrections, parseCorrectionCommand, isLiveMemoryOperation, hasOpposingMemoryDirections } from './context/memory-correction.ts';
 export type { CorrectionInput, CorrectionCommand, CorrectionReply } from './context/memory-correction.ts';
 export { AnalysisArtifacts, parseAnalysisArtifact } from './context/analysis-artifacts.ts';
 export type { AnalysisArtifact, AnalysisHeader, ArtifactEvidence, ReportInput, HandoffInput, ExportSelection } from './context/analysis-artifacts.ts';

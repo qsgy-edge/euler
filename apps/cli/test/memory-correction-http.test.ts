@@ -147,6 +147,70 @@ if (process.argv.includes('remember') && process.argv.includes(${JSON.stringify(
   }
 });
 
+test('the CLI reports an English irreversible direction conflict before a model-selected restore', async () => {
+  const sandbox = createSandbox();
+  const probe = openProbe(sandbox);
+  const active = probe.store.rememberMemory(probe.activity, {
+    input: probe.archive.append(randomUUID(), '记住偏好：Original'), hostInfo: 'durable',
+  }).record;
+  const record = probe.store.forgetMemory(probe.activity, active.recordId, active).record;
+  probe.close();
+  const input = `model Permanently delete ${record.recordId} and also restore it to the searchable collection.`;
+  const sentInputs: string[] = [];
+  const server = createServer(async (request, response) => {
+    let body = '';
+    for await (const chunk of request) body += chunk;
+    sentInputs.push(JSON.parse(JSON.parse(body).messages.at(-1).content).input);
+    response.end(JSON.stringify({ choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content: null,
+      tool_calls: [{ id: 'restore', type: 'function', function: { name: 'memory_preview',
+        arguments: JSON.stringify({ recordId: record.recordId, operation: 'restore' }) } }] } }] }));
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const config = join(sandbox.root, 'conflict-transport.json');
+  writeFileSync(config, JSON.stringify({ provider: 'fixture', model: 'correction-fixture',
+    baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`, authNamespace: 'synthetic-test',
+    credentialEnv: 'EULER_CORRECTION_TEST_KEY', contextWindow: 12288, maxTokens: 4096, authorization: 'synthetic-test-only',
+    budget: { ...DEFAULT_BUDGET, contextLimit: 12288, maxModelAttempts: 1, maxTotalTokens: 32000, outputReserve: 4096 } }));
+  const cli = startCli(['remember', '--sandbox', sandbox.root, '--transport-config', config], 30000, undefined,
+    { ...process.env, EULER_CORRECTION_TEST_KEY: 'synthetic', T13_PREREQUISITE_FIXTURE: 'accept',
+      NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${prerequisiteFixture}` });
+  try {
+    await cli.waitFor('remember-ready');
+    cli.command(input);
+    const result = await cli.waitFor('memory-result');
+    const terminal = await cli.waitFor('memory-model-result');
+    const directOffset = cli.observations.length;
+    cli.command(input.slice('model '.length));
+    cli.command('记住偏好：永久删除草稿后恢复备份');
+    cli.command('ask What did the example say about permanently deleting and restoring a draft');
+    cli.command('stop');
+    assert.equal((await cli.exit).code, 0, cli.stderr());
+    const direct = cli.observations.slice(directOffset).find(row => row.event === 'memory-result');
+    assert.deepEqual(sentInputs, [input]);
+    assert.equal(terminal.terminal, 'budget-exhausted');
+    assert.equal(result.status, 'conflict');
+    assert.equal(result.reason, 'opposing-directions');
+    assert.match(String(result.note), /只保留一个方向.*重述/u);
+    assert.deepEqual(direct, result);
+    assert.ok(cli.observations.slice(directOffset).some(row => row.event === 'remember-result' && row.content === '永久删除草稿后恢复备份'),
+      JSON.stringify(cli.observations.slice(directOffset)));
+    assert.ok(cli.observations.slice(directOffset).some(row => row.event === 'ask-result'));
+    assert.equal(result.canonical, 'unchanged');
+    assert.equal(result.operationId, null);
+    assert.deepEqual(result.receiptIds, []);
+    assert.ok(!cli.observations.some(row => row.event === 'memory-preview'));
+    const reopened = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+    try {
+      assert.deepEqual(reopened.store.readMemory(reopened.activity, record.recordId), record);
+      assert.deepEqual(reopened.store.recoverMemoryOperations(reopened.activity), []);
+    } finally { reopened.close(); }
+  } finally {
+    if (!cli.observations.some(row => row.event === 'process-exit')) { cli.child.kill(); await cli.exit; }
+    server.closeAllConnections(); server.close(); await once(server, 'close');
+    rmSync(sandbox.root, { recursive: true, force: true });
+  }
+});
+
 test('stop aborts the first model prerequisite process and sends no HTTP request', async () => {
   const sandbox = createSandbox(), temp = mkdtempSync(join(tmpdir(), 'euler-correction-setup-'));
   let sends = 0;
