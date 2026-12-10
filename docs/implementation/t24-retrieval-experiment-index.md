@@ -96,4 +96,4 @@ Windows `f66ed96`，普通 9 工具、新预览、实发一次。`deepseek-flash
 
 三份 `attempt-N/test.log` 均为 1 pass / 0 fail / 0 cancelled；三份 `maintenance.jsonl` 均为 `acquired: true`、`participantCount: 2`、`residualCount: 8`。参与者／残留数是 probe 的观测字段，acquired=true 的运行没有提供原失败的拒绝判定。没有找回首次被清理的 sandbox，本轮不关闭 B5。
 
-本索引记录开发实验和 B5 取证。B4 的独立首测与单次复验见 [T24 gate](t24-first-cli-acceptance.md#同一封存集的-windows-独立复验)。B3–B5 仍开放。
+本索引记录开发实验和 B5 取证。B4 的 [Windows 新批独立首测](t24-retrieval-acceptance-plan.md#windows-新批独立首测结果)通过；[旧集复验](t24-first-cli-acceptance.md#同一封存集的-windows-独立复验)保留原判。B3、B5 仍开放。

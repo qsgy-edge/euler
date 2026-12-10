@@ -32,7 +32,7 @@ Euler 新批次的默认路由为 `xyapi / deepseek-v4.1-flash-1017`，不回退
 | 中文单字 fallback | 旧轮 2 个独立查询 `unsupported-query` | 默认 FTS 明确不支持，项目级单字使用显式有界慢路径 | 独立复验 2/2 单字 gold 召回并送达，24/24 非单字观测对通过共同 4096 字节、8 行的 Store 页派生比较。[T10 单字入口](t10-memory-retrieval.md#explicit-single-han-search) · [同页预算结果](t24-first-cli-acceptance.md#非单字同页预算派生比较) |
 | guidance 正负向 | 2 个独立案例未观测加载 | 保留独立首测判定 | 开发侧已补显式绑定、未绑定只读 grant、仅模型自报三种实际请求对照；复用 #25 的 4/4 场景和 7 次 loopback 原件 |
 | scope、权限、目标环境 | 未授权泄漏、跨项目 reference-only、撤销／任务结束／切换 | 保留 | 独立复验的 9 条游标、3 条首次引用、6 条失效句柄拒绝通过。开发对照证实绑定操作项目不会扩大原读取授权；[单项目索引滞后与恢复](t24-first-cli-acceptance.md#获准项目的部分记忆覆盖)已在原授权下实收 A → A、B。项目可用性、授权目标、真实续页与文件路由另见[第二批定向独立判定](t24-first-cli-acceptance.md#b4-第二批定向独立首测5-案) |
-| 排序／query tokenizer | 旧实现按组内命中数与轮询 | PR #65 已交付合格候选集 BM25、多 lane RRF 及 tokenizer 版本 | 独立复验复算 173 个 BM25 lane 分值。RRF 仍为开发路径证据 |
+| 排序／query tokenizer | 旧实现按组内命中数与轮询 | PR #65 已交付合格候选集 BM25、多 lane RRF 及 tokenizer 版本 | 旧集复算 173 个 BM25 lane 分值；Windows 新批另核对 25 个 lane 分数、6 个 RRF 融合判据及真实页处置 |
 | 预算与成本 | 逐候选实际 token 和费用仍缺 | PR #65 区分返回、冻结送达、选择原因和 UTF-8 bytes 计量 | 旧 4096 整包映射 0/27 发出。当前受支持配置对账 117 次 loopback，181 个候选实际 token `unsupported`、费用 `unknown`。[真实单候选与回环双候选对照](t24-first-cli-acceptance.md#逐候选计量真实两请求与本机双候选对照)复算出序列化字节；真实路由的整包用量不能回填逐候选实测。 |
 | 独立证据保管 | 旧 T10 集缺同期保管记录，27 案首测 3 失败、24 缺证 | 原判和收据身份分别保留 | 同一封存集两轮独立复验分别为 27 缺证，以及 2 通过、25 缺证。原保管者对后者的 7 案均报告元数据不足，原件是否留存未确认。若另获可归属的原件，只将获准材料交独立评测者并另出派生收据。旧集不重跑；新证据按下述定向方案分别归档 |
 
@@ -63,9 +63,9 @@ Euler 新批次的默认路由为 `xyapi / deepseek-v4.1-flash-1017`，不回退
 
 ### 完整 X-02 缺口对账
 
-**B4 仍未放行。** 按 [X-02](../architecture/issues/12-build-evidence-experiment-matrix.md#x-02--eligibility--ftscjk-held-out-检索)、[09 的资格与作用域](../architecture/issues/09-assemble-context-safely.md#decisions--eligibility-ranking-and-project-isolation)及 [v1 Testing Decisions](../architecture/issues/15-euler-v1-spec.md#testing-decisions)分列。旧 27 案依次保留 **0／3／24、0／0／27、2／0／25**（通过／失败／缺证）；新 v1 **4／1／3**、v2 **5／0／0**，均不回填旧案。
+**Windows 新批独立判定见[首测结果](#windows-新批独立首测结果)。** 下表保留新批前的覆盖基线与缺口，按 [X-02](../architecture/issues/12-build-evidence-experiment-matrix.md#x-02--eligibility--ftscjk-held-out-检索)、[09 的资格与作用域](../architecture/issues/09-assemble-context-safely.md#decisions--eligibility-ranking-and-project-isolation)及 [v1 Testing Decisions](../architecture/issues/15-euler-v1-spec.md#testing-decisions)分列。旧 27 案依次保留 **0／3／24、0／0／27、2／0／25**（通过／失败／缺证）；新 v1 **4／1／3**、v2 **5／0／0**，均不回填旧案。
 
-| 验收面 | 已有证据 | 仍缺的观测或限制 |
+| 验收面 | 新批前的证据 | 当时的缺口或适用限制 |
 |---|---|---|
 | 冻结语料、硬资格、精确匹配、current 去重 | Windows `4b175dcc` 的公开计数覆盖中文单字/两字/长词、Latin、数字、精确匹配的冻结正向 `lane_contains` 断言 **9/9**，`current_one_of` **1/1**。整个旧批 `ineligible` **9/13**、`never_disclose_projects` **21/23**，余项缺证，无失败。两批定向首测另覆盖实际状态转换。 | 缺全量硬资格零违规及跨环境/版本/有效时间的独立去重对账。旧批纯同义对照首包未装配、显式搜索与交付均为空；弱近邻首包未装配，但显式搜索及送达各 **1** 条，公开收据未判定该条是否错误，真实终答使用未观测；需按预封存的弱相关判据核对。旧 T10 集缺同期保管证据，历史 60 题不作为硬前置。 |
 | 候选、排序与可追溯性 | `4b175dcc` 的 `ranking_and_tokenizers` **38/38**、`canonical_recheck` **37/37**，复算 173 个 BM25 lane 分值，真正的 RRF 分值 **0**。#64 开发回归和公开回环含多 lane RRF、去重和页预算选择原因。 | 尚未在独立冻结语料中观测真正多 lane RRF，并对当次合格候选、硬过滤理由、canonical 复核、选入/排除和实际送达逐条对齐。无查询/预先拒绝不造候选。 |
@@ -98,7 +98,7 @@ Euler 新批次的默认路由为 `xyapi / deepseek-v4.1-flash-1017`，不回退
 
 ### X-02 剩余独立批次验收表
 
-**状态：未封存、未绑定、未释放。** 下表是公开覆盖契约，不含题面、gold、密封路径或真实模型预算。只新增仍缺的断言，已独立证实的状态变化和既有原判继续引用；新批可在同一场景复用载体，不要求每行单独造题。精确/CJK gold、资格负例及工作负载均以新批完整的冻结清单为分母，不能用曾命中的条目反推分母。
+**状态：Windows 新批已封存、绑定、单次释放并完成独立核分。** 下表是公开覆盖契约，不含题面、gold、密封路径或真实模型预算。只新增仍缺的断言，已独立证实的状态变化和既有原判继续引用；新批可在同一场景复用载体，不要求每行单独造题。精确/CJK gold、资格负例及工作负载均以新批完整的冻结清单为分母，不能用曾命中的条目反推分母。
 
 | 判据 | 冻结分母与所需观测 | 通过条件及不计入项 |
 |---|---|---|
@@ -151,6 +151,26 @@ Euler 新批次的默认路由为 `xyapi / deepseek-v4.1-flash-1017`，不回退
 首次公开尝试已收到 257 组的两包，但探针随后为读归档注册第二个 Store 时遇到 `database is locked`；保留 `run-1oYTFi`，不将探针失败归为产品或 B5 根因。改为直接按 SourceAck 读归档后，三组均取全。复算：`python -I -B artifacts/t24-x02-capacity-wire-public/verify.py artifacts/t24-x02-capacity-wire-public/run-WFllng`，收据 SHA-256 `7ee90e8c7ba7db5bebaefee4df621507bc95f1678cf293090fd574c1bb3bda2f`。6 包均为回环，未增加付费请求。
 
 公开载体包 `artifacts/t24-x02-preflight-public/public-carrier-0403eee-f1c1a41.zip`（SHA-256 `6f8064db73fffb67b06b6a5c92088e55d5eb5a7978ea5807d60150eef1410f08`）只含 12 个公开探针／复算源文件及带逐文件摘要、调用命令的 `MANIFEST.json`。这些固定公开样例不能用作独立分母；新批须独立准备输入、判据和与之匹配的一次性入口，并验证受限原件留存。此包没有签发或启用新批。
+
+### Windows 新批独立首测结果
+
+**`t24-b4-x02-independent-dec05`：七组的 22 类计量分别通过，0 失败、0 缺证。** 2026-12-05，Windows x64、Node `v24.18.0`。保管者先封存输入、独立判据、适用键及 5 类预定不适用原因，再绑定 `d8d27d13fc6d140027b9a3bfaa3c9f1839d1f680` / tree `608a20719bcc9b0cd55ff2d20f5019e61bbe34ae`、载体及预算；仅向指定评测会话单次释放输入。领取、启动各 1 次，6 个观察进程均退出。依据是冻结判据与首次原件的逐项比较，不是进程退出码。
+
+| 判据 | 独立核分（所列分母分别全部通过） |
+|---|---|
+| E · 资格 | 43 项阶段／记录、3 项目标／claim。保管者按 canonical 头、来源与资格核对事实和状态。 |
+| R · 排序 | 9 个查询页、25 个 gold／lane、25 个 lane 分数、6 个 RRF 融合项、23 个页处置。Store 和 CLI 各取自己签发的游标续页。 |
+| W · 弱近邻 | 12 个禁入、12 个正向判据；按 Store 页、工具归档、实际送达分别核对。 |
+| D · 送达 | 33 份实收请求、16 项新交付、8 项装配选择、1 项送达可用性。合格历史保留，失格历史省略；新激活记忆未自动装配。 |
+| S · 单字 | 2 项默认不支持，2 项单字 gold 召回、1 项空对照；4 个非单字配对页、10 项检查点核验。显式慢路径只在 Store 两臂对比，未改普通 CLI 默认。 |
+| I · 任务结束 | 1 次原 intent 完成、5 项前后断言：原游标／引用完成前可用，完成后均被拒，同一会话恢复局部。 |
+| P · 负载 | 15 个采样、18 项边界；255／256 候选可分页，257 按上限拒绝。耗时按停点记载，无预设放行阈值。 |
+
+**原件与计量。** E／RW／D／S／I／P 分别实收 **2／17／8／0／0／6** 包，均为本机普通 CLI 配置的回环；外部模型请求与重试均为 0。Store 页、工具归档、实收 bytes 与相应 assembly/attempt 分别对账。实际逐候选 token 为 `unsupported`，费用为 `unknown`。22 类共有 274 个适用键，单位不同且会共用原件，不作一次总通过率。
+
+**判读边界。** 当前 revision 的事实与排名正确，但其持久 claim 身份字段仍含旧文本，不能据此宣称旧字节已擦除或不会出现在模型输入。首次离线评分的 4 个标记已对照原件核定：两项误把身份字段当作旧 revision 返回，两项未识别明确的授权拒绝。首版与复核版均留存，未改判据、分母或首测原件。旧集及两批定向首测保持原判；真实模型触发与终答、MC 对照、其他原生宿主及最终同 tree 的 portable CI 分列。
+
+**复核入口。** 本机 `artifacts/t24-b4-x02-independent-dec05/public/` 的 `verdict.json`（SHA-256 `c039980d072e8cc00b21565688054536fc75beeaa02d6d956eb7ef136ed538c7`）引用封存、绑定、释放及评测侧 `artifacts/t24-b4-x02-eval-dec05/public-first.json`。实现侧仅用公开元数据复算顺序、摘要链、各类分母与计数。保管者按受限原件独立核分，`retention.json`（SHA-256 `7e7ad0df100d995f375782c62f68aad26938e8324dda8b8ea730db74d9499094`）记录首次原件与另存副本各 **301 文件／53,716,372 字节**，树摘要均为 `1e8b712a320912f4252c60f469944132ee6eabf2b99201e2bddd99d597845d58`。留存位于仓库及临时目录之外的本机固定 NTFS 卷；以实际继承 ACL 核验，评测者与保管者的接触隔离按会话声明记录，不声称同一 Windows token 之间存在 OS 隔离。
 
 ## 来源接口的定向核对
 
