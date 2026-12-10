@@ -156,6 +156,12 @@ if (action === 'seed-canonical-state') {
     const newLease = probe.store.claimCaptureJob(probe.activity, next.jobId, DEFAULT_BUDGET, 1000);
     console.log(JSON.stringify({ binding, job, oldLease, newJobId: next.jobId, newLease, sends: probe.transport.count }));
   } finally { probe.close(); }
+} else if (action === 'read-canonical-entry') {
+  const ref = JSON.parse(value!);
+  const probe = openProbe(sandbox, undefined, undefined, ref.binding, undefined, true);
+  try { console.log(JSON.stringify({ ack: probe.archive.lookup(ref.eventId), archived: probe.archive.read(ref).text,
+    expanded: probe.store.expandSource(probe.activity, { ref, offset: 0, limit: 4096 }).text })); }
+  finally { probe.close(); }
 } else if (action === 'append-canonical') {
   const probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
   try {

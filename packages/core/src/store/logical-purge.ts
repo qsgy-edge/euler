@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue } from 'node:sqlite';
 import { check, sameBinding, sha256, sourceEventId } from '../contracts.ts';
 import type { SourceAck } from '../contracts.ts';
-import { recoveryReadKey, recoverySessionDigest } from './snapshot-recovery.ts';
+import { recoveryOwnerKey, recoveryReadKey, recoverySessionDigest } from './snapshot-recovery.ts';
 import type { BoundFile, BoundSource, MemoryRecord, SourceSearchHit, SourceUnitExcerpt } from './probe-store.ts';
 import type { ControlledFile, FilePresentation, FileReceipt } from '../context/file-contract.ts';
 import { checkFileReadDelivery, fileVersion, writeInterval } from './file-provenance.ts';
@@ -18,7 +18,7 @@ import { inspectPurgeJson, type PurgeJsonNode } from './purge-json.ts';
 export const PURGE_DATABASE_INVENTORY = {
   control: ['intent_tasks', 'schema_meta', 'owner_fences', 'maintenance_residuals', 'owner_activities', 'sessions', 'projects',
     'project_resources', 'workspaces', 'workspace_projects', 'memory_scopes', 'source_projection_health',
-    'store_recovery_events', 'store_recovery_sessions', 'store_recovery_reads', 'store_recovered_owners', 'execution_streams', 'execution_events', 'controlled_file_writes', 'file_versions', 'file_version_reads'],
+    'store_recovery_events', 'store_recovery_sessions', 'store_recovery_reads', 'store_recovered_owners', 'store_recovery_owner_seals', 'execution_streams', 'execution_events', 'controlled_file_writes', 'file_versions', 'file_version_reads'],
   content: ['owner_policies', 'project_rule_publications', 'session_project_bindings', 'intent_events', 'intent_heads', 'memory_discovery_grants', 'memory_discovery_projects',
     'memory_discovery_targets', 'source_query_receipts', 'memory_records', 'memory_revisions', 'memory_applicability',
     'capture_scope_sources', 'capture_scope_resolutions', 'capture_jobs', 'compartments', 'capture_work', 'provenance_refs', 'memory_heads', 'memory_events',
@@ -1638,7 +1638,15 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
   const recoveryUpdates: PurgePlan['recoveryUpdates'] = [];
   const ownerRows = db.prepare('SELECT rowid AS _rowid,* FROM store_recovered_owners ORDER BY kind,owner_id').all();
   const eraseOwners = ownerRows.filter(row => row.kind !== 'session' && tokens.has(String(row.owner_id)));
-  if (eraseOwners.length) selected.set('store_recovered_owners', eraseOwners);
+  if (eraseOwners.length) {
+    selected.set('store_recovered_owners', eraseOwners);
+    const findSeal = db.prepare('SELECT rowid AS _rowid,* FROM store_recovery_owner_seals WHERE owner_key=? AND operation_id=?');
+    selected.set('store_recovery_owner_seals', eraseOwners.map(row => {
+      const seal = findSeal.get(recoveryOwnerKey(String(row.kind), String(row.owner_id)), row.operation_id!);
+      check(seal, 'snapshot-recovery-evidence-gap');
+      return seal;
+    }));
+  }
   for (const row of db.prepare('SELECT rowid AS _rowid,* FROM store_recovery_events ORDER BY rowid').all()) {
     const owners = ownerRows.filter(r => r.operation_id === row.operation_id && !eraseOwners.includes(r)).map(r => ({ kind: r.kind, owner_id: r.owner_id }));
     const value = sha256(JSON.stringify(owners));
@@ -1797,6 +1805,10 @@ export function applyLogicalPurge(db: DatabaseSync, plan: PurgePlan): void {
       db.prepare('UPDATE store_recovery_sessions SET prefix_bytes=NULL,prefix_key=NULL,digest=? WHERE rowid=?').run(value, row._rowid!);
     } else db.prepare('UPDATE store_recovery_events SET purged_owners_hash=? WHERE operation_id=?').run(value, row.operation_id!);
   }
+  for (const row of plan.selected.get('store_recovery_owner_seals') ?? [])
+    check(!db.prepare('SELECT 1 FROM store_recovery_owner_seals WHERE owner_key=?').get(row.owner_key!), 'purge-database-postcondition-failed');
+  for (const row of plan.selected.get('store_recovered_owners') ?? [])
+    check(!db.prepare('SELECT 1 FROM store_recovered_owners WHERE kind=? AND owner_id=?').get(row.kind!, row.owner_id!), 'purge-database-postcondition-failed');
   for (const row of plan.selected.get('store_recovery_reads') ?? [])
     check(!db.prepare('SELECT 1 FROM store_recovery_reads WHERE operation_id=? AND session_id=? AND read_key=?')
       .get(row.operation_id!, row.session_id!, row.read_key!), 'purge-database-postcondition-failed');

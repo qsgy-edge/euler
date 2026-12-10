@@ -48,8 +48,8 @@ test('a completed restore registers late archives for scoped reads without rolli
 test('restoring a later verified prefix admits a proven new local entry after an earlier restore', () => {
   const sandbox = createSandbox();
   try {
-    const worker = (action: string) => {
-      const result = spawnSync(process.execPath, ['apps/cli/test/support/backup-worker.ts', sandbox.root, action], { encoding: 'utf8' });
+    const worker = (action: string, ...args: string[]) => {
+      const result = spawnSync(process.execPath, ['apps/cli/test/support/backup-worker.ts', sandbox.root, action, ...args], { encoding: 'utf8' });
       assert.equal(result.status, 0, result.stderr + result.stdout);
       return JSON.parse(result.stdout);
     };
@@ -57,17 +57,41 @@ test('restoring a later verified prefix admits a proven new local entry after an
     const morning = runBackupCli(sandbox.root, 'backup');
     assert.equal(morning.status, 0, morning.stderr);
     const late = worker('append-canonical').source, evening = worker('migration-checkpoint').snapshot;
+    const operations: string[] = [];
     for (const snapshot of [morning.events.find(e => e.event === 'backup-result').snapshot, evening]) {
       const restored = runBackupCli(sandbox.root, 'restore-snapshot', ['--snapshot', snapshot.id]);
       assert.equal(restored.status, 0, restored.stdout + restored.stderr);
+      operations.push(restored.events.find(e => e.event === 'snapshot-restored').receipt.operationId);
     }
-    const reader = openProbe(sandbox, undefined, undefined, early.binding, undefined, true);
+    const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'), { readOnly: true });
     try {
-      for (const ack of [early, late]) {
-        assert.deepEqual(reader.archive.lookup(ack.eventId), ack);
-        assert.equal(reader.store.expandSource(reader.activity, { ref: ack, offset: 0, limit: 4096 }).text, reader.archive.read(ack).text);
+      for (const table of ['store_recovery_sessions', 'store_recovery_reads']) {
+        assert.deepEqual(db.prepare(`SELECT DISTINCT operation_id FROM ${table}`).all().map(r => r.operation_id), [operations[1]]);
       }
-    } finally { reader.close(); }
+      assert.equal(db.prepare('SELECT count(*) AS n FROM store_recovery_events').get()!.n, 2);
+      for (const row of db.prepare('SELECT payload FROM store_restores').all()) assert.equal('sourceReads' in JSON.parse(String(row.payload)), false);
+      assert.equal(db.prepare("SELECT operation_id FROM store_recovered_owners WHERE kind='session' AND owner_id=?").get(early.binding.sessionId)!.operation_id, operations[0]);
+    } finally { db.close(); }
+    for (const ack of [early, late]) {
+      const read = worker('read-canonical-entry', JSON.stringify(ack));
+      assert.deepEqual(read.ack, ack);
+      assert.equal(read.expanded, read.archived);
+    }
+    const rewind = runBackupCli(sandbox.root, 'restore-snapshot', ['--snapshot', morning.events.find(e => e.event === 'backup-result').snapshot.id]);
+    assert.equal(rewind.status, 0, rewind.stdout + rewind.stderr);
+    const oldDetail = new DatabaseSync(join(sandbox.root, 'probe.sqlite'), { readOnly: true });
+    try {
+      for (const table of ['store_recovery_sessions', 'store_recovery_reads'])
+        assert.equal(oldDetail.prepare(`SELECT 1 FROM ${table} WHERE operation_id=?`).get(operations[1]!), undefined);
+      assert.ok(oldDetail.prepare('SELECT 1 FROM store_recovery_events WHERE operation_id=?').get(operations[1]!));
+    } finally { oldDetail.close(); }
+    const reopened = openProbe(sandbox, undefined, undefined, early.binding, undefined, true);
+    try {
+      assert.deepEqual(reopened.archive.lookup(early.eventId), early);
+      assert.equal(reopened.archive.lookup(late.eventId), null);
+      assert.throws(() => reopened.archive.append(randomUUID(), 'old owner'), /recovered-stream-blocked/);
+      reopened.store.auditStore(reopened.activity);
+    } finally { reopened.close(); }
   } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
 });
 

@@ -20,7 +20,7 @@ import { checkSqliteSnapshot, deleteSnapshot, inspectSnapshotFiles, removeSnapsh
 import type { SnapshotFile, StoreSnapshot, SnapshotCleanupManifest } from './snapshots.ts';
 import { auditFileEvidence, fileProvenanceDDL, fileVersion, physicalVersions } from './file-provenance.ts';
 import { checkStoreSchema, convertRecoveryStage, recoveryReadDDL } from './recovery-schema.ts';
-import { copyRecoveryHistory, writeRecoveryReads, freezeSourceReads, recoverySourceOwners, recoveryAllowsRead, recoveryFileNames, recoveryReadProject, recoveryReceipts, readRecoveryPlanMetadata, restoreFile } from './snapshot-recovery.ts';
+import { copyRecoveryHistory, ownerRecoveryReceipt, sealRecoveryOwner, storedReads, limitLegacyReadCoverage, recoveryReadDigest, writeRecoveryReads, frozenRecoveryOwners, freezeSourceReads, recoverySourceOwners, recoveryAllowsRead, recoveryFileNames, recoveryReadProject, recoveryReceipts, readRecoveryPlanMetadata, restoreFile } from './snapshot-recovery.ts';
 import type { SnapshotRecoveryPlan, SnapshotRecoveryPreparation, SnapshotRecoveryReceipt } from './snapshot-recovery.ts';
 import type { ControlledFile, FileReceipt } from '../context/file-contract.ts';
 import { API_VERSION, check, localProjects, localScope, requireProject, sameBinding, sha256, sourceEventId, uuid, validateBudget } from '../contracts.ts';
@@ -280,7 +280,7 @@ interface Fence {
 const DDL = `
 CREATE TABLE schema_meta (
   singleton INTEGER PRIMARY KEY CHECK(singleton=1), store_id TEXT NOT NULL REFERENCES owner_fences(store_id),
-  schema_version INTEGER NOT NULL CHECK(schema_version=37), ddl_hash TEXT NOT NULL,
+  schema_version INTEGER NOT NULL CHECK(schema_version=38), ddl_hash TEXT NOT NULL,
   app_id TEXT NOT NULL, os_user TEXT NOT NULL
 ) STRICT;
 CREATE TABLE owner_fences (
@@ -863,7 +863,7 @@ CREATE TRIGGER immutable_evolution_proposals_delete BEFORE DELETE ON evolution_p
 CREATE TRIGGER immutable_search_projection_jobs_update BEFORE UPDATE ON search_projection_jobs BEGIN SELECT RAISE(ABORT,'append-only'); END;
 CREATE TRIGGER immutable_search_projection_jobs_delete BEFORE DELETE ON search_projection_jobs WHEN euler_purge_writer()!=1 BEGIN SELECT RAISE(ABORT,'append-only'); END;
 CREATE INDEX memory_heads_eligibility ON memory_heads(lifecycle, verification, scope_kind, scope_id, scope_resolved);
-PRAGMA user_version=37;
+PRAGMA user_version=38;
 ` + ['project_rule_publications','capture_scope_sources','capture_scope_resolutions','session_project_bindings','workspaces','workspace_projects','memory_discovery_projects','memory_discovery_targets','presentation_targets','activation_batches','schema_meta','sessions','execution_streams','execution_events','memory_applicability','request_events','projects','project_resources','memory_scopes','conflict_sets','conflict_members','verification_evidence','proposal_evidence','proposal_source_units','projection_jobs','feedback_events','source_query_receipts','store_recovery_events','store_recovered_owners'].map(table => `
 CREATE TRIGGER immutable_${table}_update BEFORE UPDATE ON ${table} ${['request_events','execution_events','execution_streams','store_recovery_events'].includes(table) ? 'WHEN euler_purge_writer()!=1 ' : ''}BEGIN SELECT RAISE(ABORT,'append-only'); END;
 CREATE TRIGGER immutable_${table}_delete BEFORE DELETE ON ${table} WHEN euler_purge_writer()!=1 BEGIN SELECT RAISE(ABORT,'append-only'); END;
@@ -942,7 +942,7 @@ export class ProbeStore {
             .run(storeId, binding.ownerId, binding.hostId, resources.root.path, resources.root.identity.dev, resources.root.identity.ino,
               resources.store.path, resources.store.identity.dev, resources.store.identity.ino);
           this.#insertSession(binding, resources.source);
-          this.#db.prepare('INSERT INTO schema_meta VALUES (1,?,37,?,?,?)')
+          this.#db.prepare('INSERT INTO schema_meta VALUES (1,?,38,?,?,?)')
             .run(storeId, probeSchemaDigest, appId, userInfo().username);
         });
       } else {
@@ -964,7 +964,7 @@ export class ProbeStore {
     try {
       // A legacy store cannot be opened by the ordinary maintenance entry point.
       // Resume only an already approved cleanup for this exact backup under its old fence.
-      if (store.#db.prepare('PRAGMA user_version').get()!.user_version !== 37) {
+      if (store.#db.prepare('PRAGMA user_version').get()!.user_version !== 38) {
         const approvals = store.#db.prepare('SELECT * FROM store_restores WHERE cleanup IS NOT NULL').all();
         if (approvals.length) {
           const pending = approvals[0]!;
@@ -1927,7 +1927,7 @@ export class ProbeStore {
   }
 
   #requestRecoveryStatus(kind: ExecutionStream['ownerKind'], ownerId: string): Pick<RequestStatus, 'recovery'> {
-    const recovery = recoveryReceipts(this.#db).get(`${kind}/${ownerId}`);
+    const recovery = ownerRecoveryReceipt(this.#db, kind, ownerId);
     return recovery ? { recovery } : {};
   }
 
@@ -7660,27 +7660,12 @@ export class ProbeStore {
       else if (existsSync(join(original.path, 'store.sqlite-wal'))) unlinkSync(join(original.path, 'store.sqlite-wal'));
       write('restore.sqlite', '');
       const stagePath = join(original.path, 'restore.sqlite');
-      const snapshot = new DatabaseSync(join(preparation.snapshot.directory.path, 'store.sqlite'), { readOnly: true });
-      let owners: SnapshotRecoveryPlan['owners'], controlledFiles: ControlledFile[];
-      const sourceReads: NonNullable<SnapshotRecoveryPlan['sourceReads']> = {};
-      try {
-        controlledFiles = this.#recoveryPublications(preparation.controlledFiles, snapshot, this.#db);
-        const all = [this.#db, snapshot].flatMap(database => [
-          ...database.prepare('SELECT owner_kind AS kind,owner_id FROM execution_streams').all(),
-          ...database.prepare("SELECT 'session' AS kind,session_id AS owner_id FROM sessions").all(),
-          ...database.prepare("SELECT 'job' AS kind,job_id AS owner_id FROM capture_jobs").all(),
-        ]);
-        for (const item of recoverySourceOwners(snapshot, preparation.sources)) {
-          all.push({ kind: 'session', owner_id: item.binding.sessionId });
-          const file = preparation.snapshot.files.find(f => f.role === 'source' && f.source.path === item.source.path);
-          const bytes = file ? readFileSync(join(preparation.snapshot.directory.path, file.name)) : snapshotBytes(item.source);
-          sourceReads[item.binding.sessionId] = freezeSourceReads(preparation.operationId, file ? snapshot : this.#db, this.#db, item, bytes);
-        }
-        owners = [...new Map(all.map(owner => [`${String(owner.kind)}/${String(owner.owner_id)}`,
-          { kind: String(owner.kind) as SnapshotRecoveryPlan['owners'][number]['kind'], ownerId: String(owner.owner_id) }])).values()];
-      } finally { snapshot.close(); }
+      const selected = new DatabaseSync(join(preparation.snapshot.directory.path, 'store.sqlite'), { readOnly: true });
+      let owners: SnapshotRecoveryPlan['owners'];
+      try { owners = frozenRecoveryOwners(this.#db, selected, preparation.sources); }
+      finally { selected.close(); }
       const plan: SnapshotRecoveryPlan = { operationId: preparation.operationId, snapshot: preparation.snapshot, original, originals, owners, sources: preparation.sources,
-        sourceReads, controlledFiles, receipt: preparation.receipt, stage: { path: stagePath, identity: fileIdentity(stagePath) } };
+        controlledFiles: preparation.controlledFiles, receipt: preparation.receipt, stage: { path: stagePath, identity: fileIdentity(stagePath) } };
       syncSnapshotDirectory(original.path);
       const payload = JSON.stringify(plan);
       this.#db.prepare("UPDATE store_restores SET state='prepared',payload=?,digest=? WHERE operation_id=? AND state='preparing'")
@@ -7701,9 +7686,9 @@ export class ProbeStore {
     });
   }
 
-  // A legacy prepared operation already froze both database generations. Reopen its
-  // pre-restore database (including its WAL) on the private stage, never on the originals.
-  #completeLegacyPlan(plan: SnapshotRecoveryPlan, inventory: SnapshotCleanupManifest['files']): void {
+  // Reconstruct from the two frozen generations, including after the live database
+  // has already been replaced. Open SQLite only on the private copy of the original.
+  #frozenRecoveryReads(plan: SnapshotRecoveryPlan, inventory: SnapshotCleanupManifest['files']) {
     const originalBytes = (file: SnapshotFile) => {
       const entry = inventory.find(item => item.name === file.name);
       check(entry && entry.bytes === file.bytes && entry.hash === file.hash, 'snapshot-content-mismatch');
@@ -7712,7 +7697,9 @@ export class ProbeStore {
       return bytes;
     };
     const store = plan.originals.find(file => file.name === 'store.sqlite');
-    check(store && plan.stage.path === join(plan.original.path, 'restore.sqlite'), 'snapshot-recovery-evidence-gap');
+    check(store && plan.original.path === join(this.#resources.root.path, 'recovery-' + plan.operationId)
+      && plan.stage.path === join(plan.original.path, 'restore.sqlite')
+      && new Set(plan.originals.map(file => file.name)).size === plan.originals.length, 'snapshot-recovery-evidence-gap');
     const resetSidecars = () => {
       for (const ext of ['-wal', '-shm', '-journal']) {
         const path = plan.stage.path + ext;
@@ -7722,13 +7709,16 @@ export class ProbeStore {
     resetSidecars();
     restoreFile(plan.stage, originalBytes(store));
     const wal = plan.originals.find(file => file.name === 'store.sqlite-wal');
+    check(Boolean(wal) === inventory.some(entry => entry.name === 'store.sqlite-wal'), 'snapshot-recovery-evidence-gap');
     if (wal) writeSnapshotFile(plan.stage.path + '-wal', originalBytes(wal));
     const current = new DatabaseSync(plan.stage.path, { readOnly: true });
     try {
-      check(checkStoreSchema(current, probeSchemaDigest, this.#storeId, this.#appId, userInfo().username, true) === 34,
-        'snapshot-recovery-evidence-gap');
+      const originalVersion = checkStoreSchema(current, probeSchemaDigest, this.#storeId, this.#appId, userInfo().username, true);
+      recoveryReceipts(current);
       const snapshot = new DatabaseSync(join(plan.snapshot.directory.path, 'store.sqlite'), { readOnly: true });
       try {
+        checkStoreSchema(snapshot, probeSchemaDigest, this.#storeId, this.#appId, userInfo().username, true);
+        recoveryReceipts(snapshot);
         const reads: NonNullable<SnapshotRecoveryPlan['sourceReads']> = {};
         for (const owner of recoverySourceOwners(snapshot, plan.sources)) {
           const matches = (file: SnapshotFile) => file.role === 'source' && file.source.path === owner.source.path
@@ -7738,8 +7728,16 @@ export class ProbeStore {
           const bytes = selected ? readFileSync(join(plan.snapshot.directory.path, selected.name)) : originalBytes(original!);
           reads[owner.binding.sessionId] = freezeSourceReads(plan.operationId, selected ? snapshot : current, current, owner, bytes);
         }
-        plan.sourceReads = reads;
+        plan.owners = frozenRecoveryOwners(current, snapshot, plan.sources);
         plan.controlledFiles = this.#recoveryPublications(plan.controlledFiles, snapshot, current);
+        // Legacy evidence can restrict a proven read, never grant one by itself.
+        if (originalVersion < 38 && plan.sourceReads) limitLegacyReadCoverage(reads, plan.sourceReads);
+        if (plan.readSetDigest !== undefined) {
+          // An installed takeover has already discarded the legacy plan's detailed ceiling.
+          limitLegacyReadCoverage(reads, storedReads(this.#db, plan.operationId));
+          check(plan.readSetDigest === recoveryReadDigest(reads), 'snapshot-recovery-evidence-gap');
+        }
+        return reads;
       } finally { snapshot.close(); }
     } finally { current.close(); resetSidecars(); }
   }
@@ -7750,21 +7748,20 @@ export class ProbeStore {
     this.#transaction(() => {
       check(this.#assertCoordinator(coordinator).state === 'exclusive', 'maintenance-not-exclusive');
       verifySnapshot(plan.snapshot);
-      const legacyPrepared = plan.sourceReads === undefined;
       const inventory = inspectSnapshotFiles(plan.original, recoveryFileNames(plan));
       const byName = new Map(inventory.map(entry => [entry.name, entry]));
       for (const original of plan.originals) {
         const entry = byName.get(original.name);
         check(entry && entry.bytes === original.bytes && entry.hash === original.hash, 'snapshot-content-mismatch');
       }
-      if (legacyPrepared) this.#completeLegacyPlan(plan, inventory);
+      const reads = this.#frozenRecoveryReads(plan, inventory);
       restoreFile(plan.stage, readFileSync(join(plan.snapshot.directory.path, 'store.sqlite')));
       const stage = new DatabaseSync(plan.stage.path);
       try {
         stage.function('euler_store_writer', () => 1);
         stage.function('euler_purge_writer', () => 0);
         stage.exec('PRAGMA foreign_keys=ON; BEGIN IMMEDIATE; PRAGMA defer_foreign_keys=ON;');
-        if (checkStoreSchema(stage, probeSchemaDigest, this.#storeId, this.#appId, userInfo().username, true) !== 37)
+        if (checkStoreSchema(stage, probeSchemaDigest, this.#storeId, this.#appId, userInfo().username, true) !== 38)
           convertRecoveryStage(stage, probeSchemaDigest);
         const copy = (table: string, row: Record<string, unknown>) => {
           const columns = Object.keys(row);
@@ -7811,11 +7808,15 @@ export class ProbeStore {
         }
         copyRecoveryHistory(this.#db, stage);
         stage.exec('DELETE FROM store_restores');
-        for (const row of this.#db.prepare('SELECT * FROM store_restores').all()) copy('store_restores', row);
-        if (legacyPrepared) {
-          const payload = JSON.stringify(plan);
-          stage.prepare("UPDATE store_restores SET payload=?,digest=? WHERE operation_id=? AND state='prepared'")
-            .run(payload, sha256(payload), plan.operationId);
+        for (const row of this.#db.prepare('SELECT * FROM store_restores').all()) {
+          if (row.state === 'prepared' || row.state === 'complete') {
+            const metadata = row.operation_id === plan.operationId ? plan : readRecoveryPlanMetadata(row);
+            delete metadata.sourceReads;
+            if (row.operation_id === plan.operationId) metadata.readSetDigest = recoveryReadDigest(reads);
+            else delete metadata.readSetDigest;
+            row.payload = JSON.stringify(metadata); row.digest = sha256(row.payload);
+          }
+          copy('store_restores', row);
         }
         const currentFence = this.#db.prepare('SELECT * FROM owner_fences WHERE store_id=?').get(this.#storeId)!;
         const snapshotRows = this.#db.prepare('SELECT * FROM store_snapshots').all();
@@ -7832,9 +7833,8 @@ export class ProbeStore {
         for (const row of snapshotRows) copy('store_snapshots', row);
         const receipt = JSON.stringify(plan.receipt);
         stage.prepare('INSERT OR IGNORE INTO store_recovery_events (operation_id,receipt,digest) VALUES (?,?,?)').run(plan.operationId, receipt, sha256(receipt));
-        if (plan.sourceReads) writeRecoveryReads(stage, plan.operationId, plan.sourceReads);
-        for (const owner of plan.owners) stage.prepare('INSERT OR IGNORE INTO store_recovered_owners VALUES (?,?,?)')
-          .run(owner.kind, owner.ownerId, plan.operationId);
+        writeRecoveryReads(stage, plan.operationId, reads);
+        for (const owner of plan.owners) sealRecoveryOwner(stage, owner.kind, owner.ownerId, plan.operationId);
         stage.prepare("UPDATE owner_activities SET stop_state='absent',stop_observed_at=?,stop_method='snapshot-exclusive-recovery' WHERE id!=?")
           .run(plan.receipt.createdAt, currentFence.coordinator_activity!);
         const columns = Object.keys(currentFence).filter(key => key !== 'store_id');
