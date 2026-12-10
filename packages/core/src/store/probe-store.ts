@@ -2228,12 +2228,34 @@ export class ProbeStore {
       const stream = this.#readStream(run.streamId);
       check(run.ownerKind === stream.ownerKind && run.ownerId === stream.ownerId, 'stream-owner-evidence-gap');
       ownerRecoveryReceipt(this.#db, stream.ownerKind, stream.ownerId);
-      if (run.state === 'sealed') return run;
-      this.#db.prepare("UPDATE request_runs SET state='sealed' WHERE run_id=?").run(runId);
-      this.#requestEvent(runId, 'run-sealed', null, JSON.stringify({ schema: 'run-sealed@1', runId,
-        activityId: activity.id, sealedAt: new Date().toISOString() }), activity.id);
-      return this.#requestRun(activity, runId);
+      return this.#sealRun(run, activity.id);
     });
+  }
+
+  sealRecoveredWorkerRequest(coordinator: string, runId: string): void {
+    const sealed = this.#transaction(() => {
+      const fence = this.#assertCoordinator(coordinator);
+      check(fence.state === 'exclusive' && fence.coordinator_activity, 'maintenance-not-exclusive');
+      check(fence.health === 'healthy', 'store-integrity-failed');
+      check(!this.#db.prepare("SELECT 1 FROM store_restores WHERE state IN ('preparing','prepared')").get(), 'snapshot-recovery-in-progress');
+      check(!this.#db.prepare("SELECT 1 FROM store_snapshots WHERE cleanup IS NOT NULL UNION ALL SELECT 1 FROM store_restores WHERE cleanup IS NOT NULL LIMIT 1").get(), 'snapshot-cleanup-in-progress');
+      if (!this.acquireMaintenance(coordinator).acquired) return false;
+      check(this.fence().state === 'exclusive', 'maintenance-not-exclusive');
+      const ledger = this.#readProjectRequestLedger(runId);
+      check(ledger.recovery && ledger.run.ownerKind !== 'session', 'recovered-worker-required');
+      this.#sealRun(ledger.run, fence.coordinator_activity);
+      return true;
+    });
+    check(sealed, 'maintenance-residuals-or-participants');
+  }
+
+  #sealRun(run: RequestRun, activityId: string): RequestRun {
+    if (run.state === 'sealed') return run;
+    const { runId } = run;
+    this.#db.prepare("UPDATE request_runs SET state='sealed' WHERE run_id=?").run(runId);
+    this.#requestEvent(runId, 'run-sealed', null, JSON.stringify({ schema: 'run-sealed@1', runId,
+      activityId, sealedAt: new Date().toISOString() }), activityId);
+    return { ...run, state: 'sealed' };
   }
 
   startRequestAttempt(activity: Activity, input: { runId: string; assemblyId: string; payloadHash: string; byteLength: number; adapterVersion: string }): RequestAttempt {

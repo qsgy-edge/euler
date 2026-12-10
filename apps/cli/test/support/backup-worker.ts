@@ -222,18 +222,23 @@ if (action === 'issue-workers' || action === 'resume-workers') {
   } finally { store.close(); }
 } else if (action === 'unknown' || action === 'unknown-session') {
   const binding = action === 'unknown-session' ? bindingOf(sandbox)
-    : { ...bindingOf(sandbox), sessionId: randomUUID(), branchId: randomUUID() };
+    : { ...bindingOf(sandbox), sessionId: randomUUID(), branchId: randomUUID(),
+      ...(value === 'with-sibling' ? { projectId: randomUUID() } : {}) };
   if (action === 'unknown') createSandboxSession(sandbox, binding);
   const jobId = randomUUID();
   const owner = action === 'unknown' ? { kind: 'job' as const, id: jobId, authorizationId: jobId } : undefined;
   const probe = openProbe(sandbox, undefined, owner, binding, undefined, true);
   try {
     const run = new ProbeSession(probe.store, probe.activity, { version: API_VERSION, binding, source: probe.archive, transport: probe.transport });
+    const sibling = value === 'with-sibling' ? new ProbeSession(probe.store, probe.activity, {
+      version: API_VERSION, binding, source: probe.archive, transport: probe.transport,
+    }) : undefined;
     const turn = run.prepare(randomUUID(), 'A post-snapshot synthetic request whose result is unknown.');
     const attempt = probe.store.startRequestAttempt(probe.activity, { runId: run.runId, assemblyId: turn.assemblyId,
       payloadHash: turn.payloadHash, byteLength: Buffer.byteLength(turn.payload), adapterVersion: API_VERSION });
     probe.transport.send(turn.payload, attempt);
-    console.log(JSON.stringify({ jobId, sessionId: binding.sessionId, runId: run.runId, attemptId: attempt.attemptId }));
+    console.log(JSON.stringify({ jobId, sessionId: binding.sessionId, runId: run.runId, attemptId: attempt.attemptId,
+      ...(sibling ? { binding, siblingRunId: sibling.runId } : {}) }));
   } finally { probe.store.close(); }
 } else if (action === 'backup-crash') {
   const mkdir = fs.mkdirSync;

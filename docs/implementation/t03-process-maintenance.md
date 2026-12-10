@@ -26,7 +26,7 @@ npm run demo -- maintain --sandbox <root>
 npm run demo -- maintenance-status --sandbox <root>
 ```
 
-Run `hold` and `maintain` in separate terminals. `hold` starts a registered child job. The maintenance terminal accepts `inspect`, `acquire`, `release`, and `cancel`. After maintenance closes admission, `append` in the runtime terminal must report `late-append-blocked`. Send `stop` to the runtime; it waits for the controlled task's actual exit. Then `acquire` and `release` permit a fresh `run --sandbox <root>`. `cancel` also opens a new epoch, while the old runtime remains fenced. EOF or killing the coordinator leaves the fence closed; a replacement coordinator must observe its absence before takeover. The status command does not register a business activity or call a model.
+Run `hold` and `maintain` in separate terminals. `hold` starts a registered child job. The maintenance terminal accepts `inspect`, `acquire`, `release`, and `cancel`. Under exclusive maintenance, `seal-recovered <run-id>` explicitly closes one [recovered worker request](t20-backup-recovery.md#restoring-and-retaining-uncertainty). After maintenance closes admission, `append` in the runtime terminal must report `late-append-blocked`. Send `stop` to the runtime; it waits for the controlled task's actual exit. Then `acquire` and `release` permit a fresh `run --sandbox <root>`. `cancel` also opens a new epoch, while the old runtime remains fenced. EOF or killing the coordinator leaves the fence closed; a replacement coordinator must observe its absence before takeover. The status command does not register a business activity or call a model.
 
 ## Storage and admission
 

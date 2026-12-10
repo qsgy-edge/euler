@@ -40,8 +40,17 @@ function readMaintenanceSource(sandbox: Sandbox, source: BoundFile, ref: SourceA
     fixture: { ...sandbox.fixture, ...ref.binding } }, action => action()).read(ref);
 }
 
-export function openMaintenanceStore(sandbox: Sandbox): ProbeStore {
-  const store: ProbeStore = new ProbeStore(resourcesOf(sandbox), sandbox.storeId, bindingOf(sandbox), false,
+export function openMaintenanceStore(sandbox: Sandbox, sessionId?: string): ProbeStore {
+  const resources = resourcesOf(sandbox);
+  let binding = bindingOf(sandbox);
+  if (sessionId !== undefined && sessionId !== binding.sessionId) {
+    const base = new ProbeStore(resources, sandbox.storeId, binding, false, undefined, sandbox.appId);
+    try {
+      binding = base.currentBinding(sessionId);
+      resources.source = base.sessionSource(binding);
+    } finally { base.close(); }
+  }
+  const store: ProbeStore = new ProbeStore(resources, sandbox.storeId, binding, false,
     ref => readMaintenanceSource(sandbox, store.sessionSource(ref.binding), ref), sandbox.appId);
   return store;
 }

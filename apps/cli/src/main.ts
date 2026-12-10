@@ -14,7 +14,7 @@ import { AGENT_BUDGET, runAgentDemo, runInteractiveSession } from './agent-cli.t
 import { deliverMemoryInfo, runInfoDelivery, runInfoQuery, runRememberSession } from './owner-memory.ts';
 import { runHandoffDemo } from './analysis-handoff.ts';
 import { runContextDemo } from './context-cli.ts';
-import { backupSandbox, listSandboxBackups, restoreSandboxSnapshot, runNewRecoverySession } from './backup.ts';
+import { backupSandbox, listSandboxBackups, openMaintenanceStore, restoreSandboxSnapshot, runNewRecoverySession } from './backup.ts';
 import { runHistorianDemo, runHistorianDrain } from './historian.ts';
 import { runCaptureDemo, runCaptureDrain } from './capture.ts';
 import { runPurge } from './purge.ts';
@@ -81,8 +81,8 @@ async function hold(sandbox: Sandbox, task: boolean, reservationId?: string, wai
   }
 }
 
-async function maintain(sandbox: Sandbox) {
-  const store = new ProbeStore(resourcesOf(sandbox), sandbox.storeId, bindingOf(sandbox), false, undefined, sandbox.appId);
+async function maintain(sandbox: Sandbox, sessionId?: string) {
+  const store = openMaintenanceStore(sandbox, sessionId);
   const coordinator = randomUUID();
   const lines = createInterface({ input: process.stdin });
   try {
@@ -96,6 +96,15 @@ async function maintain(sandbox: Sandbox) {
     for await (const line of lines) {
       if (line === 'acquire') acquire();
       if (line === 'inspect') emit('maintenance-status', store.maintenanceStatus());
+      if (line === 'seal-recovered' || line.startsWith('seal-recovered ')) {
+        const runId = line.slice('seal-recovered '.length);
+        try {
+          store.sealRecoveredWorkerRequest(coordinator, runId);
+          emit('maintenance-request-sealed', { runId });
+        } catch (error) {
+          emit('maintenance-seal-denied', { reason: (error as Error).message });
+        }
+      }
       if (line === 'cancel') {
         const cancelled = store.cancelMaintenance(coordinator);
         emit('maintenance-cancelled', { epoch: cancelled.epoch, fence: cancelled });
@@ -304,7 +313,7 @@ async function main() {
   const snapshotCommands = ['backup', 'backups', 'restore-snapshot', 'recovery-new-session'];
   check([...snapshotCommands, ...requestCommands, 'archive-reconcile', 'purge', 'historian', 'historian-drain', 'context', 'capture-drain', 'capture-status', 'capture-reconcile', 'handoff', 'capture', 'agent', 'agent-status', 'remember', 'info', 'create', 'run', 'recover', 'memory', 'memory-worker', 'memory-reconcile', 'hold', 'task', 'maintain', 'maintenance-status', 'success', 'blocked', 'archive-failure', 'archive-only', 'cancelled', 'maintenance'].includes(command), 'invalid-command');
   const options = args.values.budget ? JSON.parse(args.values.budget) as Partial<ProbeBudget> : {};
-  check(args.values.session === undefined || command === 'archive-reconcile', 'archive-reconcile-only-option');
+  check(args.values.session === undefined || command === 'archive-reconcile' || command === 'maintain', 'session-selection-unavailable');
   check(!args.values['wait-child-launch'] || command === 'hold', 'hold-only-option');
   check(Object.keys(options).every(key => key in DEFAULT_BUDGET), 'invalid-budget');
   const budget = { ...DEFAULT_BUDGET, ...options };
@@ -398,7 +407,7 @@ async function main() {
   if (command === 'create') return;
   if (command === 'hold' || command === 'task') return hold(sandbox, command === 'task', args.values.reservation, args.values['wait-child-launch']);
   if (command === 'purge') return runPurge(sandbox, args.values.record, args.values.scenario);
-  if (command === 'maintain') return maintain(sandbox);
+  if (command === 'maintain') return maintain(sandbox, args.values.session);
   if (command === 'maintenance-status') {
     const store = new ProbeStore(resourcesOf(sandbox), sandbox.storeId, bindingOf(sandbox), false, undefined, sandbox.appId);
     try { emit('maintenance-status', store.maintenanceStatus()); }

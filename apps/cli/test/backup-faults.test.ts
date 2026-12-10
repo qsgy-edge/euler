@@ -54,6 +54,48 @@ for (const when of ['before', 'after']) test(`a ${when}-snapshot unknown job sta
   } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
 });
 
+test('only an explicit maintenance seal closes the selected recovered worker request', t => {
+  const sandbox = createSandbox();
+  t.after(() => rmSync(sandbox.root, { recursive: true, force: true }));
+  function maintain(session: string | null, ...commands: string[]) {
+    const result = spawnSync(process.execPath, ['apps/cli/src/main.ts', 'maintain', '--sandbox', sandbox.root,
+      ...(session ? ['--session', session] : [])], {
+      encoding: 'utf8', timeout: 15000, input: [...commands, 'release', ''].join('\n'),
+    });
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    return result.stdout.trim().split('\n').map(line => JSON.parse(line));
+  }
+  const work = child('apps/cli/test/support/backup-worker.ts', [sandbox.root, 'unknown', 'with-sibling']);
+  assert.equal(work.status, 0, work.stderr);
+  const target = work.events[0]!;
+  const command = 'seal-recovered ' + target.runId;
+  assert.ok(maintain(target.sessionId, command).some(e => e.event === 'maintenance-seal-denied' && e.reason === 'recovered-worker-required'));
+  const snapshot = cli(sandbox.root, 'backup').find(e => e.event === 'backup-result').snapshot;
+  const restored = cli(sandbox.root, 'restore-snapshot', '--snapshot', snapshot.id).find(e => e.event === 'snapshot-restored');
+  const receiver = join(sandbox.root, 'counting-receiver.jsonl'), before = readFileSync(receiver);
+  const scoped = child('apps/cli/src/main.ts', ['request-seal', '--sandbox', sandbox.root, '--request', target.runId]);
+  assert.notEqual(scoped.status, 0);
+  assert.ok(maintain(null, command).some(e => e.event === 'maintenance-seal-denied' && e.reason === 'request-scope-mismatch'));
+  const events = maintain(target.sessionId, command, command);
+  assert.deepEqual(events.filter(e => e.event === 'maintenance-request-sealed').map(e => e.runId), [target.runId, target.runId]);
+  const observer = openProbe(sandbox, undefined, undefined, target.binding, undefined, true);
+  try {
+    const owner = { kind: 'job' as const, id: target.jobId, authorizationId: target.jobId };
+    const status = observer.store.requestStatus(observer.activity, target.runId, owner);
+    assert.equal(status.sealed, true);
+    const seals = status.events.filter(e => e.kind === 'run-sealed');
+    assert.equal(seals.length, 1);
+    assert.equal(seals[0]!.activityId, events.find(e => e.event === 'maintenance-exclusive').fence.coordinator_activity);
+    assert.equal(status.attempts.length, 1);
+    assert.equal(status.attempts[0]?.attemptId, target.attemptId);
+    assert.equal(status.attempts[0]?.outcome, 'unknown-sent');
+    assert.equal(status.recovery?.operationId, restored.receipt.operationId);
+    assert.equal(observer.store.requestStatus(observer.activity, target.siblingRunId, owner).sealed, false);
+    assert.throws(() => observer.store.register(owner), /recovered-stream-blocked/);
+    assert.deepEqual(readFileSync(receiver), before);
+  } finally { observer.close(); }
+});
+
 test('explicit sealing preserves an unfinished recovered session attempt', t => {
   const sandbox = createSandbox();
   t.after(() => rmSync(sandbox.root, { recursive: true, force: true }));
