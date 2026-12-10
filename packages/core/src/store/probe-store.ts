@@ -2235,7 +2235,8 @@ export class ProbeStore {
   sealRecoveredWorkerRequest(coordinator: string, runId: string): void {
     const sealed = this.#transaction(() => {
       const fence = this.#assertCoordinator(coordinator);
-      check(fence.state === 'exclusive' && fence.coordinator_activity, 'maintenance-not-exclusive');
+      check(fence.state === 'exclusive' && fence.coordinator_activity && fence.coordinator_stream, 'maintenance-not-exclusive');
+      check(this.#readStream(fence.coordinator_stream).projectId === this.#binding.projectId, 'request-scope-mismatch');
       check(fence.health === 'healthy', 'store-integrity-failed');
       check(!this.#db.prepare("SELECT 1 FROM store_restores WHERE state IN ('preparing','prepared')").get(), 'snapshot-recovery-in-progress');
       check(!this.#db.prepare("SELECT 1 FROM store_snapshots WHERE cleanup IS NOT NULL UNION ALL SELECT 1 FROM store_restores WHERE cleanup IS NOT NULL LIMIT 1").get(), 'snapshot-cleanup-in-progress');

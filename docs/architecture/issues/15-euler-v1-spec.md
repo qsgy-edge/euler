@@ -214,7 +214,7 @@ Tool call 的执行事实使用 provider/host-neutral 的 Core 结果信封，�
 
 assembly/no-started 为 not-dispatched；started/no-finished 为 orphaned/unknown-sent，不能自动重发。选择、顺序、预算与 refs 必须在 store 完整时可复算；privacy purge 是授权破坏性例外，保留无内容 envelope/状态并标不可完整复算。Canonical 损坏是完整性失败，不是该例外；恢复 gap 规则见 I19。
 
-恢复入口复用 Host 的维护操作，不新增模型工具：可查 provider/operation owner 时追加对账证据；不可查时展示 unknown、潜在重复费用/副作用及关联 run，owner 可明确封存旧 run。封存不把 unknown 改写成未发送/成功。需要重新工作时创建关联旧记录的新 run/operation，并重新检查授权、预算及资源现状；非幂等副作用须先对账或由 owner 明确承担重复风险，不能通过新 session 或自动续跑绕过阻断。
+恢复入口复用 Host 的维护操作，不新增模型工具：可查 provider/operation owner 时追加对账证据；不可查时展示 unknown、潜在重复费用/副作用及关联 run，owner 可明确封存旧 run。快照恢复后，owner 可在项目绑定的独占维护入口点名封存一个旧后台 run；账本记录执行封存的协调器，不恢复该 worker 的执行权，也不影响同一 worker 的其他 run。封存不把 unknown 改写成未发送/成功。需要重新工作时创建关联旧记录的新 run/operation，并重新检查授权、预算及资源现状；非幂等副作用须先对账或由 owner 明确承担重复风险，不能通过新 session 或自动续跑绕过阻断。
 
 ### I12. AGENTS 与 guidance
 
