@@ -11,7 +11,9 @@ createSandboxSession(sandbox, binding);
 const probe = openProbe(sandbox, undefined, undefined, binding, undefined, true);
 try {
   const related = probe.archive.append(randomUUID(), JSON.stringify({ source: JSON.parse(sourceJson!) }), 'tool');
-  const unrelated = probe.archive.append(randomUUID(), 'T22a independent later-session note.');
+  const unrelated = mode === 'inventory-tool'
+    ? probe.archive.append(randomUUID(), JSON.stringify({ identity: { sku: 'quartz' }, text: 'Stock counted.' }), 'tool')
+    : probe.archive.append(randomUUID(), 'T22a independent later-session note.');
   const source = probe.store.sessionSource(binding);
   if (mode === 'uncertain') {
     // A valid legacy envelope without a durable per-entry source append witness.

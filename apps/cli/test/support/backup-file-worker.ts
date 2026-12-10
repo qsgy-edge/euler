@@ -13,8 +13,8 @@ import { pumpAgent } from '../../src/agent-pump.ts';
 const [sandboxPath, root, decision = 'approved', content = 'EULER-T20 controlled project output', mode, fileName = 'result.md'] = process.argv.slice(2);
 const sandbox = openSandbox(sandboxPath!);
 const budget = { ...DEFAULT_BUDGET, contextLimit: 32000, maxTotalTokens: 128000, maxToolCalls: 8, maxModelAttempts: 3, toolTimeoutMs: 2000, wallClockMs: 30000 };
-const laterSkill = mode === 'later-catalog' || mode === 'later-activation';
-const laterSession = mode === 'later-read' || laterSkill;
+const laterSkill = mode === 'later-catalog' || mode === 'later-activation' || mode === 'interrupted-activation';
+const laterSession = mode === 'later-read' || mode === 'remember-read-presentation' || laterSkill;
 const binding = laterSession ? { ...bindingOf(sandbox), sessionId: randomUUID(), branchId: randomUUID() } : bindingOf(sandbox);
 if (laterSession) createSandboxSession(sandbox, binding);
 const probe = openProbe(sandbox, budget, undefined, binding);
@@ -26,11 +26,18 @@ try {
     const projectId = requireProject(binding), targets = [{ projectId, path: root! }];
     const guidance = new GuidanceSession(probe.store, probe.activity, probe.archive, {
       dataRoot: probe.activity.root, projects: [{ projectId, root: { path: root!, identity: fileIdentity(root!) } }], sources: [], sharedSkills: null });
-    if (mode === 'later-activation') {
+    if (mode !== 'later-catalog') {
       guidance.activate(guidance.select('cobalt', projectId).selected, projectId, 'owner-explicit');
-      const { snapshot } = guidance.prepare(targets);
-      assert.ok(snapshot.guidance.some(b => b.kind === 'skill' && b.text === content));
-      console.log(JSON.stringify({ readback: probe.archive.events().find(e => e.text === JSON.stringify(snapshot))!.ack }));
+      if (mode === 'interrupted-activation') {
+        const append = probe.archive.append.bind(probe.archive);
+        probe.archive.append = (...args) => { append(...args); throw new Error('lost-guidance-ack'); };
+        try { assert.throws(() => guidance.prepare(targets), /lost-guidance-ack/); }
+        finally { probe.archive.append = append; }
+        assert.equal(guidance.latest(), null);
+      } else guidance.prepare(targets);
+      const archived = probe.archive.events().find(e => e.text.startsWith('{"schema":"instruction-snapshot@1",')
+        && JSON.parse(e.text).guidance.some((block: { text: string }) => block.text === content));
+      assert.ok(archived); console.log(JSON.stringify({ readback: archived.ack }));
     } else {
       const run = new AgentRun(probe.store, probe.activity, { binding, source: probe.archive,
         guidance: { session: guidance, targets, operation: { name: 'synthetic.read', targets: [root!] } } },
@@ -63,7 +70,7 @@ async function ordinaryFileRun() {
       intentId: intent.intentId, goalEventId: source.eventId, projectIds, targets: {}, maxResults: 8, maxBytes: 131072 }));
     discoveryGrantId = probe.store.authorizeMemoryDiscovery(probe.activity, consent, projectIds, 8).grantId;
   }
-  const read = mode === 'read' || mode === 'granted-read' || mode === 'later-read';
+  const read = mode === 'read' || mode === 'granted-read' || mode === 'later-read' || mode === 'remember-read-presentation';
   const run = new AgentRun(probe.store,probe.activity,{ binding,source: probe.archive,files, ...(discoveryGrantId ? { discoveryGrantId } : {}) },
     { provider: 'fake',model: 'test',route: 'fixture',authNamespace: 'none' },budget);
   run.receive(sandbox.fixture.eventId,sandbox.fixture.text);
@@ -77,7 +84,7 @@ async function ordinaryFileRun() {
     }
     return decision === 'rejected' ? 'rejected' : 'approved';
   });
-  if (mode === 'interrupted-read') {
+  if (mode === 'interrupted-read' || mode === 'prior-interrupted-read') {
     const call = { id: 'read-result', name: 'file.read', arguments: { path: fileName } };
     const request = run.nextModel()!, attempt = run.startModel(request, request.payload);
     assert.ok(run.maySend(attempt.attemptId, request.payload));
@@ -92,6 +99,12 @@ async function ordinaryFileRun() {
       finally { probe.archive.append = append; }
       const readback = probe.archive.lookup(sourceEventId('tool-result', run.runId, call.id));
       assert.ok(readback); assert.ok(!run.status().tools[0]!.result);
+      if (mode === 'prior-interrupted-read') {
+        run.fail();
+        new AgentRun(probe.store, probe.activity, { binding, source: probe.archive },
+          { provider: 'fake', model: 'test', route: 'fixture', authNamespace: 'none' }, budget,
+          { recovery: { relatedRunId: run.runId, acceptDuplicateRisk: true } }).cancel();
+      }
       console.log(JSON.stringify({ readback }));
     } finally { opened.close(); }
     return;
@@ -114,7 +127,9 @@ async function ordinaryFileRun() {
   if (decision === 'approved') assert.equal(readFileSync(join(root!,fileName),'utf8'),content);
   const queuedRecord = queued && probe.store.captureMemory(probe.activity, queued, 'A separate delivery is pending.',
     { type: 'fact', scope: { kind: 'session', id: probe.binding.sessionId, resolved: false }, appliesTo: [] }).record.recordId;
-  const target = mode === 'remember-grant' ? probe.store.captureMemory(probe.activity, source, randomUUID(),
+  const memorySource = mode === 'remember-read-presentation' ? probe.archive.lookup(sourceEventId('file-presentation', run.runId, 'read-result')) : mode === 'remember-grant' ? source : undefined;
+  if (mode === 'remember-read-presentation') assert.ok(memorySource);
+  const target = memorySource ? probe.store.captureMemory(probe.activity, memorySource, randomUUID(),
     { type: 'fact', scope: { kind: 'session', id: binding.sessionId, resolved: false }, appliesTo: [] }).record.recordId : undefined;
   console.log(JSON.stringify({ runId: run.runId, snapshotId, queuedRecord, target, readback: read ? result.tools[0]!.result!.source : undefined, controlledFiles: probe.store.maintenanceStatus().controlledFiles }));
 }

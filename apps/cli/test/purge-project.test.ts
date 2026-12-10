@@ -60,6 +60,73 @@ for (const mode of ['file.read', 'BOM', 'later-catalog', 'later-activation']) te
   assert.ok(readFileSync(archive, 'utf8').includes(readback.eventId));
 });
 
+test('an interrupted guidance snapshot still blocks retiring the originating file version', { skip: process.platform !== 'win32' }, t => {
+  const sandbox = createSandbox(), root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-interrupted-skill-')));
+  t.after(() => { rmSync(sandbox.root, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); });
+  const name = join('.agents', 'skills', 'cobalt', 'SKILL.md');
+  mkdirSync(join(root, '.agents', 'skills', 'cobalt'), { recursive: true });
+  const operate = (content: string, mode: string) => worker(sandbox.root, 'apps/cli/test/support/backup-file-worker.ts', root, 'approved', content, mode, name);
+  const first = '---\nname: cobalt\ndescription: Inventory.\n---\nCheck stock.\n', second = first.replace('Check stock.', 'Count orders.');
+  const { target } = operate(first, 'remember-grant'), { readback } = operate(first, 'interrupted-activation');
+  operate(second, 'remember-grant');
+  const purge = runBackupCli(sandbox.root, 'purge', ['--record', target]);
+  assert.ok(!purge.events.some(e => e.event === 'purge-preview'));
+  assert.equal(purge.events.find(e => e.event === 'purge-rejected')?.reason, 'purge-file-read-ownership-unresolved');
+  assert.ok(readFileSync(join(sandbox.root, 'session-' + readback.binding.sessionId + '.jsonl'), 'utf8').includes(readback.eventId));
+  assert.equal(readFileSync(join(root, name), 'utf8'), second);
+});
+
+test('a read survives erasure of its presentation without losing its file dependency', { skip: process.platform !== 'win32' }, async t => {
+  const sandbox = createSandbox(), root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-read-dependency-')));
+  t.after(() => { rmSync(sandbox.root, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); });
+  const operate = (content: string, mode: string) => worker(sandbox.root, 'apps/cli/test/support/backup-file-worker.ts', root, 'approved', content, mode);
+  const writer = operate('Cobalt', 'remember-grant'), reader = operate('Cobalt', 'remember-read-presentation');
+  operate('Quartz', 'remember-grant');
+  const first = startCli(['purge', '--sandbox', sandbox.root, '--record', reader.target]);
+  try {
+    const preview = await first.waitFor('purge-preview');
+    assert.equal((await sendCommand(first, String(preview.phrase), 'purge-result')).status, 'logical-commit');
+    assert.equal((await sendCommand(first, 'cleanup', 'purge-result')).status, 'controlled-complete');
+  } finally { first.child.stdin.end(); await first.exit; }
+  const archive = readFileSync(join(sandbox.root, 'session-' + reader.readback.binding.sessionId + '.jsonl'), 'utf8');
+  assert.ok(archive.includes(reader.readback.eventId));
+  const purge = runBackupCli(sandbox.root, 'purge', ['--record', writer.target]);
+  assert.ok(!purge.events.some(e => e.event === 'purge-preview'));
+  assert.equal(purge.events.find(e => e.event === 'purge-rejected')?.reason, 'purge-file-read-ownership-unresolved');
+  assert.equal(readFileSync(join(root, 'result.md'), 'utf8'), 'Quartz');
+});
+
+test('a durable read before the writer presentation cannot belong to that future write', { skip: process.platform !== 'win32' }, t => {
+  const sandbox = createSandbox(), root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-prior-read-')));
+  t.after(() => { rmSync(sandbox.root, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); });
+  const operate = (text: string, mode: string) => worker(sandbox.root, 'apps/cli/test/support/backup-file-worker.ts', root, 'approved', text, mode);
+  writeFileSync(join(root, 'result.md'), 'Cobalt');
+  const { readback } = operate('Cobalt', 'prior-interrupted-read'), writer = operate('Cobalt', 'remember-grant');
+  operate('Quartz', 'remember-grant');
+  const purge = runBackupCli(sandbox.root, 'purge', ['--record', writer.target]);
+  const preview = purge.events.find(e => e.event === 'purge-preview');
+  assert.ok(preview, JSON.stringify(purge.events.map(e => e.reason)));
+  assert.ok(!preview.manifest.carriers.some((c: { entries: { id: string }[] }) => c.entries.some(entry => entry.id === readback.eventId)));
+  assert.equal(readFileSync(join(root, 'result.md'), 'utf8'), 'Quartz');
+});
+
+test('unrelated restored tool output does not need a file byte count', { skip: process.platform !== 'win32' }, t => {
+  const sandbox = createSandbox(), root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-restored-inventory-')));
+  t.after(() => { rmSync(sandbox.root, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); });
+  const operate = (text: string) => worker(sandbox.root, 'apps/cli/test/support/backup-file-worker.ts', root, 'approved', text, 'remember-grant');
+  const writer = operate('Cobalt'); operate('Quartz');
+  const backup = runBackupCli(sandbox.root, 'backup'); assert.equal(backup.status, 0, backup.stderr);
+  const snapshot = backup.events.find(e => e.event === 'backup-result')!.snapshot;
+  const { unrelated } = worker(sandbox.root, 'apps/cli/test/support/purge-recovered-source-worker.ts', 'null', 'inventory-tool');
+  const restored = runBackupCli(sandbox.root, 'restore-snapshot', ['--snapshot', snapshot.id]);
+  assert.equal(restored.status, 0, restored.stderr);
+  worker(sandbox.root, 'apps/cli/test/support/backup-worker.ts', 'discard-recovery', restored.events.find(e => e.event === 'snapshot-restored')!.receipt.operationId);
+  const purge = runBackupCli(sandbox.root, 'purge', ['--record', writer.target]);
+  const preview = purge.events.find(e => e.event === 'purge-preview');
+  assert.ok(preview, JSON.stringify(purge.events.map(e => e.reason)));
+  assert.ok(!preview.manifest.carriers.some((c: { entries: { id: string }[] }) => c.entries.some(entry => entry.id === unrelated.eventId)));
+});
+
 // Frozen schema used by older releases: the row indexes a real delivery but has no cross-handle witness.
 function legacyRead(db: DatabaseSync, writer: string, reader: { runId: string; readback: { eventId: string; binding: { sessionId: string }; contentHash: string } }) {
   db.function('euler_store_writer', () => 1);
@@ -311,7 +378,7 @@ test('legacy committed whole-file cleanup reconciles absence but never unlinks a
     const bytes = JSON.stringify(continuation);
     db.prepare("UPDATE pending_operations SET continuation=?,continuation_hash=? WHERE state='cleaning'").run(bytes, sha256(bytes));
   } finally { db.close(); }
-  const resumed = openMaintenanceStore(sandbox), next = randomUUID(), path = selected.file.path;
+  const resumed = openMaintenanceStore(sandbox), path = selected.file.path;
   try {
     writeFileSync(path, 'Cobalt', { flag: 'r+' });
     resumed.beginMaintenance(coordinator); assert.ok(resumed.acquireMaintenance(coordinator).acquired);

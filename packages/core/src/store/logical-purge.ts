@@ -502,7 +502,7 @@ function resumeCommandCopies(rows: Map<string, Row[]>, carriers: PurgeCarrier[])
 function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence: ArchiveEvidence,
   snapshots: Map<SQLInputValue, { source: SourceAck; snapshot: InstructionSnapshot }>, assemblyIds: Map<Row, SQLInputValue>,
   retainedCards: RetainedPresentation[], recordedReads: ReadonlySet<string>, retainedAttempts: ReadonlyMap<string, Record<string, SQLInputValue>>,
-  versions: ControlledFile[]) {
+  versions: ControlledFile[], interruptedSnapshots: { runId: string; previousId: string; source: SourceAck; snapshot: InstructionSnapshot }[]) {
   const reads: { writers: ControlledFile[]; source: SourceAck | undefined; runId: string }[] = [];
   const groups = new Map<string, { carrier: Pick<PurgeCarrier,'file'>; writers: ControlledFile[] }>();
   for (const writer of versions) {
@@ -549,8 +549,15 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
   const writerKey = (w: ControlledFile) => JSON.stringify([w.runId, w.callId]);
   const startOf = (w: ControlledFile) => toolStarts.get(writerKey(w)) ?? orders.get(w.writeProof?.startedEventId ?? '');
   const endOf = (w: ControlledFile) => liveCompletions.get(writerKey(w)) ?? orders.get(w.writeProof?.completedEventId ?? '');
-  const readWriters = (writers: ControlledFile[], earliest: number, latest: number) => {
-    const begun = writers.filter(w => (startOf(w) ?? 0) <= latest);
+  const archivePosition = new Map(carriers.flatMap(c => c.role !== 'source' ? [] : c.entries.flatMap((e, i) => e.source ? [[e.source.locator, i] as const] : [])));
+  const readWriters = (writers: ControlledFile[], earliest: number, latest: number, read?: SourceAck) => {
+    const begun = writers.filter(w => {
+      if ((startOf(w) ?? 0) > latest) return false;
+      const presentation = w.source;
+      if (!read || !presentation || !sameBinding(read.binding, presentation.binding)) return true;
+      const observed = archivePosition.get(read.locator), prepared = archivePosition.get(presentation.locator);
+      return observed === undefined || prepared === undefined || prepared < observed;
+    });
     return begun.filter(w => {
       const end = endOf(w);
       return end === undefined || !begun.some(other => {
@@ -558,6 +565,15 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
         return start !== undefined && finish !== undefined && end < start && start < finish && finish < earliest;
       });
     });
+  };
+  const guidanceRead = (runId: string, source: SourceAck, snapshot: InstructionSnapshot, earliest: number, latest: number) => {
+    for (const block of snapshot.guidance) for (const { carrier, writers } of files) {
+      if (relative(carrier.file.path, block.locator) !== '') continue;
+      const [dev, ino] = block.version.split(':');
+      if (dev !== carrier.file.identity.dev || ino !== carrier.file.identity.ino) continue;
+      const possible = readWriters(writers, earliest, latest, source).filter(w => !livePreparations.has(writerKey(w)) || prepared.has(writerKey(w)));
+      if (possible.length) reads.push({ writers: possible, source, runId });
+    }
   };
   const livePreparations = new Set<string>();
   const prepared = new Map<string, number>();
@@ -576,14 +592,7 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
       const earliest = previousFreeze.get(runId) ?? 0;
       previousFreeze.set(runId, order);
       if (!frozen) continue;
-      for (const block of frozen.snapshot.guidance) for (const { carrier, writers } of files) {
-        if (relative(carrier.file.path, block.locator) !== '') continue;
-        const stamp = block.version.split(':');
-        if (stamp[0] !== carrier.file.identity.dev || stamp[1] !== carrier.file.identity.ino) continue;
-        const possible = readWriters(writers, earliest, order).filter(writer => !livePreparations.has(writerKey(writer)) || prepared.has(writerKey(writer)));
-        if (!possible.length) continue;
-        reads.push({ writers: possible, source: frozen.source, runId });
-      }
+      guidanceRead(runId, frozen.source, frozen.snapshot, earliest, order);
       continue;
     }
     if (row.kind !== 'agent/event@v1' || typeof row.payload !== 'string') continue;
@@ -625,6 +634,9 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
       reads.push({ writers: candidates, source: ack, runId });
     }
   }
+  const freezes = new Map([...assemblyIds].map(([row, id]) => [id, Number(row._rowid)]));
+  for (const { runId, previousId, source, snapshot } of interruptedSnapshots)
+    guidanceRead(runId, source, snapshot, freezes.get(previousId) ?? opened.get(runId) ?? 0, Infinity);
   // The archive append precedes the tool-result ledger event. Inspect only the result address
   // reserved by this declaration, in its own session and role, never an arbitrary matching page.
   for (const [key, call] of catalogCalls) if (!settledCatalogs.has(key)) {
@@ -633,6 +645,8 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
   }
   // The original attempt and result addresses survive an unrelated ledger redaction.
   // Read the actual archived declaration; a similar-looking catalog alone is not a producing call.
+  const readAnchors = new Map(retainedCards.map(card => [JSON.stringify([card.runId, card.copy.callId]),
+    { runId: card.runId, callId: card.copy.callId, source: card.source, lastEvent: card.lastEvent, admissionOrder: card.admissionOrder }]));
   const lastEvents = new Map(events.filter(r => r.kind === 'agent/event@v1').map(r => [r.run_id, Number(r._rowid)]));
   if (files.length) for (const carrier of carriers) if (carrier.role === 'source') for (const entry of carrier.entries) {
     const attempt = retainedAttempts.get(entry.id);
@@ -640,28 +654,35 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
       || (entry.value as { role: string }).role !== 'assistant' || !entry.content?.startsWith('{"text":')) continue;
     const declaration = JSON.parse(entry.content);
     if (declaration.stop !== 'tools' || !Array.isArray(declaration.calls)) continue;
-    for (const call of declaration.calls) if (call?.name === 'skill.search' && typeof call.id === 'string') {
-      const runId = String(attempt.run_id);
-      const page = archivedPage({ runId, callId: call.id, declaration: entry.source });
-      if (page) catalogResult(call.id, runId, page, lastEvents.get(runId) ?? Infinity);
+    const runId = String(attempt.run_id), lastEvent = lastEvents.get(runId) ?? Infinity;
+    for (const call of declaration.calls) {
+      if (typeof call?.id !== 'string') continue;
+      if (call.name === 'skill.search') {
+        const page = archivedPage({ runId, callId: call.id, declaration: entry.source });
+        if (page) catalogResult(call.id, runId, page, lastEvent);
+      } else if (call.name === 'file.read') {
+        const key = JSON.stringify([runId, call.id]);
+        if (!readAnchors.has(key)) readAnchors.set(key, { runId, callId: call.id, source: entry.source, lastEvent,
+          admissionOrder: freezes.get(attempt.assembly_id!) });
+      }
     }
   }
-  if (files.length && retainedCards.length) {
+  if (files.length && readAnchors.size) {
     const toolEntries = new Map(carriers.flatMap(c => c.role !== 'source' ? [] : c.entries
       .filter(e => e.source && (e.value as { role: string }).role === 'tool').map(e => [e.source!.locator, e] as const)));
-    for (const { runId, lastEvent, copy, source, admissionOrder } of retainedCards) {
+    for (const { runId, lastEvent, callId, source, admissionOrder } of readAnchors.values()) {
       for (const kind of ['tool-result', 'file-reconciliation']) {
-        const id = sourceEventId(kind, runId, copy.callId);
+        const id = sourceEventId(kind, runId, callId);
         const ack = evidence.sources.get(id)?.find(ref => sameBinding(ref.binding, source.binding)), entry = ack && toolEntries.get(ack.locator);
         if (!entry?.content || !entry.source || recordedReads.has(entry.source.locator)) continue;
         const envelope = JSON.parse(entry.content);
-        const receipt = kind === 'file-reconciliation' ? envelope : envelope.callId === copy.callId && envelope.outcome === 'success'
+        const receipt = kind === 'file-reconciliation' ? envelope : envelope.callId === callId && envelope.outcome === 'success'
           && typeof envelope.modelResult === 'string' && envelope.modelResult.startsWith('{"identity":') ? JSON.parse(envelope.modelResult) : null;
         if (typeof receipt?.text !== 'string' || !receipt.identity) continue;
         for (const { carrier, writers } of files) {
           if (receipt.identity.dev !== carrier.file.identity.dev || receipt.identity.ino !== carrier.file.identity.ino) continue;
           const beforeRead = admissionOrder ?? opened.get(runId) ?? 0;
-          const possible = readWriters(writers, beforeRead, lastEvent);
+          const possible = readWriters(writers, beforeRead, lastEvent, entry.source);
           if (!possible.length) continue;
           reads.push({ writers: possible, source: entry.source, runId });
         }
@@ -1206,21 +1227,41 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
       guidance.set(row, { source, snapshot: JSON.parse(entry.content!) }); producers.set(source.locator, String(row.run_id));
     }
   }
+  // An append can survive without its assembly. Verify the source address against each
+  // possible predecessor in the owning session, including a first freeze with no predecessor.
+  const interruptedSnapshots = [];
+  const assembliesByRun = new Map<SQLInputValue, string[]>();
+  for (const row of rows.get('request_assemblies')!) {
+    const ids = assembliesByRun.get(row.run_id!) ?? [];
+    ids.push(String(row.assembly_id)); assembliesByRun.set(row.run_id!, ids);
+  }
+  for (const entry of retained) {
+    const source = entry.source!;
+    if (producers.has(source.locator) || (entry.value as { role: string }).role !== 'user') continue;
+    for (const run of rows.get('request_runs')!) {
+      if (run.owner_kind !== 'session' || run.owner_id !== source.binding.sessionId) continue;
+      const runId = String(run.run_id);
+      const predecessors = ['', ...(assembliesByRun.get(runId) ?? [])];
+      const previousId = predecessors.find(id => source.eventId === sourceEventId('guidance', runId, id, source.contentHash));
+      if (previousId !== undefined) {
+        interruptedSnapshots.push({ runId, previousId, source, snapshot: JSON.parse(entry.content!) as InstructionSnapshot });
+        break;
+      }
+    }
+  }
   const resume = resumeCommandCopies(rows, carriers);
   const assemblyIds = assemblyEventIds(rows);
   const versions = db.prepare('SELECT rowid AS _rowid,* FROM file_versions ORDER BY rowid').all().map(row => ({ row, writer: fileVersion(row) }));
   const edges = db.prepare('SELECT rowid AS _rowid,* FROM file_version_reads ORDER BY rowid').all();
-  const archivedTools = new Map(carriers.flatMap(c => c.role !== 'source' ? [] : c.entries
-    .filter(e => e.source && (e.value as { role: string }).role === 'tool').map(e => [e.source!.locator, e] as const)));
   const delivery = (row: Row) => evidence.sources.get(String(row.event_id))?.find(s => s.binding.sessionId === row.session_id);
   const fileReads = fileReadDependencies(rows.get('request_events')!, carriers, evidence,
-    new Map([...guidance].map(([row, frozen]) => [row.assembly_id!, frozen])), assemblyIds, retainedCards, recordedReads, sessionAttempts, versions.map(v => v.writer));
+    new Map([...guidance].map(([row, frozen]) => [row.assembly_id!, frozen])), assemblyIds, retainedCards, recordedReads, sessionAttempts, versions.map(v => v.writer), interruptedSnapshots);
   for (const edge of edges) {
     const source = delivery(edge);
     if (!source) continue; // Reserved address whose archive append did not complete.
     const writer = versions.find(v => v.writer.runId === edge.writer_run && v.writer.callId === edge.writer_call)?.writer;
     const body = evidence.bodies.get(source.locator), run = String(edge.reader_run);
-    check(writer && body && archivedTools.has(source.locator) && source.contentHash === edge.result_hash, 'purge-file-read-ownership-unresolved');
+    check(writer && body && toolEntries.has(source.locator) && source.contentHash === edge.result_hash, 'purge-file-read-ownership-unresolved');
     checkFileReadDelivery(edge, writer, body);
     // Legacy reservations locate an archived delivery, not its physical producer.
     fileReads.push({ writers: [writer], source, runId: run });
@@ -1486,12 +1527,13 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
   }
   const writes = db.prepare('SELECT rowid AS _rowid,* FROM controlled_file_writes').all();
   const { writtenCalls, fileGrantRuns, locators } = ownership();
-  const affectedFileVersions = new Set<string>();
+  const affectedFileVersions = new Set<string>(), affectedIdentities = new Set<string>();
   const affectedPaths = new Map<string, ControlledFile[]>();
   for (const { row, writer } of versions) {
     if (!targetWriter(writer, writtenCalls, fileGrantRuns, locators)) continue;
     (selected.get('file_versions') ?? selected.set('file_versions', []).get('file_versions')!).push(row);
     const proof = writer.writeProof!;
+    affectedIdentities.add(JSON.stringify([writer.identity!.dev, writer.identity!.ino]));
     affectedFileVersions.add(JSON.stringify([writer.identity!.dev, writer.identity!.ino, proof.bytes, proof.hash]));
     const paths = affectedPaths.get(proof.hash) ?? [];
     paths.push(writer); affectedPaths.set(proof.hash, paths);
@@ -1547,7 +1589,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
         check(!affectedPaths.get(ref.hash)?.some(w => ref.ownerId === w.ownerId && relative(ref.entryLocator, w.path) === ''),
           'purge-file-read-ownership-unresolved');
       }
-      if (typeof receipt?.text !== 'string' || !receipt.identity) continue;
+      if (typeof receipt?.text !== 'string' || !affectedIdentities.has(JSON.stringify([receipt.identity?.dev, receipt.identity?.ino]))) continue;
       const content = fileReceiptContent(receipt.text, receipt.byteLength);
       check(content !== undefined, 'purge-file-read-ownership-unresolved');
       const version = JSON.stringify([receipt.identity.dev, receipt.identity.ino, receipt.byteLength, sha256(content)]);
