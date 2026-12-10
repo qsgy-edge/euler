@@ -1060,40 +1060,33 @@ if (process.argv[2] === 'capture-queued') {
     } finally { rmSync(sandbox.root, { recursive: true, force: true }); rmSync(projectRoot, { recursive: true, force: true }); }
   });
 
-  test('an interrupted catalog page settled before a controlled write retains its independent entry', { skip: process.platform !== 'win32' }, async () => {
+  test('a prior interrupted catalog page does not block on read ownership; the current file still blocks deletion', { skip: process.platform !== 'win32' }, async () => {
     const sandbox = createSandbox(), projectRoot = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-catalog-')));
     try {
       const { target, source, path } = seed(sandbox.root, 'catalog-before-write', projectRoot);
-      await approvedPurge(sandbox.root, target.recordId, manifest => {
-        assert.ok(manifest.carriers.some(c => c.role === 'project-output' && c.file.path === path));
-        assert.ok(!manifest.carriers.some(c => c.entries.some(e => e.id === source.eventId)));
-      });
+      assertPurgeRejected(sandbox.root, target.recordId, 'purge-file-write-ownership-unresolved');
+      assert.ok(existsSync(path));
       const probe = openProbe(sandbox, budget, undefined, source.binding, undefined, true);
       try { assert.deepEqual(probe.archive.lookup(source.eventId), source); } finally { probe.close(); }
     } finally { rmSync(sandbox.root, { recursive: true, force: true }); rmSync(projectRoot, { recursive: true, force: true }); }
   });
 
-  for (const kind of ['external-read', 'file-readback', 'retained-read'] as const) test(`purge of a controlled report includes its later authorized file.read result: ${kind}`, { skip: process.platform !== 'win32' }, async () => {
+  for (const kind of ['external-read', 'file-readback', 'retained-read'] as const) test(`purge preserves a possible readback and blocks before approval: ${kind}`, { skip: process.platform !== 'win32' }, async () => {
     const sandbox = createSandbox(), projectRoot = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-inventory-')));
     try {
       const { target, first, readback, snapshotSource, independent, otherText, interrupted } = seed(sandbox.root, kind, projectRoot);
       if (first) await approvedPurge(sandbox.root, first.recordId, manifest => {
         assert.ok(!manifest.carriers.some(c => c.entries.some(e => e.id === readback.eventId || e.id === snapshotSource.eventId)));
       });
-      const removed = join(projectRoot, 'cobalt', 'AGENTS.md'), retained = join(projectRoot, 'quartz.txt');
-      await approvedPurge(sandbox.root, target.recordId, manifest => {
-        assert.deepEqual(manifest.carriers.filter(c => c.role === 'project-output').map(c => c.file.path), [removed]);
-        const entries = manifest.carriers.filter(c => c.role === 'source').flatMap(c => c.entries);
-        for (const ack of [...(interrupted ? [interrupted] : []), readback, snapshotSource]) assert.ok(entries.some(e => e.id === ack.eventId && e.hash === ack.hash), ack.locator);
-        assert.equal(entries.some(e => e.id === independent.result.source.eventId), false);
-      });
+      const current = join(projectRoot, 'cobalt', 'AGENTS.md'), retained = join(projectRoot, 'quartz.txt');
+      assertPurgeRejected(sandbox.root, target.recordId, 'purge-file-read-ownership-unresolved');
       const probe = openProbe(sandbox, budget, undefined, undefined, undefined, true);
       try {
         probe.store.auditStore(probe.activity);
-        assert.throws(() => probe.store.readMemory(probe.activity, target.recordId));
-        assert.equal(existsSync(removed), false);
+        assert.deepEqual(probe.store.readMemory(probe.activity, target.recordId), target);
+        assert.ok(existsSync(current));
         if (kind === 'external-read') assert.equal(readFileSync(join(projectRoot, 'external.txt'), 'utf8'), 'Unmanaged file, independent of the target.');
-        for (const ack of [...(interrupted ? [interrupted] : []), readback, snapshotSource]) assert.equal(probe.archive.lookup(ack.eventId), null);
+        for (const ack of [...(interrupted ? [interrupted] : []), readback, snapshotSource]) assert.deepEqual(probe.archive.lookup(ack.eventId), ack);
         assert.equal(readFileSync(retained, 'utf8'), otherText);
         assert.deepEqual(fileIdentity(retained), independent.result.file!.identity);
         const archived = JSON.parse(probe.archive.read(independent.result.source).text);

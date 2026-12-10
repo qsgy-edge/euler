@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { sha256 } from '@euler/core';
+import type { PurgeContinuation } from '@euler/core';
 import { openMaintenanceStore } from '../src/backup.ts';
 import { readPurgeCarriers } from '../src/purge.ts';
 import { sendCommand, startCli } from '../src/process-driver.ts';
@@ -51,80 +53,52 @@ for (const mode of ['file.read', 'BOM', 'later-catalog', 'later-activation']) te
   worker(sandbox.root, 'apps/cli/test/support/backup-worker.ts', 'discard-recovery', restored.events.find(e => e.event === 'snapshot-restored')!.receipt.operationId);
   const purge = runBackupCli(sandbox.root, 'purge', ['--record', recordId]);
   const preview = purge.events.find(e => e.event === 'purge-preview');
-  if (skill) {
-    assert.equal(preview, undefined);
-    assert.equal(purge.events.find(e => e.event === 'purge-rejected')?.reason, 'purge-file-read-ownership-unresolved');
-  } else {
-    assert.ok(preview, purge.stdout);
-    const manifest = preview.manifest as import('@euler/core').PurgeManifest;
-    assert.ok(manifest.carriers.some(c => c.entries.some(e => e.id === readback.eventId && e.hash === readback.hash)));
-    assert.equal(manifest.database.find(t => t.table === 'file_version_reads')?.count, 1);
-  }
+  assert.equal(preview, undefined);
+  assert.equal(purge.events.find(e => e.event === 'purge-rejected')?.reason, 'purge-file-read-ownership-unresolved');
   assert.equal(readFileSync(join(root, name), 'utf8'), content);
   const archive = join(sandbox.root, 'session-' + readback.binding.sessionId + '.jsonl');
   assert.ok(readFileSync(archive, 'utf8').includes(readback.eventId));
 });
 
-test('a read of a retired file version remains attributable without giving it deletion authority', { skip: process.platform !== 'win32' }, async t => {
-  const sandbox = createSandbox(), root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-retired-version-')));
+// Frozen schema used by older releases: the row indexes a real delivery but has no cross-handle witness.
+function legacyRead(db: DatabaseSync, writer: string, reader: { runId: string; readback: { eventId: string; binding: { sessionId: string }; contentHash: string } }) {
+  db.function('euler_store_writer', () => 1);
+  const ack = reader.readback;
+  db.prepare('INSERT INTO file_version_reads VALUES (?,?,?,?,?,?,?)')
+    .run(ack.binding.sessionId, ack.eventId, reader.runId, 'read-result', ack.contentHash, writer, 'project-output');
+}
+
+for (const fault of ['intact', 'retired version', 'delivered read']) test(`legacy read registration is audited without granting deletion authority: ${fault}`, { skip: process.platform !== 'win32' }, t => {
+  const sandbox = createSandbox(), root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-legacy-version-')));
   t.after(() => { rmSync(sandbox.root, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); });
   const operate = (text: string, mode: string) => worker(sandbox.root, 'apps/cli/test/support/backup-file-worker.ts', root, 'approved', text, mode);
   const a = operate('First version.', 'remember-grant'), reader = operate('First version.', 'later-read');
-  const b = operate('Second version.', 'remember-grant'), file = join(root, 'result.md');
-  const purge = async (id: string, removesFile: boolean, removesRead: boolean) => {
-    const cli = startCli(['purge', '--sandbox', sandbox.root, '--record', id]);
-    try {
-      const plan = await cli.waitFor('purge-preview');
-      const manifest = plan.manifest as import('@euler/core').PurgeManifest;
-      assert.equal(manifest.carriers.some(c => c.file.path === file), removesFile);
-      assert.equal(manifest.database.find(t => t.table === 'file_versions')?.count, 1);
-      assert.equal(manifest.database.find(t => t.table === 'file_version_reads')?.count ?? 0, removesRead ? 1 : 0);
-      assert.equal(manifest.carriers.some(c => c.entries.some(e => e.id === reader.readback.eventId && e.hash === reader.readback.hash)), removesRead);
-      await sendCommand(cli, String(plan.phrase), 'purge-result');
-      assert.equal((await sendCommand(cli, 'cleanup', 'purge-result')).status, 'controlled-complete');
-    } finally { cli.child.stdin.end(); await cli.exit; }
-  };
-  await purge(b.target, true, false);
-  assert.equal(existsSync(file), false);
-  const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'), { readOnly: true });
-  try {
-    assert.equal(db.prepare('SELECT count(*) AS n FROM controlled_file_writes').get()!.n, 0);
-    const versions = db.prepare('SELECT * FROM file_versions').all(), reads = db.prepare('SELECT * FROM file_version_reads').all();
-    assert.deepEqual(versions.map(v => v.run_id), [a.runId]);
-    assert.deepEqual(reads.map(r => [r.reader_run,r.event_id,r.writer_run]), [[reader.runId,reader.readback.eventId,a.runId]]);
-    assert.ok(!JSON.stringify([versions,reads]).includes('First version.'));
-  } finally { db.close(); }
-  writeFileSync(file, 'Independently created replacement.');
-  await purge(a.target, false, true);
-  assert.equal(readFileSync(file, 'utf8'), 'Independently created replacement.');
-  assert.ok(!readFileSync(join(sandbox.root, 'session-' + reader.readback.binding.sessionId + '.jsonl'), 'utf8').includes(reader.readback.eventId));
-});
-
-for (const fault of ['retired version','delivered read']) test(`backup refuses damaged file evidence: ${fault}`, { skip: process.platform !== 'win32' }, async t => {
-  const sandbox = createSandbox(), root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-witness-audit-')));
-  t.after(() => { rmSync(sandbox.root, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); });
-  const operate = (text: string, mode: string) => worker(sandbox.root, 'apps/cli/test/support/backup-file-worker.ts', root, 'approved', text, mode);
-  operate('First version.', 'remember-grant');
-  operate('First version.', 'later-read');
-  const b = operate('Second version.', 'remember-grant');
-  const cli = startCli(['purge', '--sandbox', sandbox.root, '--record', b.target]);
-  try {
-    const plan = await cli.waitFor('purge-preview');
-    await sendCommand(cli, String(plan.phrase), 'purge-result');
-    assert.equal((await sendCommand(cli, 'cleanup', 'purge-result')).status, 'controlled-complete');
-  } finally { cli.child.stdin.end(); await cli.exit; }
+  operate('Second version.', 'remember-grant');
   const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'));
   try {
-    assert.equal(db.prepare('SELECT count(*) AS n FROM controlled_file_writes').get()!.n, 0);
-    const [table,column] = fault === 'retired version' ? ['file_versions','digest'] : ['file_version_reads','result_hash'];
-    db.exec(`DROP TRIGGER immutable_${table}_update`);
-    assert.equal(db.prepare(`UPDATE ${table} SET ${column}=?`).run('0'.repeat(64)).changes, 1);
+    legacyRead(db, a.runId, reader);
+    db.function('euler_purge_writer', () => 1);
+    db.prepare('DELETE FROM controlled_file_writes WHERE run_id=?').run(a.runId);
+    if (fault !== 'intact') {
+      const [table, column, key] = fault === 'retired version'
+        ? ['file_versions', 'digest', 'run_id'] : ['file_version_reads', 'result_hash', 'writer_run'];
+      db.exec(`DROP TRIGGER immutable_${table}_update`);
+      assert.equal(db.prepare(`UPDATE ${table} SET ${column}=? WHERE ${key}=?`).run('0'.repeat(64), a.runId).changes, 1);
+    }
   } finally { db.close(); }
-  const result = runBackupCli(sandbox.root, 'backup');
-  assert.equal(result.status, 1);
-  assert.equal(result.events.find(e => e.event === 'error')?.reason,
-    fault === 'retired version' ? 'file-cleanup-evidence-gap' : 'file-read-evidence-gap');
-  assert.ok(!result.events.some(e => e.event === 'backup-result' && e.snapshot));
+  const backup = runBackupCli(sandbox.root, 'backup');
+  if (fault === 'intact') {
+    assert.equal(backup.status, 0, backup.stderr);
+    const purge = runBackupCli(sandbox.root, 'purge', ['--record', a.target]);
+    assert.ok(!purge.events.some(e => e.event === 'purge-preview'));
+    assert.equal(purge.events.find(e => e.event === 'purge-rejected')?.reason, 'purge-file-read-ownership-unresolved');
+    assert.ok(readFileSync(join(sandbox.root, 'session-' + reader.readback.binding.sessionId + '.jsonl'), 'utf8').includes(reader.readback.eventId));
+    assert.equal(readFileSync(join(root, 'result.md'), 'utf8'), 'Second version.');
+  } else {
+    assert.equal(backup.status, 1);
+    assert.equal(backup.events.find(e => e.event === 'error')?.reason, fault === 'retired version' ? 'file-cleanup-evidence-gap' : 'file-read-evidence-gap');
+    assert.ok(!backup.events.some(e => e.event === 'backup-result' && e.snapshot));
+  }
 });
 
 function setup(writers = 1, decision = 'approved', paths: string[] = []) {
@@ -137,24 +111,14 @@ function setup(writers = 1, decision = 'approved', paths: string[] = []) {
   } catch (error) { f.close(); throw error; }
 }
 
-test('the approved project file retains every writer dependency, then its resource owner removes the actual file', {
-  skip: process.platform !== 'win32',
-}, () => {
-  const f = setup(2, 'approved', ['receipts/result.md', 'Receipts/RESULT.md']);
+test('all registered writers sharing the target grant still cannot authorize deleting the physical file', { skip: process.platform !== 'win32' }, () => {
+  const f = seed(2, 'approved', 'qualified', [], true, ['receipts/result.md', 'Receipts/RESULT.md']);
   try {
-    const selected = f.preview.manifest.carriers.find(carrier => carrier.role === 'project-output')!;
-    assert.ok(selected);
-    assert.equal(selected.entries.length, 2);
-    assert.equal(readFileSync(selected.file.path, 'utf8'), 'EULER-T20 controlled project output');
-    f.commit();
-    const owner = (selection: typeof selected) => {
-      const root = new WindowsFileRoot(selection.output!.root);
-      try { return root.purge(selection); } finally { root.close(); }
-    };
-    assert.equal(f.store.cleanupPurgeOutputs(f.coordinator, owner).output.status, 'complete');
-    assert.equal(existsSync(selected.file.path), false);
-    assert.equal(f.store.cleanupPurgeOutputs(f.coordinator, owner).output.status, 'complete');
-    assert.equal(f.store.fence().state, 'cleaning');
+    const carrier = f.carriers.find(c => c.role === 'project-output')!;
+    assert.equal(carrier.entries.length, 2);
+    assert.throws(() => f.store.previewPurge(f.coordinator, f.fixture.recordId, f.carriers), /purge-file-write-ownership-unresolved/);
+    assert.equal(f.store.purgeStatus(f.coordinator), null);
+    assert.equal(readFileSync(carrier.file.path, 'utf8'), 'EULER-T20 controlled project output');
   } finally { f.close(); }
 });
 
@@ -199,6 +163,32 @@ test('case spellings of the same physical output share one current writer', { sk
     assert.ok(!preview.manifest.carriers.some(c => c.role === 'project-output'));
     assert.equal(preview.manifest.database.find(t => t.table === 'controlled_file_writes')?.count, 1);
   } finally { f.close(); }
+});
+
+for (const mode of ['no read', 'later-read', 'interrupted-read']) test(`intact writer ledger cannot attribute an external same-byte overwrite: ${mode}`, { skip: process.platform !== 'win32' }, t => {
+  const sandbox = createSandbox(), root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-cross-handle-')));
+  t.after(() => { rmSync(sandbox.root, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); });
+  const operate = (mode: string) => worker(sandbox.root, 'apps/cli/test/support/backup-file-worker.ts', root, 'approved', 'Cobalt', mode);
+  const writer = operate('remember-grant'), path = join(root, 'result.md');
+  writeFileSync(path, 'Cobalt', { flag: 'r+' });
+  const reader = mode === 'no read' ? undefined : operate(mode);
+  const store = openMaintenanceStore(sandbox), coordinator = randomUUID();
+  try {
+    store.beginMaintenance(coordinator); assert.ok(store.acquireMaintenance(coordinator).acquired);
+    const carriers = readPurgeCarriers(sandbox, store, coordinator);
+    const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'), { readOnly: true });
+    try {
+      assert.equal(db.prepare('SELECT redacted FROM request_runs WHERE run_id=?').get(writer.runId)!.redacted, 0);
+      if (reader) {
+        assert.ok(carriers.some(c => c.entries.some(e => e.source?.locator === reader.readback.locator && e.hash === reader.readback.hash)));
+        assert.equal(db.prepare('SELECT count(*) AS n FROM file_version_reads').get()!.n, 0);
+      }
+    } finally { db.close(); }
+    assert.throws(() => store.previewPurge(coordinator, writer.target, carriers),
+      reader ? /purge-file-read-ownership-unresolved/ : /purge-file-write-ownership-unresolved/);
+    assert.equal(store.purgeStatus(coordinator), null);
+    assert.equal(readFileSync(path, 'utf8'), 'Cobalt');
+  } finally { store.close(); }
 });
 
 for (const scenario of ['independent overwrite', 'unwitnessed readback', 'interrupted readback', 'same-byte mapped overwrite', 'unsettled writer']) test(`after writer ledger redaction: ${scenario}`, { skip: process.platform !== 'win32' }, async t => {
@@ -294,31 +284,51 @@ test('a restored pending prefix cannot order two full writes for deletion', { sk
   } finally { rmSync(sandbox.root, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); }
 });
 
-for (const fault of ['identity', 'readonly']) test(`project deletion rejects ${fault} changes and resumes on the approved identity`, {
-  skip: process.platform !== 'win32',
-}, () => {
-  const f = setup(), saved = f.root + '-saved';
-  const selected = f.preview.manifest.carriers.find(carrier => carrier.role === 'project-output')!;
-  const path = selected.file.path, before = readFileSync(path);
-  const owner = (selection: typeof selected) => {
-    const root = new WindowsFileRoot(selection.output!.root);
-    try { return root.purge(selection); } finally { root.close(); }
-  };
+test('legacy committed whole-file cleanup reconciles absence but never unlinks a present file', { skip: process.platform !== 'win32' }, t => {
+  const sandbox = createSandbox(), root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-legacy-cleanup-')));
+  t.after(() => { rmSync(sandbox.root, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); });
+  const writer = worker(sandbox.root, 'apps/cli/test/support/backup-file-worker.ts', root, 'approved', 'Cobalt', 'queued');
+  const store = openMaintenanceStore(sandbox), coordinator = randomUUID();
+  let selected;
   try {
-    f.commit();
-    if (fault === 'identity') { renameSync(path, saved); writeFileSync(path, before); }
-    else chmodSync(path, 0o444);
-    assert.throws(() => f.store.cleanupPurgeOutputs(f.coordinator, owner), /maintenance-residuals-or-participants|file-open-denied|purge-project-delete-denied/);
-    assert.deepEqual(readFileSync(path), before);
-    assert.equal(f.store.purgeStatus(f.coordinator)!.cleanup, 'incomplete');
-    if (fault === 'identity') { rmSync(path); renameSync(saved, path); }
-    else chmodSync(path, 0o600);
-    assert.equal(f.store.cleanupPurgeOutputs(f.coordinator, owner).output.status, 'complete');
-    assert.equal(existsSync(path), false);
-  } finally {
-    if (existsSync(path)) chmodSync(path, 0o600);
-    f.close(); rmSync(saved, { force: true });
-  }
+    store.beginMaintenance(coordinator); assert.ok(store.acquireMaintenance(coordinator).acquired);
+    const carriers = readPurgeCarriers(sandbox, store, coordinator);
+    const preview = store.previewPurge(coordinator, writer.queuedRecord, carriers);
+    store.acknowledgePurgePresentation(coordinator, preview.token, preview.digest);
+    store.commitPurge(coordinator, store.receivePurgeInput(coordinator, preview.phrase), preview.token, carriers);
+    const carrier = carriers.find(c => c.role === 'project-output')!;
+    selected = { ...carrier, entries: carrier.entries.map(({ id, hash }) => ({ id, hash })) };
+  } finally { store.close(); }
+  // Restore the old post-commit shape: registrations were retired, selection is still pending.
+  const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'));
+  try {
+    db.function('euler_purge_writer', () => 1);
+    db.function('euler_store_writer', () => 1);
+    db.exec('DELETE FROM controlled_file_writes; DELETE FROM file_versions');
+    const row = db.prepare("SELECT continuation FROM pending_operations WHERE state='cleaning'").get()!;
+    const continuation: PurgeContinuation = JSON.parse(String(row.continuation));
+    continuation.carriers.push(selected);
+    const bytes = JSON.stringify(continuation);
+    db.prepare("UPDATE pending_operations SET continuation=?,continuation_hash=? WHERE state='cleaning'").run(bytes, sha256(bytes));
+  } finally { db.close(); }
+  const resumed = openMaintenanceStore(sandbox), next = randomUUID(), path = selected.file.path;
+  try {
+    writeFileSync(path, 'Cobalt', { flag: 'r+' });
+    resumed.beginMaintenance(coordinator); assert.ok(resumed.acquireMaintenance(coordinator).acquired);
+    const unexpected = (): never => assert.fail('ordinary cleanup must never call the resource owner');
+    for (let retry = 0; retry < 2; retry++)
+      assert.throws(() => resumed.cleanupPurgeOutputs(coordinator, unexpected), /purge-file-write-ownership-unresolved/);
+    assert.equal(resumed.purgeStatus(coordinator)?.output.completed, 0);
+    assert.ok(resumed.purgeStatus(coordinator)?.failures.some(f => f.stage === 'output'));
+    const owner = new WindowsFileRoot(selected.output!.root);
+    try { assert.throws(() => owner.purge(selected), /purge-file-write-ownership-unresolved/); } finally { owner.close(); }
+    assert.equal(readFileSync(path, 'utf8'), 'Cobalt');
+    rmSync(path); // External absence satisfies the postcondition without a second effect.
+    assert.equal(resumed.cleanupPurgeOutputs(coordinator, unexpected).output.status, 'complete');
+    writeFileSync(path, 'Replacement');
+    assert.throws(() => resumed.cleanupPurgeOutputs(coordinator, unexpected), /purge-output-postcondition-failed|maintenance-residuals-or-participants/);
+    assert.equal(readFileSync(path, 'utf8'), 'Replacement');
+  } finally { resumed.close(); }
 });
 
 test('a rejected file write still contributes its archived presentation to the approved source closure', {

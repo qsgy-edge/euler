@@ -18,7 +18,7 @@ import { userInfo } from 'node:os';
 import { DatabaseSync, backup } from 'node:sqlite';
 import { checkSqliteSnapshot, deleteSnapshot, inspectSnapshotFiles, removeSnapshotFiles, snapshotBytes, snapshotDataHash, snapshotDirectoryExists, syncSnapshotDirectory, syncSnapshotFile, verifySnapshot, writeSnapshotFile } from './snapshots.ts';
 import type { SnapshotFile, StoreSnapshot, SnapshotCleanupManifest } from './snapshots.ts';
-import { auditFileEvidence, fileProvenanceDDL, fileVersion, physicalVersions, reserveFileRead } from './file-provenance.ts';
+import { auditFileEvidence, fileProvenanceDDL, fileVersion, physicalVersions } from './file-provenance.ts';
 import { checkStoreSchema, convertRecoveryStage, recoveryReadDDL } from './recovery-schema.ts';
 import { copyRecoveryHistory, writeRecoveryReads, freezeSourceReads, recoverySourceOwners, recoveryAllowsRead, recoveryFileNames, recoveryReadProject, recoveryReceipts, readRecoveryPlanMetadata, restoreFile } from './snapshot-recovery.ts';
 import type { SnapshotRecoveryPlan, SnapshotRecoveryPreparation, SnapshotRecoveryReceipt } from './snapshot-recovery.ts';
@@ -2701,7 +2701,9 @@ export class ProbeStore {
       const envelope = JSON.parse(bytes);
       check(reconciled ? bytes === JSON.stringify(receipt) : envelope.callId === callId && envelope.outcome === 'success'
         && envelope.modelResult === JSON.stringify(receipt), 'file-receipt-mismatch');
-      reserveFileRead(this.#db, this.#binding.sessionId, runId, eventId, sha256(bytes), declaration.event.admission, declaration.id, receipt);
+      const identity = declaration.event.admission.target.identity;
+      check(identity && identity.dev === receipt.identity.dev && identity.ino === receipt.identity.ino, 'file-receipt-mismatch');
+      // Neither this ledger nor the receipt identifies intervening external writes.
     });
   }
 
@@ -8291,18 +8293,18 @@ export class ProbeStore {
         check(this.#assertCoordinator(coordinator).state === 'cleaning', 'maintenance-not-exclusive');
         if (!this.#purgeOutputClean(selection)) {
           check(!continuation.outputCleanup?.includes(index), 'purge-output-postcondition-failed');
+          check(selection.ruleCleanup && relative(selection.output!.root.path, selection.file.path).toLowerCase() === 'agents.md',
+            'purge-file-write-ownership-unresolved');
           const started = continuation.outputStarted?.includes(index) ?? false;
           const bytes = snapshotBytes(selection.file);
-          if (selection.ruleCleanup) {
-            inspectProjectRuleRanges(selection, bytes, started);
-            if (!started) this.#transaction(() => {
-              check(this.#assertCoordinator(coordinator).state === 'cleaning', 'maintenance-not-exclusive');
-              const current = snapshotBytes(selection.file);
-              check(current.length === selection.bytes && sha256(current) === selection.hash, 'purge-project-output-changed');
-              continuation.outputStarted ??= []; continuation.outputStarted.push(index);
-              this.#savePurgeContinuation(continuation);
-            });
-          } else check(bytes.length === selection.bytes && sha256(bytes) === selection.hash, 'purge-project-output-changed');
+          inspectProjectRuleRanges(selection, bytes, started);
+          if (!started) this.#transaction(() => {
+            check(this.#assertCoordinator(coordinator).state === 'cleaning', 'maintenance-not-exclusive');
+            const current = snapshotBytes(selection.file);
+            check(current.length === selection.bytes && sha256(current) === selection.hash, 'purge-project-output-changed');
+            continuation.outputStarted ??= []; continuation.outputStarted.push(index);
+            this.#savePurgeContinuation(continuation);
+          });
           check(owner(structuredClone(selection), started).removed, 'purge-output-postcondition-failed');
         }
         this.#transaction(() => {

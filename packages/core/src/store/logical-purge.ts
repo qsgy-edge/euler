@@ -6,7 +6,7 @@ import { check, sameBinding, sha256, sourceEventId } from '../contracts.ts';
 import type { SourceAck } from '../contracts.ts';
 import { recoveryReadKey, readRecoveryCoverage } from './snapshot-recovery.ts';
 import type { BoundFile, BoundSource, MemoryRecord, SourceSearchHit, SourceUnitExcerpt } from './probe-store.ts';
-import type { ControlledFile, FileAdmission, FilePresentation, FileReceipt } from '../context/file-contract.ts';
+import type { ControlledFile, FilePresentation, FileReceipt } from '../context/file-contract.ts';
 import { checkFileReadDelivery, fileReceiptContent, fileVersion, writeInterval } from './file-provenance.ts';
 import type { InstructionSnapshot } from '../context/guidance-session.ts';
 import type { SnapshotCleanupManifest } from './snapshots.ts';
@@ -497,18 +497,17 @@ function resumeCommandCopies(rows: Map<string, Row[]>, carriers: PurgeCarrier[])
   return { pairs, unresolved, unpaired };
 }
 
-// A file receipt names a physical file, not a version. Match the read to a
-// completed registered write before its admission, and verify the delivered bytes.
+// File observations can discover a possible copy, but none of these receipts witnesses
+// continuity between the writer's handle and a later reader's handle.
 function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence: ArchiveEvidence,
   snapshots: Map<SQLInputValue, { source: SourceAck; snapshot: InstructionSnapshot }>, assemblyIds: Map<Row, SQLInputValue>,
   retainedCards: RetainedPresentation[], recordedReads: ReadonlySet<string>, retainedAttempts: ReadonlyMap<string, Record<string, SQLInputValue>>,
   versions: ControlledFile[]) {
-  const reads: { writers: ControlledFile[]; source: SourceAck | undefined; runId: string; verified: boolean }[] = [];
-  const groups = new Map<string, { carrier: Pick<PurgeCarrier,'file' | 'output'>; writers: ControlledFile[] }>();
+  const reads: { writers: ControlledFile[]; source: SourceAck | undefined; runId: string }[] = [];
+  const groups = new Map<string, { carrier: Pick<PurgeCarrier,'file'>; writers: ControlledFile[] }>();
   for (const writer of versions) {
     const key = JSON.stringify([writer.identity!.dev, writer.identity!.ino]);
-    const group = groups.get(key) ?? { carrier: { file: { path: writer.path, identity: writer.identity! },
-      output: { root: writer.root, parent: writer.parent } }, writers: [] };
+    const group = groups.get(key) ?? { carrier: { file: { path: writer.path, identity: writer.identity! } }, writers: [] };
     group.writers.push(writer); groups.set(key, group);
   }
   const files = [...groups.values()];
@@ -539,7 +538,7 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
       const inWindow = readWriters(writers, toolStarts.get(JSON.stringify([runId, callId])) ?? opened.get(runId) ?? 0, latest);
       const possible = inWindow.filter(w => w.ownerId === entry.ref.ownerId && w.writeProof?.hash === entry.ref.hash
         && (prepared.has(writerKey(w)) || !livePreparations.has(writerKey(w))));
-      if (possible.length) reads.push({ writers: possible, source: ack, runId, verified: false });
+      if (possible.length) reads.push({ writers: possible, source: ack, runId });
     }
   };
   const orders = new Map(events.map(r => [r.event_id, Number(r._rowid)]));
@@ -561,8 +560,7 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
     });
   };
   const livePreparations = new Set<string>();
-  const prepared = new Map<string, { admission: FileAdmission; order: number }>();
-  const writes = new Map<ControlledFile, { order: number; text: string }>();
+  const prepared = new Map<string, number>();
   for (const row of events) if (row.kind === 'agent/event@v1' && typeof row.payload === 'string') {
     const event = JSON.parse(row.payload).event;
     const order = Number(row._rowid);
@@ -584,12 +582,7 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
         if (stamp[0] !== carrier.file.identity.dev || stamp[1] !== carrier.file.identity.ino) continue;
         const possible = readWriters(writers, earliest, order).filter(writer => !livePreparations.has(writerKey(writer)) || prepared.has(writerKey(writer)));
         if (!possible.length) continue;
-        const writer = possible[0]!, start = prepared.get(writerKey(writer))?.admission;
-        const version = writer.writeProof, finished = endOf(writer);
-        const verified = possible.length === 1 && version?.hash === block.hash && version.bytes === block.byteLength && stamp.length === 5 && stamp[2] === String(block.byteLength)
-          && block.byteLength === Buffer.byteLength(block.text) && block.hash === sha256(block.text) && writer.ownerId === block.ownerId
-          && block.scope.kind === 'project' && block.scope.id === writer.projectId && (finished !== undefined && finished < earliest || writes.has(writer) && start?.target.identity === null);
-        reads.push({ writers: possible, source: frozen.source, runId, verified });
+        reads.push({ writers: possible, source: frozen.source, runId });
       }
       continue;
     }
@@ -617,7 +610,7 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
       }
     }
     if (event.kind === 'file-prepared') {
-      prepared.set(JSON.stringify([runId,event.admission.callId]), { admission: event.admission, order }); continue;
+      prepared.set(JSON.stringify([runId,event.admission.callId]), order); continue;
     }
     const receipt: FileReceipt | undefined = event.kind === 'tool-result' ? event.result.file : event.kind === 'file-reconciled' ? event.receipt : undefined;
     if (!receipt) continue;
@@ -626,32 +619,10 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
     const ack = exactSource(event.kind === 'tool-result' ? event.result.source : event.source, evidence.sources);
     for (const { carrier, writers } of files) {
       if (!writers.length || carrier.file.identity.dev !== receipt.identity.dev || carrier.file.identity.ino !== receipt.identity.ino) continue;
-      if (start?.admission.operation === 'file.write') {
-        const writer = writers.find(w => w.runId === runId && w.callId === callId);
-        if (writer?.source) {
-          const raw = evidence.bodies.get(writer.source.locator);
-          const copy = raw && JSON.parse(raw);
-          if (copy?.kind === 'file-presentation' && copy.token === start.admission.presentationId && copy.callId === callId
-            && copy.path === writer.path && Buffer.byteLength(copy.content) === receipt.byteLength) writes.set(writer, { order, text: copy.content });
-        }
-        continue;
-      }
       if (typeof receipt.text !== 'string') continue;
-      const candidates = readWriters(writers, start?.order ?? 0, order).filter(w => prepared.has(writerKey(w)) || !livePreparations.has(writerKey(w)));
+      const candidates = readWriters(writers, start ?? 0, order).filter(w => prepared.has(writerKey(w)) || !livePreparations.has(writerKey(w)));
       if (!candidates.length) continue;
-      const writer = candidates[0]!, version = writer.writeProof, completed = writes.get(writer);
-      const raw = ack && evidence.bodies.get(ack.locator), envelope = raw && JSON.parse(raw);
-      const frozen = event.kind === 'file-reconciled' ? raw === JSON.stringify(receipt)
-        : envelope?.outcome === 'success' && envelope.callId === callId && envelope.modelResult === JSON.stringify(receipt);
-      const admission = start?.admission, content = fileReceiptContent(receipt.text, receipt.byteLength);
-      const verified = Boolean(candidates.length === 1 && start && admission?.operation === 'file.read' && ack && version && completed && completed.order < start.order
-        && content !== undefined && completed.text === content
-        && relative(admission.target.path, carrier.file.path) === ''
-        && JSON.stringify(admission.target.identity) === JSON.stringify(receipt.identity)
-        && JSON.stringify(admission.root) === JSON.stringify(carrier.output?.root) && relative(admission.target.parent.path, carrier.output!.parent.path) === ''
-        && JSON.stringify(admission.target.parent.identity) === JSON.stringify(carrier.output!.parent.identity)
-        && version.bytes === receipt.byteLength && version.hash === sha256(content) && frozen);
-      reads.push({ writers: candidates, source: ack, runId, verified });
+      reads.push({ writers: candidates, source: ack, runId });
     }
   }
   // The archive append precedes the tool-result ledger event. Inspect only the result address
@@ -692,17 +663,7 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
           const beforeRead = admissionOrder ?? opened.get(runId) ?? 0;
           const possible = readWriters(writers, beforeRead, lastEvent);
           if (!possible.length) continue;
-          const writer = possible[0]!, proof = writer.writeProof;
-          const completed = writes.get(writer);
-          const content = fileReceiptContent(receipt.text, receipt.byteLength);
-          // A retained card identifies the reader; a surviving event address alone cannot
-          // replace the writer's completed ledger evidence or a reserved delivery witness.
-          const verified = possible.length === 1 && proof !== undefined && copy.existingIdentity !== null
-            && completed !== undefined && completed.order < beforeRead && completed.text === content
-            && writer.ownerId === source.binding.ownerId && writer.projectId === source.binding.projectId
-            && relative(writer.path, copy.path) === '' && copy.existingIdentity.dev === receipt.identity.dev && copy.existingIdentity.ino === receipt.identity.ino
-            && content !== undefined && proof.bytes === receipt.byteLength && proof.hash === sha256(content);
-          reads.push({ writers: possible, source: entry.source, runId, verified });
+          reads.push({ writers: possible, source: entry.source, runId });
         }
       }
     }
@@ -711,7 +672,7 @@ function fileReadDependencies(events: Row[], carriers: PurgeCarrier[], evidence:
 }
 
 // A completion after another completion does not order overlapping filesystem writes.
-function currentFileWriter(writers: ControlledFile[], carrier: PurgeCarrier, events: Row[]): ControlledFile {
+function lastRegisteredWriter(writers: ControlledFile[], carrier: PurgeCarrier, events: Row[]): ControlledFile {
   let last: ControlledFile | undefined;
   if (writers.length === 1) last = writers[0];
   else {
@@ -1073,10 +1034,7 @@ function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected:
     }
     for (const read of fileReads) {
       const writesTarget = read.writers.some(writer => targetWriter(writer, writtenCalls, fileGrantRuns, locators));
-      if (!writesTarget) continue;
-      check(read.source && read.verified, 'purge-file-read-ownership-unresolved');
-      locators.add(read.source.locator);
-      ledgerRuns.add(read.runId);
+      check(!writesTarget, 'purge-file-read-ownership-unresolved');
     }
   } while (size !== locators.size + recordIds.size + ledgerRuns.size);
   return { locators, ledgerRuns, producedBy, writtenCalls, fileGrantRuns, dependentReceipts };
@@ -1255,7 +1213,8 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
   const archivedTools = new Map(carriers.flatMap(c => c.role !== 'source' ? [] : c.entries
     .filter(e => e.source && (e.value as { role: string }).role === 'tool').map(e => [e.source!.locator, e] as const)));
   const delivery = (row: Row) => evidence.sources.get(String(row.event_id))?.find(s => s.binding.sessionId === row.session_id);
-  const witnessed = new Map<string, { writers: ControlledFile[]; source: SourceAck; runId: string; verified: boolean }>();
+  const fileReads = fileReadDependencies(rows.get('request_events')!, carriers, evidence,
+    new Map([...guidance].map(([row, frozen]) => [row.assembly_id!, frozen])), assemblyIds, retainedCards, recordedReads, sessionAttempts, versions.map(v => v.writer));
   for (const edge of edges) {
     const source = delivery(edge);
     if (!source) continue; // Reserved address whose archive append did not complete.
@@ -1263,12 +1222,9 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     const body = evidence.bodies.get(source.locator), run = String(edge.reader_run);
     check(writer && body && archivedTools.has(source.locator) && source.contentHash === edge.result_hash, 'purge-file-read-ownership-unresolved');
     checkFileReadDelivery(edge, writer, body);
-    witnessed.set(source.locator, { writers: [writer], source, runId: run, verified: true });
+    // Legacy reservations locate an archived delivery, not its physical producer.
+    fileReads.push({ writers: [writer], source, runId: run });
   }
-  const fileReads = fileReadDependencies(rows.get('request_events')!, carriers, evidence,
-    new Map([...guidance].map(([row, frozen]) => [row.assembly_id!, frozen])), assemblyIds, retainedCards, recordedReads, sessionAttempts, versions.map(v => v.writer))
-    .filter(read => !read.source || !witnessed.has(read.source.locator));
-  fileReads.push(...witnessed.values());
   for (const read of fileReads) if (read.source) producers.set(read.source.locator, read.runId);
   const sourceShapes = new Map<string, Set<string>>(), shapeByLocator = new Map<string, string>();
   for (const [locator, body] of sourceBodies) {
@@ -1362,7 +1318,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     }
     for (const [ci, carrier] of carriers.entries()) for (const [ei, entry] of carrier.entries.entries()) {
       const key = `${ci}/${ei}`;
-      // An ordinary physical file is selected once, from its own writes, below. Its current
+      // Ordinary file registrations are handled separately below. Their current
       // bytes and writer ledger addresses are never authority over other archives or requests.
       if (selectedEntries.has(key) || carrier.role === 'project-output' && (entry.value as ControlledFile).runId) continue;
       const refs = entryRefs[ci]![ei]!;
@@ -1547,35 +1503,6 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     if (erasedWriter || source && selectedLocators.has(source.locator))
       (selected.get('file_version_reads') ?? selected.set('file_version_reads', []).get('file_version_reads')!).push(edge);
   }
-  for (const [ci, carrier] of carriers.entries()) if (carrier.role === 'project-output') {
-    const ordinary = carrier.entries.map((entry, ei) => ({ writer: entry.value as ControlledFile, ei, entry })).filter(v => v.writer.runId);
-    if (!ordinary.length) continue;
-    const affected = new Set(ordinary.map(v => v.writer).filter(writer => targetWriter(writer, writtenCalls, fileGrantRuns, locators)));
-    const removeFile = affected.size > 0 && affected.has(currentFileWriter(ordinary.map(v => v.writer), carrier, rows.get('request_events')!));
-    for (const { writer, ei, entry } of ordinary) {
-      const registration = writes.find(r => r.run_id === writer.runId && r.call_id === writer.callId);
-      check(registration && writer.writeProof, 'purge-file-writer-registration-required');
-      const proof = writer.writeProof;
-      if (removeFile || affected.has(writer)) {
-        // Retire the target's superseded registration without unlinking an independent current version.
-        if (removeFile) selectedEntries.add(`${ci}/${ei}`);
-        (selected.get('controlled_file_writes') ?? selected.set('controlled_file_writes', []).get('controlled_file_writes')!).push(registration);
-      } else if (affected.size) {
-        // Ordering proves which overwrite supplied the current bytes. Its request's inputs are a
-        // separate question: the success registration survives even when that evidence is gone.
-        const attempt = rows.get('request_attempts')!.find(row => row.run_id === writer.runId
-          && (allSources.get(String(row.attempt_id)) ?? []).some(ack => ack.locator === proof.responseLocator));
-        check(attempt && rows.get('request_runs')!.some(row => row.run_id === writer.runId && row.redacted === 0)
-          && rows.get('request_assemblies')!.some(row => row.assembly_id === attempt.assembly_id && row.run_id === writer.runId
-            && typeof row.payload_hash === 'string' && typeof row.sources === 'string')
-          && sourceBodies.has(proof.grantLocator) && sourceBodies.has(writer.source!.locator), 'purge-file-write-ownership-unresolved');
-      } else {
-        check(!locators.has(proof.grantLocator) && !locators.has(proof.responseLocator) && !locators.has(writer.source!.locator)
-          && !tokens.has(carrier.hash) && !dependencyValues(entry.content, qualifiedSources, evidence).some(value => tokens.has(value)),
-        'purge-file-write-ownership-unresolved');
-      }
-    }
-  }
   const erasedPolicyHashes = new Set(historicalPolicies.values());
   const removedSources = new Set(carriers.flatMap((carrier, ci) => carrier.entries
     .filter((entry, ei) => entry.source && selectedEntries.has(`${ci}/${ei}`)).map(entry => entry.source!.eventId)));
@@ -1625,6 +1552,35 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
       check(content !== undefined, 'purge-file-read-ownership-unresolved');
       const version = JSON.stringify([receipt.identity.dev, receipt.identity.ino, receipt.byteLength, sha256(content)]);
       check(!affectedFileVersions.has(version), 'purge-file-read-ownership-unresolved');
+    }
+  }
+  for (const carrier of carriers) if (carrier.role === 'project-output') {
+    const ordinary = carrier.entries.map(entry => ({ writer: entry.value as ControlledFile, entry })).filter(v => v.writer.runId);
+    if (!ordinary.length) continue;
+    const affected = new Set(ordinary.map(v => v.writer).filter(writer => targetWriter(writer, writtenCalls, fileGrantRuns, locators)));
+    // Ordering can prove a target write was superseded. It cannot authorize unlinking the current file.
+    if (affected.size) check(!affected.has(lastRegisteredWriter(ordinary.map(v => v.writer), carrier, rows.get('request_events')!)),
+      'purge-file-write-ownership-unresolved');
+    for (const { writer, entry } of ordinary) {
+      const registration = writes.find(r => r.run_id === writer.runId && r.call_id === writer.callId);
+      check(registration && writer.writeProof, 'purge-file-writer-registration-required');
+      const proof = writer.writeProof;
+      if (affected.has(writer)) {
+        // Retire the target's superseded registration without unlinking an independent current version.
+        (selected.get('controlled_file_writes') ?? selected.set('controlled_file_writes', []).get('controlled_file_writes')!).push(registration);
+      } else if (affected.size) {
+        // Preserve the independent overwrite and check its request inputs separately.
+        const attempt = rows.get('request_attempts')!.find(row => row.run_id === writer.runId
+          && (allSources.get(String(row.attempt_id)) ?? []).some(ack => ack.locator === proof.responseLocator));
+        check(attempt && rows.get('request_runs')!.some(row => row.run_id === writer.runId && row.redacted === 0)
+          && rows.get('request_assemblies')!.some(row => row.assembly_id === attempt.assembly_id && row.run_id === writer.runId
+            && typeof row.payload_hash === 'string' && typeof row.sources === 'string')
+          && sourceBodies.has(proof.grantLocator) && sourceBodies.has(writer.source!.locator), 'purge-file-write-ownership-unresolved');
+      } else {
+        check(!locators.has(proof.grantLocator) && !locators.has(proof.responseLocator) && !locators.has(writer.source!.locator)
+          && !tokens.has(carrier.hash) && !dependencyValues(entry.content, qualifiedSources, evidence).some(value => tokens.has(value)),
+        'purge-file-write-ownership-unresolved');
+      }
     }
   }
   for (const [ci, carrier] of carriers.entries()) for (const [ei] of carrier.entries.entries()) if (!selectedEntries.has(`${ci}/${ei}`))

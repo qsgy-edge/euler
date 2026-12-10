@@ -1,9 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { relative } from 'node:path';
 import { check, sameBinding, sha256, sourceEventId } from '../contracts.ts';
 import type { BoundSource } from './probe-store.ts';
 import { snapshotBytes } from './snapshots.ts';
-import type { ControlledFile, FileAdmission, FileReceipt } from '../context/file-contract.ts';
+import type { ControlledFile, FileReceipt } from '../context/file-contract.ts';
 
 // Membership alone controls physical inventory. A historical version can explain a surviving
 // delivery after its file is gone, but is never a reason to open or unlink a path.
@@ -122,44 +121,4 @@ export function writeInterval(writer: ControlledFile, events: ReadonlyArray<Reco
       || event.kind === 'file-reconciled' && event.callId === writer.callId && event.receipt) end = order;
   }
   return { start, end };
-}
-
-// Reserve the address and digest of this delivery before appending it. A reservation without
-// matching archive bytes is not a delivery. Missing or overlapping intervals prove no edge.
-export function reserveFileRead(db: DatabaseSync, sessionId: string, runId: string, eventId: string, resultHash: string,
-  admission: FileAdmission, admissionId: string, receipt: FileReceipt) {
-  check(admission.target.identity && admission.target.identity.dev === receipt.identity.dev
-    && admission.target.identity.ino === receipt.identity.ino, 'file-receipt-mismatch');
-  if (typeof receipt.text !== 'string') return;
-  const content = fileReceiptContent(receipt.text, receipt.byteLength);
-  if (content === undefined) return;
-  const order = db.prepare('SELECT rowid AS ordinal FROM request_events WHERE event_id=? AND run_id=?');
-  const beforeRead = order.get(admissionId,runId)?.ordinal;
-  if (typeof beforeRead !== 'number') return;
-  const prior = db.prepare('SELECT * FROM file_version_reads WHERE session_id=? AND event_id=?').get(sessionId,eventId);
-  if (prior) {
-    check(prior.reader_run === runId && prior.call_id === admission.callId && prior.result_hash === resultHash, 'file-receipt-mismatch');
-    return;
-  }
-  const candidates = physicalVersions(db).map(fileVersion).filter(w => w.identity!.dev === receipt.identity.dev && w.identity!.ino === receipt.identity.ino);
-  const ledger = db.prepare("SELECT rowid AS _rowid,run_id,event_id,kind,payload FROM request_events WHERE run_id=? AND kind='agent/event@v1'");
-  const intervals = candidates.map(w => {
-    const proof = w.writeProof!;
-    if (!proof.startedEventId || !proof.completedEventId) return { w, ...writeInterval(w, ledger.all(w.runId)) };
-    return { w, start: order.get(proof.startedEventId,w.runId)?.ordinal, end: order.get(proof.completedEventId,w.runId)?.ordinal };
-  });
-  const current = intervals.find(i => typeof i.start === 'number' && typeof i.end === 'number' && i.start < i.end && i.end < beforeRead
-    && intervals.every(j => j === i || typeof j.end === 'number' && j.end < Number(i.start)));
-  if (!current) return;
-  const w = current.w;
-  if (w.ownerId !== admission.source.binding.ownerId || w.projectId !== admission.source.binding.projectId
-    || relative(w.path, admission.target.path) !== '' || relative(w.root.path, admission.root.path) !== ''
-    || w.root.identity.dev !== admission.root.identity.dev || w.root.identity.ino !== admission.root.identity.ino
-    || relative(w.parent.path, admission.target.parent.path) !== '' || JSON.stringify(w.parent.identity) !== JSON.stringify(admission.target.parent.identity)
-    || w.writeProof!.hash !== sha256(content) || w.writeProof!.bytes !== receipt.byteLength) return;
-  const writerRun = db.prepare('SELECT redacted FROM request_runs WHERE run_id=?').get(w.runId);
-  // A retained receipt identifies a past write, not intervening writes from outside this store.
-  if (writerRun?.redacted !== 0) return;
-  db.prepare('INSERT INTO file_version_reads VALUES (?,?,?,?,?,?,?)')
-    .run(sessionId,eventId,runId,admission.callId,resultHash,w.runId,w.callId);
 }

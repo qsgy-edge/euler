@@ -81,8 +81,8 @@ for (const scenario of fixture.cases) {
       await send(child, 'cancel', 'purge-cancelled'); assert.equal((await child.exit).code, 0);
       observations.push({ scenario, passed: true, commands, result: 'unregistered-carrier-blocked' }); continue;
     }
-    if (['ambiguous-column', 'ambiguous-ack', 'ambiguous-kind', 'unhealthy-canonical', 'broken-stream', 'broken-ledger'].includes(scenario)) {
-      const expected = scenario.startsWith('ambiguous-') ? 'purge-unqualified-source-reference'
+    if (['project-output', 'ambiguous-column', 'ambiguous-ack', 'ambiguous-kind', 'unhealthy-canonical', 'broken-stream', 'broken-ledger'].includes(scenario)) {
+      const expected = scenario === 'project-output' ? 'purge-file-write-ownership-unresolved' : scenario.startsWith('ambiguous-') ? 'purge-unqualified-source-reference'
         : scenario === 'unhealthy-canonical' ? 'store-integrity-failed' : scenario === 'broken-stream' ? 'stream-evidence-gap' : 'ledger-evidence-gap';
       assert.equal((await child.waitFor('purge-rejected')).reason, expected);
       assert.equal(child.observations.some(event => event.event === 'purge-preview'), false);
@@ -91,7 +91,8 @@ for (const scenario of fixture.cases) {
       for (const file of readdirSync(join(path, 'before')).filter(file => file.endsWith('.jsonl')))
         assert.deepEqual(readFileSync(join(sandbox.root, file)), readFileSync(join(path, 'before', file)));
       await send(child, 'cancel', 'purge-cancelled'); assert.equal((await child.exit).code, 0);
-      if (!scenario.startsWith('ambiguous-'))
+      if (scenario === 'project-output') assert.equal(readFileSync(join(outputRoot!, 'result.md'), 'utf8'), 'EULER-T20 controlled project output');
+      else if (!scenario.startsWith('ambiguous-'))
         assert.equal(cli('blocked-unhealthy-runtime', 'run', [], 1).find(event => event.event === 'error').reason, 'store-integrity-failed');
       observations.push({ scenario, passed: true, commands, result: 'preflight-rejected', reason: expected }); continue;
     }
@@ -107,7 +108,6 @@ for (const scenario of fixture.cases) {
     if (scenario === 'historian') assert.ok(preview.manifest.database.some(item => item.table === 'compartments' && item.count > 0));
     if (scenario === 'discovery') for (const table of ['source_units', 'evolution_proposals', 'source_query_receipts'])
       assert.ok(preview.manifest.database.some(item => item.table === table && item.count > 0));
-    if (scenario === 'project-output') assert.ok(preview.manifest.carriers.some(carrier => carrier.role === 'project-output'));
     if (scenario === 'identity') assert.equal(preview.manifest.carriers.some(carrier => carrier.file.path.endsWith('session-' + seeded.unrelatedBinding.sessionId + '.jsonl')), false);
     const files = [...preview.manifest.inventory.carriers.map(item => item.file), ...preview.manifest.backups.flatMap(item => item.files.map(file => file.file))];
     const hashes = files.map(file => ({ path: file.path, hash: sha256(readFileSync(file.path)) }));

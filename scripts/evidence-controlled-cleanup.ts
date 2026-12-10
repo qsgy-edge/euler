@@ -72,6 +72,15 @@ for (const scenario of cases.cases) {
     cli = startCli(['purge', '--sandbox', sandbox.root, '--record', seeded.recordId]);
     commands.push({ command: [process.execPath, 'apps/cli/src/main.ts', 'purge', '--sandbox', sandbox.root, '--record', seeded.recordId],
       stdout: 'purge.stdout.jsonl', stderr: 'purge.stderr.txt', stdin: 'purge.stdin.txt', exit: 'purge.exit.json' });
+    if (project) {
+      const rejected = await cli.waitFor('purge-rejected');
+      assert.equal(rejected.reason, 'purge-file-write-ownership-unresolved');
+      assert.ok(!cli.observations.some(e => e.event === 'purge-preview'));
+      assert.deepEqual(readFileSync(join(project, 'result.md')), readFileSync(join(path, 'project-before.md')));
+      assert.ok(!db.prepare("SELECT 1 FROM memory_events WHERE kind='purge-logical-commit'").get());
+      input.push('cancel'); await sendCommand(cli, 'cancel', 'purge-cancelled'); assert.equal((await cli.exit).code, 0);
+      observations.push({ scenario, status: 'pass', result: 'preflight-rejected', reason: rejected.reason, commands }); continue;
+    }
     const preview = await cli.waitFor('purge-preview') as unknown as PurgePresentation;
     save('preview.json', preview); cpSync(sandbox.root, join(path, 'before'), { recursive: true });
     const selected = (table: string, column: string) => (preview.manifest.database.find(item => item.table === table)?.rows ?? [])
@@ -102,7 +111,6 @@ for (const scenario of cases.cases) {
     const wal = join(sandbox.root, 'probe.sqlite-wal');
     if (existsSync(wal)) cpSync(wal, join(path, 'wal-after.bin'));
     for (const backup of preview.manifest.backups) assert.equal(existsSync(backup.directory.path), false);
-    if (project) assert.equal(existsSync(join(project, 'result.md')), false);
     const owners = { source: 'CliArchive', 'owner-info': 'OwnerInfoLog', receiver: 'CountingTransport', 'project-output': 'WindowsFileRoot' };
     save('after-observation.json', { complete, operation, freelistCount: 0, quickCheck: 'ok', foreignKeys: [], scans,
       inventory: preview.manifest.inventory.carriers.map(carrier => ({ ...carrier, owner: owners[carrier.role],
