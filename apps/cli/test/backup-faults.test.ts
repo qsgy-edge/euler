@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { createSandbox } from '../src/sandbox.ts';
+import { openProbe } from '../src/probe.ts';
 
 function child(path: string, args: string[]) {
   const result = spawnSync(process.execPath, [path, ...args], { encoding: 'utf8', timeout: 30000 });
@@ -39,6 +40,17 @@ for (const when of ['before', 'after']) test(`a ${when}-snapshot unknown job sta
       assert.ok(readFileSync(join(restored.original.path, receiver.name), 'utf8').includes(ids.attemptId));
     } finally { db.close(); }
     cli(sandbox.root, 'recovery-new-session');
+    if (when === 'before') {
+      const observer = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+      try {
+        const owner = { kind: 'job' as const, id: ids.jobId, authorizationId: ids.jobId };
+        const status = observer.store.requestStatus(observer.activity, ids.runId, owner);
+        assert.equal(status.recovery?.operationId, restored.receipt.operationId);
+        assert.equal(status.attempts[0]?.outcome, 'unknown-sent');
+        assert.throws(() => observer.store.register(owner), /recovered-stream-blocked/);
+        assert.equal(observer.transport.count, 0);
+      } finally { observer.close(); }
+    }
   } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
 });
 

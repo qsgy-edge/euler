@@ -2549,9 +2549,19 @@ export class ProbeStore {
     });
   }
 
-  requestStatus(activity: Activity, runId: string): RequestStatus {
+  requestStatus(activity: Activity, runId: string, recoveredWorker?: ExecutionOwner): RequestStatus {
     return this.withActivity(activity, () => {
-      const ledger = this.#readRequestLedger(this.#requestRun(activity, runId));
+      let streamId = activity.streamId;
+      if (recoveredWorker) {
+        const { kind, id, authorizationId } = recoveredWorker;
+        check(kind !== 'session' && ownerRecoveryReceipt(this.#db, kind, id), 'request-scope-mismatch');
+        const historical = this.#db.prepare(`SELECT stream_id FROM execution_streams WHERE store_id=? AND owner_kind=?
+          AND owner_id=? AND project_id IS ? AND authorization_id=? AND redacted=0`)
+          .get(this.#storeId, kind, id, this.#binding.projectId, authorizationId);
+        check(historical, 'request-scope-mismatch');
+        streamId = String(historical.stream_id);
+      }
+      const ledger = this.#readRequestLedger(this.#requestRun({ streamId }, runId));
       if (!ledger.recovery) return ledger;
       for (const row of ledger.events) {
         if (row.kind !== 'agent/event@v1') continue;
