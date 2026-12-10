@@ -57,12 +57,22 @@ test('restoring a later verified prefix admits a proven new local entry after an
     const morning = runBackupCli(sandbox.root, 'backup');
     assert.equal(morning.status, 0, morning.stderr);
     const late = worker('append-canonical').source, evening = worker('migration-checkpoint').snapshot;
-    const operations: string[] = [];
-    for (const snapshot of [morning.events.find(e => e.event === 'backup-result').snapshot, evening]) {
-      const restored = runBackupCli(sandbox.root, 'restore-snapshot', ['--snapshot', snapshot.id]);
-      assert.equal(restored.status, 0, restored.stdout + restored.stderr);
-      operations.push(restored.events.find(e => e.event === 'snapshot-restored').receipt.operationId);
-    }
+    const interruptedRestore = (id: string, point: 'database' | 'carrier') => {
+      const interrupted = spawnSync(process.execPath, ['apps/cli/test/support/backup-worker.ts', sandbox.root, 'restore-crash', point, id], { encoding: 'utf8' });
+      assert.equal(JSON.parse(interrupted.stdout).point, point);
+      const pending = new DatabaseSync(join(sandbox.root, 'probe.sqlite'), { readOnly: true });
+      let operationId;
+      try { operationId = pending.prepare("SELECT operation_id FROM store_restores WHERE state='prepared' AND snapshot_id=?").get(id)!.operation_id; }
+      finally { pending.close(); }
+      const resumed = runBackupCli(sandbox.root, 'restore-snapshot', ['--snapshot', id]);
+      assert.equal(resumed.status, 0, resumed.stdout + resumed.stderr);
+      assert.equal(resumed.events.find(e => e.event === 'snapshot-restored').receipt.operationId, operationId);
+      return String(operationId);
+    };
+    const firstId = morning.events.find(e => e.event === 'backup-result').snapshot.id;
+    const first = runBackupCli(sandbox.root, 'restore-snapshot', ['--snapshot', firstId]);
+    assert.equal(first.status, 0, first.stdout + first.stderr);
+    const operations = [first.events.find(e => e.event === 'snapshot-restored').receipt.operationId, interruptedRestore(evening.id, 'database')];
     const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'), { readOnly: true });
     try {
       for (const table of ['store_recovery_sessions', 'store_recovery_reads']) {
@@ -77,13 +87,16 @@ test('restoring a later verified prefix admits a proven new local entry after an
       assert.deepEqual(read.ack, ack);
       assert.equal(read.expanded, read.archived);
     }
-    const rewind = runBackupCli(sandbox.root, 'restore-snapshot', ['--snapshot', morning.events.find(e => e.event === 'backup-result').snapshot.id]);
-    assert.equal(rewind.status, 0, rewind.stdout + rewind.stderr);
+    const latest = interruptedRestore(firstId, 'carrier');
     const oldDetail = new DatabaseSync(join(sandbox.root, 'probe.sqlite'), { readOnly: true });
     try {
       for (const table of ['store_recovery_sessions', 'store_recovery_reads'])
         assert.equal(oldDetail.prepare(`SELECT 1 FROM ${table} WHERE operation_id=?`).get(operations[1]!), undefined);
       assert.ok(oldDetail.prepare('SELECT 1 FROM store_recovery_events WHERE operation_id=?').get(operations[1]!));
+      const permission = oldDetail.prepare('SELECT access FROM store_recovery_reads WHERE operation_id=? AND session_id=? AND read_key=?');
+      const key = (hash: string) => sha256(JSON.stringify([latest, early.binding.sessionId, hash]));
+      assert.equal(permission.get(latest, early.binding.sessionId, key(early.hash))?.access, 'local');
+      assert.equal(permission.get(latest, early.binding.sessionId, key(late.hash)), undefined);
     } finally { oldDetail.close(); }
     const reopened = openProbe(sandbox, undefined, undefined, early.binding, undefined, true);
     try {

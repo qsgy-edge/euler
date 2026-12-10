@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
@@ -60,6 +60,41 @@ for (const point of ['carrier', 'database']) test(`a real process interrupted du
     } finally { db.close(); }
     const resumed = cli(sandbox.root, 'restore-snapshot', '--snapshot', snapshot.id).find(e => e.event === 'snapshot-restored');
     assert.equal(resumed.receipt.operationId, operationId);
+    cli(sandbox.root, 'recovery-new-session');
+  } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
+});
+
+test('a malformed late archive is retained without read permission during restore', () => {
+  const sandbox = createSandbox();
+  try {
+    const snapshot = cli(sandbox.root, 'backup').find(e => e.event === 'backup-result').snapshot;
+    const seeded = child('apps/cli/test/support/purge-recovered-source-worker.ts', [sandbox.root, '{}']);
+    assert.equal(seeded.status, 0, seeded.stderr);
+    const { binding, source } = seeded.events[0];
+    const bytes = Buffer.from([0xff, 0xfe]);
+    writeFileSync(source.path, bytes);
+    const restored = cli(sandbox.root, 'restore-snapshot', '--snapshot', snapshot.id).find(e => e.event === 'snapshot-restored');
+    assert.deepEqual(readFileSync(source.path), bytes);
+    const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'), { readOnly: true });
+    try {
+      const id = restored.receipt.operationId;
+      assert.equal(db.prepare('SELECT prefix_key FROM store_recovery_sessions WHERE operation_id=? AND session_id=?').get(id, binding.sessionId)!.prefix_key, null);
+      assert.equal(db.prepare('SELECT 1 FROM store_recovery_reads WHERE operation_id=? AND session_id=?').get(id, binding.sessionId), undefined);
+    } finally { db.close(); }
+    cli(sandbox.root, 'recovery-new-session');
+  } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
+});
+
+test('resuming an approved original cleanup does not strand a later restore', () => {
+  const sandbox = createSandbox();
+  try {
+    const snapshot = cli(sandbox.root, 'backup').find(e => e.event === 'backup-result').snapshot;
+    const first = cli(sandbox.root, 'restore-snapshot', '--snapshot', snapshot.id).find(e => e.event === 'snapshot-restored');
+    const interrupted = child('apps/cli/test/support/backup-worker.ts', [sandbox.root, 'discard-recovery', first.receipt.operationId, 'after']);
+    assert.equal(interrupted.events[0]?.point, 'snapshot-cleanup-after');
+    const second = cli(sandbox.root, 'restore-snapshot', '--snapshot', snapshot.id).find(e => e.event === 'snapshot-restored');
+    assert.notEqual(second.receipt.operationId, first.receipt.operationId);
+    assert.equal(existsSync(first.original.path), false);
     cli(sandbox.root, 'recovery-new-session');
   } finally { rmSync(sandbox.root, { recursive: true, force: true }); }
 });

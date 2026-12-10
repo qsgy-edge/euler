@@ -202,7 +202,7 @@ if (action === 'seed-canonical-state') {
     if (!store.acquireMaintenance(coordinator).acquired) throw new Error('maintenance-residuals-or-participants');
     const snapshot = action !== 'discard-recovery';
     const manifest = snapshot ? store.snapshotCleanupManifest(coordinator, value!) : store.recoveryCleanupManifest(coordinator, value!);
-    if (action === 'discard-snapshot-crash') interruptSnapshotRemoval(point!, path => path === manifest.directory.path);
+    if (action === 'discard-snapshot-crash' || action === 'discard-recovery' && point) interruptSnapshotRemoval(point!, path => path === manifest.directory.path);
     if (snapshot) store.discardSnapshot(coordinator, manifest); else store.discardRecoveryOriginal(coordinator, manifest);
     if (action === 'discard-snapshot-crash') throw new Error('expected-snapshot-cleanup-crash');
     store.releaseMaintenance(coordinator);
@@ -272,7 +272,7 @@ if (action === 'seed-canonical-state') {
   };
   syncBuiltinESMExports();
   const db = new sqlite.DatabaseSync(join(sandbox.root, 'probe.sqlite'), { readOnly: true });
-  const id = String(db.prepare("SELECT snapshot_id FROM store_snapshots WHERE state='ready' ORDER BY created_at DESC LIMIT 1").get()!.snapshot_id);
+  const id = point ?? String(db.prepare("SELECT snapshot_id FROM store_snapshots WHERE state='ready' ORDER BY created_at DESC LIMIT 1").get()!.snapshot_id);
   db.close();
   try { await restoreSandboxSnapshot(sandbox, id); throw new Error('expected-restore-failure'); }
   catch (error) {

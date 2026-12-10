@@ -389,13 +389,13 @@ export function recoverySourceOwners(snapshot: DatabaseSync, current: BoundSourc
 
 export function freezeSourceReads(operationId: string, db: DatabaseSync, current: DatabaseSync, owner: BoundSource, bytes: Buffer): SourceReadCoverage {
   const { sessionId } = owner.binding;
-  const [header, ...rows] = new TextDecoder('utf-8', { fatal: true }).decode(bytes).split('\n');
   const empty = { local: [], restricted: [], projectId: null };
-  const identity = JSON.parse(header!);
-  if (identity.schema !== 'cli-session@1' || !sameBinding(identity.binding, owner.binding)) return empty;
-  const lines = rows.filter(line => line && !/^ +$/u.test(line));
-  let coverage: SourceReadCoverage;
+  let lines: string[], coverage: SourceReadCoverage;
   try {
+    const [header, ...rows] = new TextDecoder('utf-8', { fatal: true }).decode(bytes).split('\n');
+    const identity = JSON.parse(header!);
+    if (identity.schema !== 'cli-session@1' || !sameBinding(identity.binding, owner.binding)) return empty;
+    lines = rows.filter(line => line && !/^ +$/u.test(line));
     coverage = classifyArchive(db, owner, lines);
   } catch (error) {
     // Malformed historical envelopes or report headers supply no read proof; actual database and I/O failures still surface.
