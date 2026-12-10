@@ -1941,14 +1941,15 @@ export class ProbeStore {
     // consumes that recovery decision; any unknown in the successor blocks again.
     const blockers = this.#db.prepare(`SELECT DISTINCT r.run_id,r.owner_kind,r.owner_id,s.owner_kind AS stream_kind,s.owner_id AS stream_owner FROM request_runs r
       JOIN execution_streams s ON s.stream_id=r.stream_id
-      WHERE (s.project_id=? OR (s.owner_kind='session' AND s.owner_id=?)) AND s.principal_id=? AND r.run_id!=? AND r.redacted=0
+      WHERE (s.project_id=? OR (s.owner_kind='session' AND s.owner_id=?) OR (r.owner_kind='session' AND r.owner_id=?))
+      AND s.principal_id=? AND r.run_id!=? AND r.redacted=0
       AND (EXISTS(SELECT 1 FROM request_attempts a WHERE a.run_id=r.run_id AND a.outcome='unknown-sent')
         OR EXISTS(SELECT 1 FROM request_events e WHERE e.run_id=r.run_id AND e.kind='run-recovery-gap')
         OR (EXISTS(SELECT 1 FROM request_events e WHERE e.run_id=r.run_id AND e.kind='agent/event@v1')
           AND (NOT EXISTS(SELECT 1 FROM request_events e WHERE e.run_id=r.run_id AND e.kind='agent/event@v1' AND json_extract(e.payload,'$.event.kind')='terminal')
             OR EXISTS(SELECT 1 FROM request_events e WHERE e.run_id=r.run_id AND e.kind='agent/event@v1' AND json_extract(e.payload,'$.event.result.outcome')='unknown'))))
       AND NOT EXISTS(SELECT 1 FROM request_runs child WHERE child.related_run_id=r.run_id)`)
-      .all(stream.projectId, this.#binding.sessionId, stream.principalId, currentRunId ?? '');
+      .all(stream.projectId, this.#binding.sessionId, this.#binding.sessionId, stream.principalId, currentRunId ?? '');
     check(blockers.every(row => row.owner_kind === row.stream_kind && row.owner_id === row.stream_owner), 'stream-owner-evidence-gap');
     check(blockers.every(row => ownerRecoveryReceipt(this.#db, String(row.owner_kind), String(row.owner_id))
       || row.run_id === relatedRunId || this.#liveCapture(String(row.run_id))
@@ -7683,8 +7684,8 @@ export class ProbeStore {
         }), replaced);
       }
       const wal = this.#resources.store.path + '-wal';
-      if (existsSync(wal)) save({ source: { path: wal, identity: fileIdentity(wal) }, name: 'store.sqlite-wal', role: 'source' });
-      else if (existsSync(join(original.path, 'store.sqlite-wal'))) unlinkSync(join(original.path, 'store.sqlite-wal'));
+      // The live store uses WAL and this writer holds BEGIN IMMEDIATE. Preserve even an empty WAL.
+      save({ source: { path: wal, identity: fileIdentity(wal) }, name: 'store.sqlite-wal', role: 'source' });
       write('restore.sqlite', '');
       const stagePath = join(original.path, 'restore.sqlite');
       const selected = new DatabaseSync(join(preparation.snapshot.directory.path, 'store.sqlite'), { readOnly: true });
@@ -7736,8 +7737,8 @@ export class ProbeStore {
     resetSidecars();
     restoreFile(plan.stage, originalBytes(store));
     const wal = plan.originals.find(file => file.name === 'store.sqlite-wal');
-    check(Boolean(wal) === inventory.some(entry => entry.name === 'store.sqlite-wal'), 'snapshot-recovery-evidence-gap');
-    if (wal) writeSnapshotFile(plan.stage.path + '-wal', originalBytes(wal));
+    check(wal && wal.role === 'source' && wal.source.path === this.#resources.store.path + '-wal', 'snapshot-recovery-evidence-gap');
+    writeSnapshotFile(plan.stage.path + '-wal', originalBytes(wal));
     const current = new DatabaseSync(plan.stage.path, { readOnly: true });
     try {
       const originalVersion = checkStoreSchema(current, probeSchemaDigest, this.#storeId, this.#appId, userInfo().username, true);
@@ -7748,7 +7749,7 @@ export class ProbeStore {
       check(JSON.stringify(prepared.original) === JSON.stringify(plan.original) && JSON.stringify(prepared.snapshot) === JSON.stringify(plan.snapshot)
         && JSON.stringify(prepared.receipt) === JSON.stringify(plan.receipt), 'snapshot-recovery-evidence-gap');
       const originals = new Map(plan.originals.map(file => [file.name, file]));
-      check(originals.size === prepared.files.length + Number(Boolean(wal)) && prepared.files.every(file => {
+      check(originals.size === prepared.files.length + 1 && prepared.files.every(file => {
         const saved = originals.get(file.name);
         return saved && saved.role === file.role && saved.source.path === file.source.path
           && saved.source.identity.dev === file.source.identity.dev && saved.source.identity.ino === file.source.identity.ino;
