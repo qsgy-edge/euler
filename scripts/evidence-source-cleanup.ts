@@ -179,7 +179,8 @@ for (const scenario of fixture.cases) {
   }
   console.log(JSON.stringify(observations.at(-1)));
 }
-const contractConcurrency = Math.max(1, Math.min(4, availableParallelism()));
+// Keep Windows serial to avoid PID reuse against maintenance process.kill(pid, 0) checks.
+const contractConcurrency = process.platform === 'win32' ? 1 : Math.max(1, Math.min(4, availableParallelism()));
 const contractCommand = ['--test', `--test-concurrency=${contractConcurrency}`, 'apps/cli/test/purge-source-boundary.test.ts', 'apps/cli/test/purge-source-late.test.ts', 'apps/cli/test/purge-source-recovery.test.ts'];
 const contractStarted = new Date().toISOString();
 const contracts = spawnSync(process.execPath, contractCommand, { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });

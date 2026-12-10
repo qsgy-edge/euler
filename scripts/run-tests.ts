@@ -19,6 +19,34 @@ const SERIAL_TESTS = new Set([
   'file-crash.test.ts',
   'persistence.test.ts',
 ]);
+// Windows aggressively recycles exited PIDs under multi-worker child churn,
+// which can collide with process.kill(pid, 0) liveness checks in maintenance and reconciliation.
+const WINDOWS_PID_SENSITIVE_TESTS = new Set([
+  'backup-inventory.test.ts',
+  'backup-migration.test.ts',
+  'backup-project-output.test.ts',
+  'historian-boundaries.test.ts',
+  'maintenance.test.ts',
+  'memory-source-lifecycle.test.ts',
+  'process-ownership.test.ts',
+  'project-rule.test.ts',
+  'purge-closure.test.ts',
+  'purge-complete.test.ts',
+  'purge-copies.test.ts',
+  'purge-faults.test.ts',
+  'purge-owner-policy.test.ts',
+  'purge-policy-run-isolation.test.ts',
+  'purge-project.test.ts',
+  'purge-run-isolation.test.ts',
+  'purge-source-boundary.test.ts',
+  'purge-source-late.test.ts',
+  'purge-source-recovery.test.ts',
+  'purge-source.test.ts',
+  'purge.test.ts',
+  'request-recovery.test.ts',
+  'retrieval-delivery.test.ts',
+  'scope-resolution.test.ts',
+]);
 
 function concurrency(): number {
   const value = process.env.EULER_TEST_CONCURRENCY;
@@ -60,14 +88,18 @@ async function main(): Promise<number> {
   const files = readdirSync(testDirectory, { withFileTypes: true })
     .filter(entry => entry.isFile() && entry.name.endsWith('.test.ts'))
     .map(entry => entry.name).sort();
-  const missing = [...SERIAL_TESTS].filter(file => !files.includes(file));
+  const configuredSerial = [...SERIAL_TESTS, ...WINDOWS_PID_SENSITIVE_TESTS];
+  const missing = configuredSerial.filter(file => !files.includes(file));
   if (missing.length > 0) throw new Error(`SERIAL_TESTS files not found: ${missing.join(', ')}`);
 
+  const serialTests = process.platform === 'win32'
+    ? new Set(configuredSerial)
+    : SERIAL_TESTS;
   const phases = workers === 1
     ? [{ label: 'serial', workers, files }]
     : [
-        { label: 'parallel', workers, files: files.filter(file => !SERIAL_TESTS.has(file)) },
-        { label: 'serial', workers: 1, files: files.filter(file => SERIAL_TESTS.has(file)) },
+        { label: 'parallel', workers, files: files.filter(file => !serialTests.has(file)) },
+        { label: 'serial', workers: 1, files: files.filter(file => serialTests.has(file)) },
       ];
   const start = performance.now();
   const summary: string[] = [];

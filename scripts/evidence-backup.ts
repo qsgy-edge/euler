@@ -520,7 +520,8 @@ for (const scenario of fixture.cases) {
     rmSync(sandbox.root, { recursive: true, force: true });
   }
 }
-const contractConcurrency = Math.max(1, Math.min(4, availableParallelism()));
+// Keep Windows serial to avoid PID reuse against maintenance process.kill(pid, 0) checks.
+const contractConcurrency = process.platform === 'win32' ? 1 : Math.max(1, Math.min(4, availableParallelism()));
 const contractTestCommand = ['--test',`--test-concurrency=${contractConcurrency}`,'--test-reporter=tap',
   'apps/cli/test/backup.test.ts','apps/cli/test/backup-inventory.test.ts','apps/cli/test/backup-recovery.test.ts','apps/cli/test/backup-integrity.test.ts','apps/cli/test/backup-content.test.ts','apps/cli/test/backup-operations.test.ts','apps/cli/test/backup-relations.test.ts'];
 const relationEvidence = join(directory,'canonical-relations');
