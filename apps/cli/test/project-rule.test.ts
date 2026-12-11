@@ -28,7 +28,11 @@ async function setup(t: TestContext) {
     rmSync(root, { recursive: true, force: true }); rmSync(sandbox, { recursive: true, force: true });
   });
   const start = (args: string[], env?: NodeJS.ProcessEnv) => {
-    const cli = startCli(args, args.includes('--transport-config') ? 150000 : 15000, undefined, env);
+    const configured = args.includes('--transport-config');
+    const cli = startCli(args, configured ? 150000 : 15000, undefined, configured ? {
+      ...process.env, ...env, T13_PREREQUISITE_FIXTURE: 'accept', T13_PREREQUISITE_TARGETS: 'session',
+      NODE_OPTIONS: `${env?.NODE_OPTIONS ?? process.env.NODE_OPTIONS ?? ''} --import=${new URL('./support/capture-prerequisite-fixture.mjs', import.meta.url).href}`,
+    } : env);
     children.push(cli);
     return cli;
   };

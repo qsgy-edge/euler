@@ -79,7 +79,7 @@ The actual carrier/reference inventory for those owners is:
 
 ## Validation and evidence boundaries
 
-`npm test` runs files serially. Transport preflight launches a separate Node test runner with at most four file workers and removes inherited Node test-runner context before launch. Each prerequisite fixture owns separate disposable resources, allowing independent durable I/O to overlap. Existing per-test deadlines retain their budgets.
+`npm test` runs a parallel file group (up to four workers by default) followed by a serial group for nested preflight, shared-path, and Windows PID-liveness tests; `EULER_TEST_CONCURRENCY=1` runs the selected files serially. Explicit file selections retain those safeguards unless `--test-concurrency` is passed directly to Node. Watch mode, file-backed reports/state, and sharding use a single Node process by default. With no explicit files, Windows CI uses `EULER_TEST_GROUP=primary` for all other files and `EULER_TEST_GROUP=windows-pid` for the serial PID-liveness group. Transport preflight launches a separate Node test runner with at most four file workers and removes inherited Node test-runner context before launch. Each prerequisite fixture owns separate disposable resources, allowing independent durable I/O to overlap. Existing per-test deadlines retain their budgets.
 
 `capture-cooperative.test.ts` runs the complete prerequisite command before its real HTTP capture and verification loop. `capture-background.test.ts` uses a test-only preload to control that subprocess's accept/reject outcome while exercising the real CLI, HTTP, persistence and foreground controls. Its prerequisite observation records the actual fixture command. A rejected prerequisite must persist its blocker and send zero HTTP requests.
 
