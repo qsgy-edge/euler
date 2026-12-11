@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { openProbe } from '../apps/cli/src/probe.ts';
 import { rebuildShadow } from '../apps/cli/src/shadow-rebuild.ts';
 import { createShadowSources, freezeShadowSources } from '../apps/cli/src/shadow-source.ts';
-import { createShadowLayout, prepareShadow, reopenShadow, type ShadowLayout } from '../apps/cli/src/shadow-stage.ts';
+import { createShadowLayout, inspectShadowLayout, prepareShadow, reopenShadow, type ShadowLayout } from '../apps/cli/src/shadow-stage.ts';
 
 const killPoints = ['job', 'snapshot', 'source-ack', 'candidate', 'verification', 'activation', 'projection', 'assembly', 'started', 'report'] as const;
 type KillPoint = typeof killPoints[number];
@@ -243,7 +243,11 @@ async function runControl(point: Control) {
         const damagedHash = hash(readFileSync(path));
         rejection = await denied(() => rebuildShadow(layout, snapshot));
         details.corruptHash = damagedHash; details.reopenedHash = hash(readFileSync(path));
+        inspectShadowLayout(layout);
+        details.protectedIntact = true;
+        details.sourceIntact = freezeShadowSources(layout.source).snapshotDigest === snapshot.snapshotDigest;
         assertions.refusedCorruptStore = rejection !== null && details.corruptHash === details.reopenedHash;
+        assertions.sourceAndProtectedSurvived = details.protectedIntact === true && details.sourceIntact === true;
         const replacement = createShadowLayout();
         try {
           const { sandbox: next, snapshot: nextSnapshot } = fresh(replacement);
@@ -277,11 +281,14 @@ async function runControl(point: Control) {
   return { point, pass: error === null && Object.values(assertions).every(Boolean), exit: null, before, after, details, rejection, assertions, error };
 }
 
-/** Recompute the checkpoint, durable transition and no-resend gates from the captured observations. */
+/** Recompute the checkpoint, durable transition, control and no-resend gates from the captured observations. */
 export function verifyFaultReceipts(result: Awaited<ReturnType<typeof runShadowFaults>>) {
   const {cases} = result;
   const names = [...killPoints,...controlNames];
   if (!result.pass || !equal(cases.map(c=>c.point),names)) throw new Error('shadow-fault-inventory');
+  const rerun = cases.find(c => !('disposition' in c) && c.point === 'normal-rerun');
+  if (!rerun || 'disposition' in rerun || !rerun.after || !rerun.before) throw new Error('shadow-control-receipt');
+  const baseline = rerun.after;
   for (const c of cases) {
     if (!c.pass || c.error || !Object.keys(c.assertions).length || !Object.values(c.assertions).every(v=>v === true)) throw new Error('shadow-fault-case');
     if ('disposition' in c) {
@@ -289,12 +296,66 @@ export function verifyFaultReceipts(result: Awaited<ReturnType<typeof runShadowF
       if (!before || !after || !boundary(point,before) || !exit || exit.signal !== 'SIGKILL' || exit.checkpoint !== point || exit.timedOut
         || !unique(jobKeys(after)) || !unique(eventKeys(after)) || !before.jobs.every(j=>after.jobs.some(k=>equal(k,j)))
         || !before.canonical.every(e=>after.canonical.some(f=>equal(e,f)))) throw new Error('shadow-kill-receipt');
-      if (point === 'started' && (c.disposition !== 'safe-stop' || before.receiver !== after.receiver || !equal(before.attempts,after.attempts)
-        || !equal(canonicalState(before),canonicalState(after)))) throw new Error('shadow-unknown-resent');
-      if (c.disposition === 'complete' && (!c.snapshotReceipt || !equal([...c.snapshotReceipt.eventIds].sort(),after.jobs.map(j=>j.source_event_id).sort())
-        || after.work.length !== after.jobs.length || after.work.some(w=>w.stage !== 'complete'))) throw new Error('shadow-recovery-incomplete');
-    } else if (!c.before || (c.point === 'normal-rerun' && (!c.after || !equal(canonicalState(c.before),canonicalState(c.after))))
-        || (c.point !== 'normal-rerun' && !c.rejection)) throw new Error('shadow-control-receipt');
+      if (point === 'started') {
+        if (c.disposition !== 'safe-stop' || !before.attempts.some(a => a.outcome === 'unknown-sent')
+          || before.receiver !== after.receiver || !equal(before.attempts,after.attempts)
+          || !equal(canonicalState(before),canonicalState(after))) throw new Error('shadow-unknown-resent');
+      } else if (point === 'assembly' && c.disposition === 'safe-stop') {
+        if (!after.work.some(w => w.stage === 'blocked' && w.reason === 'capture-deadline')
+          || !equal(before.assemblies,after.assemblies) || !equal(before.attempts,after.attempts)
+          || before.receiver !== after.receiver || !equal(canonicalState(before),canonicalState(after))) throw new Error('shadow-kill-receipt');
+      } else {
+        if (c.disposition !== 'complete' || !c.snapshotReceipt
+          || !equal([...c.snapshotReceipt.eventIds].sort(),after.jobs.map(j=>j.source_event_id).sort())
+          || after.work.length !== after.jobs.length || after.work.some(w=>w.stage !== 'complete')
+          || !after.heads.some(h => h.lifecycle === 'active' && h.verification === 'verified')
+          || !equal(jobKeys(baseline).sort(), jobKeys(after).sort())
+          || !equal(eventKeys(baseline).sort(), eventKeys(after).sort())) throw new Error('shadow-recovery-incomplete');
+      }
+      continue;
+    }
+    if (!c.before) throw new Error('shadow-control-receipt');
+    switch (c.point) {
+      case 'normal-rerun':
+        if (!c.after || c.after.canonical.length === 0 || !equal(canonicalState(c.before),canonicalState(c.after))
+          || !equal(c.before.assemblies,c.after.assemblies) || !equal(c.before.attempts,c.after.attempts)
+          || c.before.receiver !== c.after.receiver) throw new Error('shadow-control-receipt');
+        break;
+      case 'verifier-truncated': {
+        const pages = Array.isArray(c.details.pages) ? c.details.pages as { rawEvents?: number; returned?: number; truncated?: boolean }[] : [];
+        if (c.rejection !== 'source-coverage-gap' || !c.after
+          || !pages.some(p => p.rawEvents === 17 && p.returned === 16 && p.truncated === true)
+          || c.after.verifications.some(v => v.result === 'pass')
+          || c.after.heads.some(h => h.lifecycle === 'active' || h.verification === 'verified')
+          || c.after.documents.some(d => d.lifecycle === 'active')) throw new Error('shadow-control-receipt');
+        break;
+      }
+      case 'bad-snapshot':
+        if (c.rejection !== 'shadow-preparation-mismatch' || c.details.contentRejection !== 'shadow-frozen-source-mismatch'
+          || !c.after || !equal(c.before, c.after)) throw new Error('shadow-control-receipt');
+        break;
+      case 'bad-scope':
+        if (c.rejection !== 'shadow-source-binding' || !c.after || !equal(c.before, c.after)) throw new Error('shadow-control-receipt');
+        break;
+      case 'same-key-different-content':
+        if (c.rejection !== 'shadow-envelope-conflict' || c.details.archiveRejection !== 'identity-conflict'
+          || !c.after || !equal(c.before, c.after)) throw new Error('shadow-control-receipt');
+        break;
+      case 'corrupt-preparation':
+        if (!c.rejection || !c.after || typeof c.details.corruptHash !== 'string' || c.details.corruptHash !== c.details.reopenedHash
+          || c.details.sourceIntact !== true || c.details.protectedIntact !== true
+          || !c.details.previousStore || !c.details.newStore || c.details.newStore === c.details.previousStore
+          || !equal(jobKeys(c.before).sort(), jobKeys(c.after).sort())
+          || !equal(eventKeys(c.before).sort(), eventKeys(c.after).sort())
+          || !c.after.heads.some(h => h.lifecycle === 'active' && h.verification === 'verified')) throw new Error('shadow-control-receipt');
+        break;
+      case 'same-file-alias':
+        if (!c.rejection || typeof c.details.beforeHash !== 'string' || c.details.beforeHash !== c.details.afterHash) throw new Error('shadow-control-receipt');
+        break;
+      case 'unauthorized-location':
+        if (c.rejection !== 'shadow-unauthorized-location') throw new Error('shadow-control-receipt');
+        break;
+    }
   }
 }
 

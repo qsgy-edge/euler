@@ -1,13 +1,16 @@
 import koffi from 'koffi';
-import { openSync,closeSync,fstatSync,lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { constants as fsConstants, openSync, closeSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
 import { lockPreparationFile, pinSqliteName } from './windows-files.ts';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { check, fileIdentity, sameFile, sha256 } from '@euler/core';
 import type { FileIdentity } from '@euler/core';
 import { fixture, fixtureDigest, initializePreparation, OWNER_INFO_FILE, syncFile } from './sandbox.ts';
 import type { Sandbox } from './sandbox.ts';
+
+const LOCK_SH = 1, LOCK_EX = 2, LOCK_NB = 4;
 
 const names = { stage: 'staging', source: 'source', evidence: 'evidence', live: 'live', mc: 'mc' } as const;
 export interface ShadowLayout {
@@ -27,6 +30,9 @@ function chain(path: string): string[] {
   return parent === path ? [path] : [...chain(parent), path];
 }
 const sourceRoots = new Map<string,WeakRef<ShadowLayout>>();
+const sourceRootRegistry = new FinalizationRegistry<string>(path => {
+  if (sourceRoots.get(path)?.deref() === undefined) sourceRoots.delete(path);
+});
 export function withShadowSourceRoot<T>(path:string,action:()=>T): T {
   const layout = sourceRoots.get(path)?.deref();
   check(layout && path === layout.source,'shadow-unauthorized-source-root');
@@ -57,6 +63,7 @@ function initializeLayout(base: string): ShadowLayout {
   });
   const layout = { root, ...children, anchors, protected: protectedFiles };
   sourceRoots.set(layout.source,new WeakRef(layout));
+  sourceRootRegistry.register(layout, layout.source);
   return layout;
 }
 export function inspectShadowLayout(layout: ShadowLayout) {
@@ -90,6 +97,10 @@ export function shadowAppId(snapshotDigest: string, mappingPolicyDigest: string)
   return `euler-t25-${sha256(JSON.stringify([snapshotDigest,mappingPolicyDigest]))}`;
 }
 const issued = new WeakMap<Sandbox,ShadowLayout>();
+function checkPrivateRoot(layout: ShadowLayout) {
+  const stat = lstatSync(layout.root);
+  check(stat.uid === process.getuid?.() && (stat.mode & 0o077) === 0, 'shadow-private-root-required');
+}
 export function withShadowPaths<T>(layout:ShadowLayout,sandbox:Sandbox|undefined,action:()=>T) {
   const release:(()=>void)[] = [];
   try {
@@ -104,8 +115,7 @@ export function withShadowPaths<T>(layout:ShadowLayout,sandbox:Sandbox|undefined
         }
       }
     } else {
-      const stat = lstatSync(layout.root);
-      check(stat.uid === process.getuid?.() && (stat.mode & 0o077) === 0, 'shadow-private-root-required');
+      checkPrivateRoot(layout);
     }
     if (sandbox) verifyStage(layout,sandbox); else inspectShadowLayout(layout);
     return action();
@@ -132,12 +142,15 @@ function lock(layout:ShadowLayout,exclusive:boolean) {
   const path = join(layout.root,'preparation.json'), identity = inspect(path,false);
   if (process.platform === 'win32') return lockPreparationFile({path,identity},exclusive);
   check(process.platform === 'linux' || process.platform === 'darwin','shadow-lock-unsupported');
+  checkPrivateRoot(layout);
   flock ??= koffi.load(process.platform === 'darwin' ? '/usr/lib/libSystem.B.dylib' : 'libc.so.6').func('int flock(int fd, int op)');
-  const fd = openSync(path,'r');
+  const fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
   try {
     const stat = fstatSync(fd,{bigint:true});
-    check(String(stat.ino) === identity.ino && String(stat.dev) === identity.dev && flock!(fd,(exclusive?2:1)|4) === 0,'shadow-preparation-busy');
-    return () => closeSync(fd);
+    check(stat.isFile() && stat.nlink === 1n && String(stat.ino) === identity.ino && String(stat.dev) === identity.dev,'shadow-pin-identity');
+    check(flock!(fd,(exclusive?LOCK_EX:LOCK_SH)|LOCK_NB) === 0,'shadow-preparation-busy');
+    let closed = false;
+    return () => { if (closed) return; closed = true; closeSync(fd); };
   } catch(error) { closeSync(fd); throw error; }
 }
 export function acquirePreparationWriter(sandbox: Sandbox) {
@@ -147,6 +160,23 @@ export function acquirePreparationWriter(sandbox: Sandbox) {
 export function withQuiescentShadow<T>(layout:ShadowLayout,inspectClosed:()=>T): T {
   const release = lock(layout,true);
   try { return inspectClosed(); } finally { release(); }
+}
+/** Open store.sqlite3 with ?immutable=1 only while holding the exclusive quiescent lock and verifying no uncheckpointed sidecars remain. */
+export function openQuiescentDatabase<T>(target: ShadowLayout | Sandbox, action: (db: DatabaseSync) => T, alreadyLocked = false): T {
+  const layout = 'stage' in target ? target : issued.get(target);
+  check(layout, 'shadow-preparation-required');
+  const run = () => {
+    inspectShadowLayout(layout);
+    if (!('stage' in target)) check(checkedPreparation(target), 'shadow-preparation-required');
+    const path = join(layout.stage, 'store.sqlite3');
+    inspect(path, false);
+    check(!lstatSync(path + '-journal', { throwIfNoEntry: false }), 'shadow-uncheckpointed');
+    const wal = lstatSync(path + '-wal', { throwIfNoEntry: false });
+    check(!wal || (wal.isFile() && wal.size === 0 && wal.nlink === 1), 'shadow-uncheckpointed');
+    const db = new DatabaseSync(pathToFileURL(path).href + '?immutable=1', { readOnly: true });
+    try { return action(db); } finally { db.close(); }
+  };
+  return alreadyLocked ? run() : withQuiescentShadow(layout, run);
 }
 const checks = new WeakMap<Sandbox, () => Sandbox>();
 export function checkedPreparation(sandbox: Sandbox) { return checks.get(sandbox)?.(); }

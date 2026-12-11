@@ -55,6 +55,11 @@
     },
     {
       "session": "primary",
+      "id": "bad-hash",
+      "text": "Synthetic negative sample: bad-hash."
+    },
+    {
+      "session": "primary",
       "id": "no-owner",
       "text": "Synthetic negative sample: no-owner."
     },
@@ -133,6 +138,14 @@
       "scope": "project",
       "project": "release-checklist",
       "omitHash": true
+    },
+    {
+      "session": "primary",
+      "id": "bad-hash",
+      "authority": "synthetic-project-owner",
+      "scope": "project",
+      "project": "release-checklist",
+      "corruptHash": true
     },
     {
       "session": "primary",

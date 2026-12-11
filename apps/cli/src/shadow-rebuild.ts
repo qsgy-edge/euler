@@ -1,6 +1,5 @@
 import { check, DEFAULT_BUDGET, sha256 } from '@euler/core';
-import type { CaptureJob, ModelReply, NeutralRequest, SourceAck, SourceExcerpt } from '@euler/core';
-import type { CaptureSourcePage } from '../../../packages/core/src/store/probe-store.ts';
+import type { CaptureJob, CaptureSourcePage, ModelReply, NeutralRequest, SourceAck, SourceExcerpt } from '@euler/core';
 import { drainCaptures } from './capture.ts';
 import { openProbe } from './probe.ts';
 import { reopenShadow } from './shadow-stage.ts';

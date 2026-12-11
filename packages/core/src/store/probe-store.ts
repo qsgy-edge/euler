@@ -162,6 +162,20 @@ export interface CaptureJob {
 }
 export interface CaptureLease { jobId: string; activity: Activity; token: string; generation: number; expiresAt: number }
 export interface ProposedMemory { type: MemoryType; content: string; appliesTo?: string[]; validFrom?: string; validUntil?: string }
+export interface RebuildCaptureEnvelope {
+  snapshotDigest: string;
+  mappingPolicyDigest: string;
+  originalSourceIdentity: string;
+  eventId: string;
+  rawHash: string;
+  contentHash: string;
+  ownerId: string;
+  projectId: string;
+  origin: string;
+  locator: string;
+  mappingReason: string;
+}
+
 export interface CaptureSourcePage {
   status: 'ready' | 'dirty' | 'unavailable'; results: { ref: SourceAck; preview: string; offset: number; end: number; unitId?: string }[];
   truncated: boolean; nextCursor: string | null; coverage: { rawEvents: number; published: SourceSearchPage['coverage'] };
@@ -3116,8 +3130,7 @@ export class ProbeStore {
   }
 
   /** Preparation-only import. schema_meta.app_id commits this disposable database to one snapshot and mapping policy. */
-  queueRebuildCapture(activity: Activity, envelope: { snapshotDigest: string; mappingPolicyDigest: string; originalSourceIdentity: string;
-    eventId: string; rawHash: string; contentHash: string; ownerId: string; projectId: string; origin: string; locator: string; mappingReason: string }, source: SourceAck, range: SourceAck[] = [source]): CaptureJob {
+  queueRebuildCapture(activity: Activity, envelope: RebuildCaptureEnvelope, source: SourceAck, range: SourceAck[] = [source]): CaptureJob {
     return this.withActivity(activity, () => {
       const { snapshotDigest, mappingPolicyDigest, originalSourceIdentity, eventId, rawHash, contentHash, ownerId, projectId, origin, locator, mappingReason } = envelope;
       check([snapshotDigest,mappingPolicyDigest,rawHash,contentHash].every(h => /^[a-f0-9]{64}$/.test(h))

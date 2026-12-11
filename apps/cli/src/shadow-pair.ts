@@ -1,13 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
-import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { dirname, join, isAbsolute, relative, resolve, sep } from 'node:path';
 import { AgentRun, DEFAULT_BUDGET, GuidanceSession, check, fileIdentity, sameFile, sha256, sourceEventId } from '@euler/core';
 import type { AgentEvent, Binding, MemoryRecord, ModelReply, ModelRequest, NeutralRequest, SourceAck, SourceExcerpt } from '@euler/core';
 import { openProbe } from './probe.ts';
-import { checkedPreparation, shadowAppId } from './shadow-stage.ts';
+import { checkedPreparation, openQuiescentDatabase, shadowAppId } from './shadow-stage.ts';
 import { bindingOf, createSandboxSession, refreshSandbox, resourcesOf, type Sandbox } from './sandbox.ts';
 
 function evidenceRoot(sandbox: Sandbox, path: string) {
@@ -35,8 +34,7 @@ function rebuildCheckpoint(db: DatabaseSync, sandbox: Sandbox, digest: string, g
 }
 
 function preparedDecision(sandbox: Sandbox, digest: string): MemoryRecord {
-  const db = openEvidenceDb(sandbox, true);
-  try {
+  return openQuiescentDatabase(sandbox, db => {
     const rows = db.prepare(`SELECT snapshot,snapshot_hash FROM memory_heads WHERE scope_kind='project' AND scope_id=? AND scope_resolved=1
       AND lifecycle='active' AND verification='verified' AND json_extract(snapshot,'$.type')='decision'
       AND instr(json_extract(snapshot,'$.content'),'Juniper')>0 LIMIT 2`).all(sandbox.fixture.projectId!);
@@ -45,7 +43,7 @@ function preparedDecision(sandbox: Sandbox, digest: string): MemoryRecord {
     const record = { ...JSON.parse(String(row.snapshot)), hash: row.snapshot_hash } as MemoryRecord;
     rebuildCheckpoint(db, sandbox, digest, record);
     return record;
-  } finally { db.close(); }
+  });
 }
 
 const rule = 'Use one line per synthetic checklist result.\n';
@@ -99,14 +97,8 @@ function privateFile(root: string, locator: string) {
 }
 const refFor = (root: string, locator: string) => ({ locator, sha256: sha256(privateFile(root, locator)) });
 const newFile = (path: string, text: string) => writeFileSync(path, text, { flag: 'wx', mode: 0o600 });
-function openEvidenceDb(sandbox: Sandbox, checkpointed: boolean) {
-  const path = resourcesOf(refreshSandbox(sandbox)).store.path;
-  if (!checkpointed) return new DatabaseSync(path, { readOnly: true }); // The writer still owns a live WAL.
-  for (const suffix of ['-wal','-journal']) {
-    const stat = lstatSync(path + suffix, { throwIfNoEntry: false });
-    check(!stat || (stat.isFile() && stat.size === 0 && stat.nlink === 1), 'shadow-uncheckpointed');
-  }
-  return new DatabaseSync(pathToFileURL(path).href + '?immutable=1', { readOnly: true });
+function openLiveEvidenceDb(sandbox: Sandbox) {
+  return new DatabaseSync(resourcesOf(refreshSandbox(sandbox)).store.path, { readOnly: true });
 }
 function readLedger(db: DatabaseSync, runId: string) {
   return {
@@ -160,7 +152,7 @@ function runArm(sandbox: Sandbox, root: string, snapshotDigest: string, scenario
       }
       if (scenario === 'cancel' && reply.calls.length) run.cancel();
     }
-    const db = openEvidenceDb(sandbox, false);
+    const db = openLiveEvidenceDb(sandbox);
     try {
       const facts = { synthetic: true, snapshotDigest, scenario, arm, binding, gold, runId: run.runId, frozen, ledger: readLedger(db, run.runId) };
       newFile(join(root, raw), JSON.stringify(facts) + '\n');
@@ -289,7 +281,8 @@ function observeArm(db: DatabaseSync, sandbox: Sandbox, root: string, digest: st
     selected.push({ assemblyId: packet.assemblyId, attemptId: rec?.attemptId ?? null, payloadHash: packet.payloadHash, recordIds,
       legacyTextHash: body.syntheticLegacySelection?.text ? sha256(body.syntheticLegacySelection.text) : null });
     if (i === 0) {
-      firstAutomatic = [gold.content, gold.recordId, gold.headEventId].some(value => packet.payload.includes(value));
+      firstAutomatic = Boolean(body.syntheticLegacySelection?.text)
+        || [gold.content, gold.recordId, gold.headEventId].some(value => packet.payload.includes(value));
       if (arm === 'treatment' && (firstAutomatic || body.syntheticLegacySelection || recordIds.length)) hardGates.add('first-automatic-memory');
       if (arm === 'control') check(body.syntheticLegacySelection?.text === legacyText(scenario, gold), 'shadow-control-selection');
     }
@@ -370,10 +363,10 @@ export function runShadowPairs(sandbox: Sandbox, evidenceDir: string, snapshotDi
 
 /** Read only the fixed scenario/arm locators, never a path supplied by a report. */
 export function verifyShadowPairs(sandbox: Sandbox, evidenceDir: string, pairsResult: unknown, snapshotDigest: string): void {
-  const root = evidenceRoot(sandbox, evidenceDir), db = openEvidenceDb(sandbox, true);
-  try {
+  const root = evidenceRoot(sandbox, evidenceDir);
+  openQuiescentDatabase(sandbox, db => {
     const pairs = scenarioNames.map(scenario => compare(snapshotDigest, sandbox.fixture.projectId!, scenario,
       observeArm(db, sandbox, root, snapshotDigest, scenario, 'control'), observeArm(db, sandbox, root, snapshotDigest, scenario, 'treatment')));
     check(isDeepStrictEqual({ pairs }, pairsResult), 'shadow-pairs-report-mismatch');
-  } finally { db.close(); }
+  });
 }

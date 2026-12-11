@@ -4,6 +4,7 @@ import { sha256 } from '@euler/core';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createSandbox } from '../src/sandbox.ts';
+import { openProbe } from '../src/probe.ts';
 import { runShadowPairs, verifyShadowPairs } from '../src/shadow-pair.ts';
 import { createShadowLayout, prepareShadow } from '../src/shadow-stage.ts';
 import { createShadowSources, freezeShadowSources } from '../src/shadow-source.ts';
@@ -58,6 +59,10 @@ test('same-input synthetic pairs separate retrieval, freezing and receiving, inc
   assert.equal(pair('tight').treatment.assemblyStage, 'stopped-before-freeze');
   assert.equal(pair('first').treatment.status, 'not-invoked');
   assert.equal(pair('first').treatment.delivery, 'not-frozen');
+  assert.equal(pair('first').treatment.firstAutomatic, false);
+  assert.equal(pair('first').control.firstAutomatic, true);
+  assert.equal(pair('legacy').control.firstAutomatic, true);
+  assert.equal(pair('improve').control.firstAutomatic, false);
   assert.deepEqual(pair('first').treatment.selected[0]!.recordIds, []);
   assert.equal(pair('first').control.selected[0]!.legacyTextHash, sha256(pair('history').treatment.answer!));
   assert.ok(pair('expand').treatment.selected.some(s => s.recordIds.includes(pair('expand').treatment.goldRecordId)));
@@ -82,6 +87,9 @@ test('same-input synthetic pairs separate retrieval, freezing and receiving, inc
   assert.equal(ambiguous.classification, 'equivalent');
   assert.equal(ambiguous.treatment.retrieval, 'not-invoked');
   assert.doesNotMatch(ambiguous.treatment.answer!, /Juniper/);
+  const liveWriter = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+  try { assert.throws(() => verifyShadowPairs(sandbox, dir, result, snapshot), /shadow-preparation-busy/); }
+  finally { liveWriter.close(); }
   const dbHash = sha256(readFileSync(join(sandbox.root, 'store.sqlite3')));
   verifyShadowPairs(sandbox, dir, JSON.parse(JSON.stringify(result)), snapshot);
   assert.equal(sha256(readFileSync(join(sandbox.root, 'store.sqlite3'))), dbHash);

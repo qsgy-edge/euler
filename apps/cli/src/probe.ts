@@ -102,13 +102,13 @@ function openRegisteredProbe(sandbox:Sandbox,budget:ProbeBudget,registration:Exe
       store = preparationOpen(sandbox,() => new ProbeStore({ ...resourcesOf(sandbox), source }, sandbox.storeId, binding, false, readSource, sandbox.appId, queryRequest));
     } catch (error) { try { store.close(); } catch {} throw error; }
   }
-  binding = store.currentBinding(binding.sessionId);
   function archiveFor(sourceBinding: Binding, gate: <T>(action: () => T) => T, journal?: ArchiveJournal): CliArchive {
     const source = store.sessionSource(sourceBinding);
     return new CliArchive({ ...sandbox, sourceName: basename(source.path), archiveIdentity: source.identity,
       fixture: { ...sandbox.fixture, ...sourceBinding } }, gate, journal);
   }
   try {
+    binding = store.currentBinding(binding.sessionId);
     if (typeof registration === 'string') activity = store.claimChild(registration);
     else if (registration && 'newOwner' in registration) activity = store.registerNewOwner(registration.newOwner);
     else activity = store.register(registration);

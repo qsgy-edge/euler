@@ -35,7 +35,8 @@ function registeredFixture(scenario: Scenario) {
   const manifest = registrations.map(m => {
     const range = ranges.get(`${m.session}:${m.id}`);
     return { selector: m.selector ?? seed.selector, session: m.session, id: m.id, start: range?.start ?? null,
-      length: range?.length ?? null, raw_hash: m.omitHash ? null : range?.hash ?? null,
+      length: range?.length ?? null,
+      raw_hash: m.omitHash ? null : m.corruptHash && range ? digest(`mismatch:${range.hash}`) : range?.hash ?? null,
       authority: m.authority, scope: m.scope, project: m.project };
   });
   const fixtureDigest = digest(JSON.stringify({ schema: seed.schema, installId: seed.installId, scenario, messages, manifest, legacy: seed.legacy, mappingPolicyDigest }));

@@ -9,7 +9,7 @@ import { createShadowLayout, prepareShadow, writeShadowEvidence } from '../src/s
 import { createShadowSources,freezeShadowSources } from '../src/shadow-source.ts';
 import { rebuildShadow } from '../src/shadow-rebuild.ts';
 import { sha256 } from '@euler/core';
-import { consumePreparation, sealPreparation, verifyPreparation } from '../../../scripts/shadow-receipt.ts';
+import { consumePreparation, sealPreparation, tableInventory, verifyPreparation } from '../../../scripts/shadow-receipt.ts';
 
 test('T26 reads the same closed DB and exact archive carriers; relabelled or stale receipts do not grant eligibility', async () => {
   const layout = createShadowLayout();
@@ -17,8 +17,10 @@ test('T26 reads the same closed DB and exact archive carriers; relabelled or sta
     createShadowSources(layout.source); const source = freezeShadowSources(layout.source);
     const sandbox = prepareShadow(layout,source.snapshotDigest,source.mappingPolicyDigest); await rebuildShadow(layout,source);
     const probe = openProbe(sandbox);
-    try { assert.throws(() => sealPreparation(layout,source), /shadow-preparation-busy/); }
-    finally { probe.close(); }
+    try {
+      assert.throws(() => sealPreparation(layout,source), /shadow-preparation-busy/);
+      assert.throws(() => tableInventory(layout,source), /shadow-preparation-busy/);
+    } finally { probe.close(); }
     const receipt = sealPreparation(layout,source);
     verifyPreparation(layout,receipt);
     writeShadowEvidence(layout,'snapshot.json',source);
@@ -49,7 +51,10 @@ test('seal and T26 consume read only selected original byte intervals and bind t
   writeShadowEvidence(layout,'snapshot.json',source);
   const original = join(layout.source,'primary/session.jsonl');
   const bytes = readFileSync(original);
-  const selected = source.entries.map(e => join(layout.source,e.locator));
+  const selected = [
+    ...source.entries.map(e => join(layout.source, e.locator)),
+    ...source.rejected.filter(r => r.observedHash && r.locator).map(r => join(layout.source, r.locator!)),
+  ];
   const fds = new Map<number,string>(), reads: string[] = [];
   let consuming = false;
   const {openSync:open, readSync:read, readFileSync:readFile} = fs;
@@ -77,7 +82,8 @@ test('seal and T26 consume read only selected original byte intervals and bind t
     appendFileSync(original,'unselected tail');
     reads.length = 0; consuming = true;
     consume();
-    assert.deepEqual(reads,selected);
+    assert.deepEqual(new Set(reads), new Set(selected));
+    assert.equal(reads.length, selected.length);
     writeFileSync(original,bytes.toString().replace('Juniper','Spruces'));
     assert.throws(consume,/shadow-original-range-mismatch/);
     renameSync(original,original+'.held');

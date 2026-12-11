@@ -1,37 +1,31 @@
 import { basename, join } from 'node:path';
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
-import { pathToFileURL } from 'node:url';
-import { DatabaseSync } from 'node:sqlite';
+import { readFileSync, readdirSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { check, fileIdentity, probeSchemaDigest, sameFile, sha256 } from '@euler/core';
 import type { SourceAck } from '@euler/core';
-import { inspectShadowLayout,reopenShadow,withQuiescentShadow } from '../apps/cli/src/shadow-stage.ts';
+import { inspectShadowLayout, openQuiescentDatabase, reopenShadow, withQuiescentShadow } from '../apps/cli/src/shadow-stage.ts';
 import type { ShadowLayout } from '../apps/cli/src/shadow-stage.ts';
 import { freezeShadowSources, inspectShadowOriginals } from '../apps/cli/src/shadow-source.ts';
 import { fixture } from '../apps/cli/src/sandbox.ts';
 
 type Snapshot = ReturnType<typeof freezeShadowSources>;
 const same = (a: unknown,b: unknown) => JSON.stringify(a) === JSON.stringify(b);
-function openClosedDatabase(layout: ShadowLayout) {
-  const path = join(layout.stage,'store.sqlite3');
-  check(!existsSync(path+'-journal') && (!existsSync(path+'-wal') || statSync(path+'-wal').size === 0), 'shadow-store-not-quiescent');
-  return new DatabaseSync(pathToFileURL(path).href+'?immutable=1',{readOnly:true});
-}
 function artifact(path: string) {
   const identity = fileIdentity(path); const bytes = readFileSync(path); sameFile(path,identity);
   return { locator:basename(path),identity,sha256:sha256(bytes),byteLength:bytes.length };
 }
 export function tableInventory(layout: ShadowLayout,snapshot: Snapshot) {
-  reopenShadow(layout,snapshot.snapshotDigest,snapshot.mappingPolicyDigest);
-  const db = openClosedDatabase(layout);
-  try {
-    return Object.fromEntries(db.prepare("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name").all().map(({name}) => {
-      check(typeof name === 'string' && /^[a-z_]+$/.test(name), 'shadow-table-identity');
-      // Include FTS backing tables and SQLite's sequence, not merely logical record counts.
-      const rows = db.prepare(`SELECT * FROM "${name}"`).all().map(row=>JSON.stringify(row)).sort();
-      return [name,{rows:rows.length,hash:sha256(JSON.stringify(rows))}];
-    })) as Record<string,{rows:number;hash:string}>;
-  } finally { db.close(); }
+  return withQuiescentShadow(layout, () => {
+    reopenShadow(layout,snapshot.snapshotDigest,snapshot.mappingPolicyDigest);
+    return openQuiescentDatabase(layout, db => {
+      return Object.fromEntries(db.prepare("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name").all().map(({name}) => {
+        check(typeof name === 'string' && /^[a-z_]+$/.test(name), 'shadow-table-identity');
+        // Include FTS backing tables and SQLite's sequence, not merely logical record counts.
+        const rows = db.prepare(`SELECT * FROM "${name}"`).all().map(row=>JSON.stringify(row)).sort();
+        return [name,{rows:rows.length,hash:sha256(JSON.stringify(rows))}];
+      })) as Record<string,{rows:number;hash:string}>;
+    }, true);
+  });
 }
 export function sealPreparation(layout: ShadowLayout,snapshot: Snapshot) {
   inspectShadowLayout(layout);
@@ -45,8 +39,7 @@ function inspectPreparation(layout: ShadowLayout,fresh: Snapshot,originals?: Sea
 }
 function inspectQuiescentPreparation(layout: ShadowLayout,fresh: Snapshot,originals?: SealedOriginals) {
   const sandbox = reopenShadow(layout,fresh.snapshotDigest,fresh.mappingPolicyDigest);
-  const db = openClosedDatabase(layout);
-  try {
+  return openQuiescentDatabase(layout, db => {
     const schema = db.prepare('SELECT store_id,schema_version,ddl_hash,app_id FROM schema_meta').get();
     check(schema?.store_id === sandbox.storeId && schema.schema_version === db.prepare('PRAGMA user_version').get()?.user_version
       && schema.ddl_hash === probeSchemaDigest && schema.app_id === sandbox.appId, 'shadow-schema-identity');
@@ -104,7 +97,7 @@ function inspectQuiescentPreparation(layout: ShadowLayout,fresh: Snapshot,origin
       originals:inspectShadowOriginals(layout.source,fresh,originals),
       catalog:artifact(join(layout.source,'catalog.sqlite')),
       jobs,eligible,rejected:fresh.rejected,protected:layout.protected,requiresReextraction:false,liveHook:false};
-  } finally { db.close(); }
+  }, true);
 }
 export function verifyPreparation(layout: ShadowLayout, receipt: unknown) {
   const current = sealPreparation(layout,freezeShadowSources(layout.source));

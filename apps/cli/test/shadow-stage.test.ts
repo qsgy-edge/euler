@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { restrictShadowWrites } from '../../../packages/core/src/store/shadow-writes.ts';
 import { initializePreparation } from '../src/sandbox.ts';
 import { openProbe } from '../src/probe.ts';
-import { createShadowLayout, prepareShadow, reopenShadow } from '../src/shadow-stage.ts';
+import { createShadowLayout, openQuiescentDatabase, prepareShadow, reopenShadow } from '../src/shadow-stage.ts';
 
 const snapshot = '1'.repeat(64), policy = '2'.repeat(64);
 test('an untrusted artifact parent is rejected before any directory creation', t => {
@@ -48,6 +48,10 @@ test('reopen rejects a replaced parent, junction, sidecar alias, and evidence-ro
   const layout = createShadowLayout();
   try {
     const sandbox = prepareShadow(layout,snapshot,policy), saved = join(layout.root,'saved');
+    const live = openProbe(sandbox,undefined,undefined,undefined,undefined,true);
+    try { assert.throws(() => openQuiescentDatabase(sandbox, () => true), /shadow-preparation-busy/); }
+    finally { live.close(); }
+    assert.equal(openQuiescentDatabase(sandbox, db => db.prepare('PRAGMA quick_check').get()?.quick_check), 'ok');
     const open = () => openProbe(sandbox,undefined,undefined,undefined,undefined,true).close();
     renameSync(layout.stage,saved); mkdirSync(layout.stage); assert.throws(open,/identity/); rmSync(layout.stage,{recursive:true});
     symlinkSync(saved,layout.stage, process.platform === 'win32' ? 'junction' : 'dir'); assert.throws(open,/identity/);

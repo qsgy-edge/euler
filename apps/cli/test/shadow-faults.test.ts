@@ -28,11 +28,29 @@ test('shadow fault evidence inspects every killed store, completed rerun and fai
     assert.throws(()=>verifyShadowReport(layout),/shadow-/);
   }
   writeFileSync(product.report,JSON.stringify(report));
+  for (const sidecar of ['initial-tables.json', 'canonical-before-replay.json']) {
+    const path = join(dir, sidecar), saved = readFileSync(path);
+    writeFileSync(path, Buffer.concat([saved, Buffer.from(' ')]));
+    assert.throws(() => verifyShadowReport(layout), /shadow-sidecar-mismatch/);
+    writeFileSync(path, saved);
+  }
   const evidence:Awaited<ReturnType<typeof runShadowFaults>> = JSON.parse(readFileSync(join(dir,'faults.json'),'utf8'));
   const roundTrip = JSON.parse(JSON.stringify(evidence));
   assert.deepEqual(roundTrip.cases.map((item: { point: string }) => item.point), evidence.cases.map(item => item.point));
   verifyFaultReceipts(roundTrip);
   assert.throws(()=>verifyFaultReceipts({...roundTrip,cases:[]}),/shadow-fault-inventory/);
+  const downgradedKill = structuredClone(roundTrip);
+  downgradedKill.cases.find((item: { point: string }) => item.point === 'job')!.disposition = 'safe-stop';
+  assert.throws(() => verifyFaultReceipts(downgradedKill), /shadow-recovery-incomplete/);
+  const falsePassTruncated = structuredClone(roundTrip);
+  falsePassTruncated.cases.find((item: { point: string }) => item.point === 'verifier-truncated')!.after.heads.push({ lifecycle: 'active', verification: 'verified' });
+  assert.throws(() => verifyFaultReceipts(falsePassTruncated), /shadow-control-receipt/);
+  const mutatedLiveAlias = structuredClone(roundTrip);
+  mutatedLiveAlias.cases.find((item: { point: string }) => item.point === 'same-file-alias')!.details.afterHash = '0'.repeat(64);
+  assert.throws(() => verifyFaultReceipts(mutatedLiveAlias), /shadow-control-receipt/);
+  const lostSourceCorrupt = structuredClone(roundTrip);
+  lostSourceCorrupt.cases.find((item: { point: string }) => item.point === 'corrupt-preparation')!.details.sourceIntact = false;
+  assert.throws(() => verifyFaultReceipts(lostSourceCorrupt), /shadow-control-receipt/);
   const expected = ['verifier-truncated','snapshot','source-ack','job','candidate','verification','activation','projection','assembly','started','report',
     'bad-snapshot','bad-scope','same-key-different-content','corrupt-preparation','same-file-alias','unauthorized-location','normal-rerun'];
   assert.deepEqual(evidence.cases.map(c => c.point).sort(), expected.sort());
@@ -43,7 +61,11 @@ test('shadow fault evidence inspects every killed store, completed rerun and fai
         assert.deepEqual(item.before?.canonical, item.after?.canonical);
         assert.deepEqual(item.before?.jobs, item.after?.jobs);
       } else assert.ok(item.rejection);
-      if (item.point === 'corrupt-preparation') assert.notEqual(item.details.newStore, item.details.previousStore);
+      if (item.point === 'corrupt-preparation') {
+        assert.notEqual(item.details.newStore, item.details.previousStore);
+        assert.equal(item.details.sourceIntact, true);
+        assert.equal(item.details.protectedIntact, true);
+      }
       return;
     }
     assert.equal(item.exit?.signal, 'SIGKILL');

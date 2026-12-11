@@ -74,16 +74,22 @@ test('legacy status is not evidence; absent evidence, ambiguous scopes and dupli
   assert.deepEqual(snapshot.rejected.map(r => [r.originalSourceIdentity, r.reason]), [
     ['pi-session:primary:missing-record', 'source-missing'],
     ['pi-session:primary:no-hash', 'missing-hash'],
+    ['pi-session:primary:bad-hash', 'hash-mismatch'],
     ['pi-session:primary:no-owner', 'missing-owner'],
     ['pi-session:secondary:wrong-owner', 'owner-mismatch'],
     ...['cwd', 'path', 'prefix', 'ecosystem', 'universe'].map(id => [`pi-session:secondary:${id}`, 'unmapped-scope']),
     ['pi-session:primary:decision', 'duplicate'],
   ]);
+  const badHash = snapshot.rejected.find(r => r.reason === 'hash-mismatch')!;
+  assert.equal(badHash.disposition, 'quarantine');
+  assert.match(badHash.expectedHash ?? '', /^[0-9a-f]{64}$/);
+  assert.match(badHash.observedHash ?? '', /^[0-9a-f]{64}$/);
+  assert.notEqual(badHash.expectedHash, badHash.observedHash);
   assert.equal(snapshot.rejected[0]?.disposition, 'evidence-gap');
   assert.equal(snapshot.rejected.find(r => r.originalSourceIdentity.endsWith(':ecosystem'))?.disposition, 'quarantine');
   assert.ok(!JSON.stringify(snapshot).includes('never rebuild this as a fact'));
   assert.deepEqual(snapshot.catalog.referenceOnlyTables, ['memories', 'user_memories', 'notes', 'summaries']);
-  assert.deepEqual(snapshot.catalog.counts, { memories: 1, user_memories: 1, notes: 1, summaries: 1, source_fixture: 1, source_manifest: 14 });
+  assert.deepEqual(snapshot.catalog.counts, { memories: 1, user_memories: 1, notes: 1, summaries: 1, source_fixture: 1, source_manifest: 15 });
   assert.equal(snapshot.catalog.schemaHead, 1);
   assert.equal(snapshot.catalog.hostId, firstTurn.hostId);
   assert.match(snapshot.catalog.digest, /^[0-9a-f]{64}$/);
@@ -101,7 +107,7 @@ test('changed JSONL bytes are quarantined with both hashes, and missing carrier 
   const actual = freezeShadowSources(dir);
   assert.notEqual(actual.snapshotDigest, initial.snapshotDigest);
   assert.deepEqual(actual.entries.map(e => e.originalSourceIdentity), ['pi-session:primary:format']);
-  const mismatch = actual.rejected.find(r => r.reason === 'hash-mismatch')!;
+  const mismatch = actual.rejected.find(r => r.originalSourceIdentity === original.originalSourceIdentity && r.reason === 'hash-mismatch')!;
   assert.equal(mismatch.expectedHash, original.rawHash);
   assert.equal(mismatch.observedHash, createHash('sha256').update(altered.split('\n')[0]!).digest('hex'));
   assert.equal(mismatch.locator, original.locator);
@@ -161,8 +167,9 @@ test('only accepted JSONL locators cause reads, exactly once per selected byte i
   });
   syncBuiltinESMExports();
   try {
-    const { entries } = freezeShadowSources(dir);
-    assert.deepEqual(reads, entries.map(e => join(dir, e.locator)));
+    const { entries, rejected } = freezeShadowSources(dir);
+    const verifiedLocators = [...entries.map(e => e.locator), ...rejected.filter(r => r.observedHash && r.locator).map(r => r.locator!)];
+    assert.deepEqual(reads, verifiedLocators.map(locator => join(dir, locator)));
     const filenames = opened.mock.calls.map(c => String(c.arguments[0])).filter(p => p.endsWith('.jsonl'));
     assert.deepEqual(filenames, reads.map(r => r.split('#')[0]));
   } finally { opened.mock.restore(); measured.mock.restore(); syncBuiltinESMExports(); }
