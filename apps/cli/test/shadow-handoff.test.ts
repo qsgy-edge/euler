@@ -1,0 +1,89 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import fs, { appendFileSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { DatabaseSync } from 'node:sqlite';
+import { join } from 'node:path';
+import { openProbe } from '../src/probe.ts';
+import { createShadowLayout, prepareShadow, writeShadowEvidence } from '../src/shadow-stage.ts';
+import { createShadowSources,freezeShadowSources } from '../src/shadow-source.ts';
+import { rebuildShadow } from '../src/shadow-rebuild.ts';
+import { sha256 } from '@euler/core';
+import { consumePreparation, sealPreparation, verifyPreparation } from '../../../scripts/shadow-receipt.ts';
+
+test('T26 reads the same closed DB and exact archive carriers; relabelled or stale receipts do not grant eligibility', async () => {
+  const layout = createShadowLayout();
+  try {
+    createShadowSources(layout.source); const source = freezeShadowSources(layout.source);
+    const sandbox = prepareShadow(layout,source.snapshotDigest,source.mappingPolicyDigest); await rebuildShadow(layout,source);
+    const probe = openProbe(sandbox);
+    try { assert.throws(() => sealPreparation(layout,source), /shadow-preparation-busy/); }
+    finally { probe.close(); }
+    const receipt = sealPreparation(layout,source);
+    verifyPreparation(layout,receipt);
+    writeShadowEvidence(layout,'snapshot.json',source);
+    const handoff = consumePreparation(layout,receipt,sha256(JSON.stringify(receipt)));
+    assert.equal(handoff.ownerToken,null); assert.deepEqual(handoff.rejected,source.rejected);
+    const omitted = {...receipt,rejected:[],eligible:[]};
+    assert.throws(()=>consumePreparation(layout,omitted,sha256(JSON.stringify(omitted))),/shadow-handoff-mismatch/);
+    assert.equal(receipt.synthetic,true); assert.equal(receipt.eligible.length,1);
+    assert.throws(() => verifyPreparation(layout,{...receipt,synthetic:false}),/shadow-/);
+    assert.throws(() => verifyPreparation(layout,{...receipt,liveOwner:true}),/shadow-/);
+    const archive=join(layout.stage,'session.jsonl'), bytes=readFileSync(archive);
+    writeFileSync(archive,Buffer.concat([bytes,Buffer.from(' \n')]));
+    assert.throws(() => verifyPreparation(layout,receipt),/shadow-/);
+    writeFileSync(archive,bytes);
+    const db = new DatabaseSync(join(layout.stage,'store.sqlite3'));
+    try { db.exec('PRAGMA user_version=0'); } finally { db.close(); }
+    assert.throws(() => sealPreparation(layout,source),/shadow-schema-identity/);
+  } finally { rmSync(layout.root,{recursive:true,force:true}); }
+});
+
+test('seal and T26 consume read only selected original byte intervals and bind their file identities', async t => {
+  const layout = createShadowLayout();
+  t.after(() => rmSync(layout.root,{recursive:true,force:true}));
+  createShadowSources(layout.source);
+  const source = freezeShadowSources(layout.source);
+  prepareShadow(layout,source.snapshotDigest,source.mappingPolicyDigest);
+  await rebuildShadow(layout,source);
+  writeShadowEvidence(layout,'snapshot.json',source);
+  const original = join(layout.source,'primary/session.jsonl');
+  const bytes = readFileSync(original);
+  const selected = source.entries.map(e => join(layout.source,e.locator));
+  const fds = new Map<number,string>(), reads: string[] = [];
+  let consuming = false;
+  const {openSync:open, readSync:read, readFileSync:readFile} = fs;
+  const opened = t.mock.method(fs,'openSync',(path: string, flags: string) => {
+    if (consuming) assert.notEqual(path,join(layout.source,'.synthetic-shadow'),'consume must not rerun freeze');
+    const fd = open(path,flags); fds.set(fd,String(path)); return fd;
+  });
+  const ranged = t.mock.method(fs,'readSync',(fd: number, buf: Buffer, offset: number, length: number, position: number) => {
+    const path = fds.get(fd);
+    if (path?.startsWith(layout.source) && path.endsWith('.jsonl')) {
+      const locator = `${path}#bytes=${position}:${length}`;
+      assert.ok(selected.includes(locator),`unexpected original range: ${locator}`); reads.push(locator);
+    }
+    return read(fd,buf,offset,length,position);
+  });
+  const whole = t.mock.method(fs,'readFileSync',(...args: Parameters<typeof readFile>) => {
+    assert.ok(!String(args[0]).startsWith(layout.source) || !String(args[0]).endsWith('.jsonl'),'whole original carrier read');
+    return readFile(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const receipt = sealPreparation(layout,source);
+    assert.deepEqual(new Set(reads),new Set(selected));
+    const consume = () => consumePreparation(layout,receipt,sha256(JSON.stringify(receipt)));
+    appendFileSync(original,'unselected tail');
+    reads.length = 0; consuming = true;
+    consume();
+    assert.deepEqual(reads,selected);
+    writeFileSync(original,bytes.toString().replace('Juniper','Spruces'));
+    assert.throws(consume,/shadow-original-range-mismatch/);
+    renameSync(original,original+'.held');
+    writeFileSync(original,bytes);
+    reads.length = 0;
+    assert.throws(consume,/shadow-original-identity/);
+    assert.equal(reads.length,0);
+  } finally { whole.mock.restore(); ranged.mock.restore(); opened.mock.restore(); syncBuiltinESMExports(); }
+});

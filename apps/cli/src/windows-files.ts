@@ -75,6 +75,30 @@ function openAt(parent: bigint, name: string, { directory = false, write = false
   check(status >= 0 && handle[0], `file-open-denied:${(status >>> 0).toString(16)}`);
   return handle[0];
 }
+/** Keep a known local name stable across a path-based SQLite open. Share writes (SQLite requires them), never deletes. */
+export function pinSqliteName(file: BoundFile, directory: boolean): () => void {
+  const a = native();
+  const handle = a.openRoot(file.path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | 2, null, OPEN_EXISTING,
+    FILE_FLAG_OPEN_REPARSE_POINT | (directory ? FILE_FLAG_BACKUP_SEMANTICS : 0), null) as bigint;
+  check(handle && handle !== -1n && handle !== 0xffffffffffffffffn, 'shadow-pin-unavailable');
+  try {
+    const actual = inspect(handle,directory).identity;
+    check(actual.dev === file.identity.dev && actual.ino === file.identity.ino, 'shadow-pin-identity');
+    return () => { a.close(handle); };
+  } catch(error) { a.close(handle); throw error; }
+}
+/** Kernel sharing mode on the preparation seal: shared for each live Store, exclusive for handoff. */
+export function lockPreparationFile(file:BoundFile,exclusive:boolean):()=>void {
+  const a = native();
+  const handle = a.openRoot(file.path,FILE_READ_ATTRIBUTES | (exclusive ? FILE_WRITE_DATA : FILE_READ_DATA),FILE_SHARE_READ,
+    null,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,null) as bigint;
+  check(handle && handle !== -1n && handle !== 0xffffffffffffffffn,'shadow-preparation-busy');
+  try {
+    const actual = inspect(handle,false).identity;
+    check(actual.dev === file.identity.dev && actual.ino === file.identity.ino,'shadow-pin-identity');
+    return () => { a.close(handle); };
+  } catch(error) { a.close(handle); throw error; }
+}
 export class FileOperationRejected extends Error {
   readonly reason: FileFailureReason;
   constructor(reason: FileFailureReason) { super(reason); this.reason = reason; }

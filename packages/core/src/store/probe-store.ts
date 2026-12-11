@@ -16,6 +16,7 @@ import { existsSync, realpathSync, lstatSync, mkdirSync, readdirSync, readFileSy
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { userInfo } from 'node:os';
 import { DatabaseSync, backup } from 'node:sqlite';
+import { restrictShadowWrites } from './shadow-writes.ts';
 import { checkSqliteSnapshot, deleteSnapshot, inspectSnapshotFiles, removeSnapshotFiles, snapshotBytes, snapshotDataHash, snapshotDirectoryExists, syncSnapshotDirectory, syncSnapshotFile, verifiedSnapshotBytes, verifySnapshot, writeSnapshotFile } from './snapshots.ts';
 import type { SnapshotFile, StoreSnapshot, SnapshotCleanupManifest } from './snapshots.ts';
 import { auditFileEvidence, fileProvenanceDDL, fileVersion, physicalVersions } from './file-provenance.ts';
@@ -961,6 +962,7 @@ export class ProbeStore {
       check(JSON.stringify(this.sessionSource(binding)) === JSON.stringify(resources.source), 'store-binding-mismatch');
       this.#binding.projectId = this.currentBinding(binding.sessionId).projectId;
       this.fence();
+      if (this.#appId.startsWith('euler-t25-')) restrictShadowWrites(this.#db);
     } catch (error) { this.#db.close(); throw error; }
   }
 
@@ -3113,6 +3115,42 @@ export class ProbeStore {
     });
   }
 
+  /** Preparation-only import. schema_meta.app_id commits this disposable database to one snapshot and mapping policy. */
+  queueRebuildCapture(activity: Activity, envelope: { snapshotDigest: string; mappingPolicyDigest: string; originalSourceIdentity: string;
+    eventId: string; rawHash: string; contentHash: string; ownerId: string; projectId: string; origin: string; locator: string; mappingReason: string }, source: SourceAck, range: SourceAck[] = [source]): CaptureJob {
+    return this.withActivity(activity, () => {
+      const { snapshotDigest, mappingPolicyDigest, originalSourceIdentity, eventId, rawHash, contentHash, ownerId, projectId, origin, locator, mappingReason } = envelope;
+      check([snapshotDigest,mappingPolicyDigest,rawHash,contentHash].every(h => /^[a-f0-9]{64}$/.test(h))
+        && this.#appId === `euler-t25-${sha256(JSON.stringify([snapshotDigest,mappingPolicyDigest]))}`, 'shadow-preparation-mismatch');
+      check([originalSourceIdentity,origin,locator,mappingReason].every(s => typeof s === 'string' && s.length > 0 && s.length <= 4096), 'shadow-envelope-incomplete');
+      const scope = localScope(this.#binding);
+      check(scope.kind === 'project' && scope.resolved && scope.id === projectId && ownerId === this.#binding.ownerId
+        && sameBinding(source.binding, this.#binding) && source.eventId === eventId && source.contentHash === contentHash, 'shadow-source-binding');
+      check(range.length > 0 && range.length <= 64 && sameSourceAck(range[0]!,source)
+        && new Set(range.map(ref => ref.eventId)).size === range.length, 'shadow-source-range');
+      for (const ref of range) {
+        check(sameBinding(ref.binding, this.#binding), 'shadow-source-binding');
+        this.#validateRawSource(ref, undefined, scope);
+      }
+      const rebuild = { snapshotDigest,mappingPolicyDigest,originalSourceIdentity,eventId,rawHash,contentHash,ownerId,projectId,origin,locator,mappingReason };
+      const envelopeDigest = sha256(JSON.stringify(rebuild));
+      // The existing job row is both the unique source/consumer binding and the durable envelope receipt.
+      const rows = this.#db.prepare(`SELECT job_id,payload,payload_hash FROM capture_jobs WHERE consumer='memory' AND
+        ((source_owner=? AND source_event_id=?) OR json_extract(payload,'$.rebuild.originalSourceIdentity')=?)`).all(source.binding.sessionId,eventId,originalSourceIdentity);
+      if (rows.length) {
+        const row = rows[0]!, payload = JSON.parse(String(row.payload));
+        check(rows.length === 1 && row.payload_hash === sha256(String(row.payload)) && payload.envelopeDigest === envelopeDigest
+          && sha256(JSON.stringify(payload.rebuild)) === envelopeDigest && sameSourceAck(payload.source,source)
+          && payload.range.length === range.length && range.every((ref,i) => sameSourceAck(payload.range[i],ref)), 'shadow-envelope-conflict');
+        return this.#captureJob(String(row.job_id));
+      }
+      const jobId = this.#issueOwner('job');
+      this.#insertCaptureJob(jobId, source, null, 'pending', JSON.stringify({ schema:'capture-job@1', lane:'synthetic-fresh-rebuild',
+        source, range, scope, ownerId, recordId:null, reason:'proposer-required', rebuild, envelopeDigest }));
+      return this.#captureJob(jobId);
+    });
+  }
+
   /**
    * Explicit owner fast lane (Ticket 08 §12, I05-I07). One transaction captures an
    * idempotent candidate, records the deterministic verification fact and, only when
@@ -3122,7 +3160,8 @@ export class ProbeStore {
   queueCaptureBoundary(activity: Activity, runId: string, attemptId?: string): CaptureJob | null {
     return this.withActivity(activity, () => {
       const state = this.agentStatus(activity, runId);
-      if (state.discoveryGrantId) return null;
+      // Shadow replies are measurements, never additional import material for the preparation.
+      if (state.discoveryGrantId || this.#appId.startsWith('euler-t25-')) return null;
       const tools = attemptId ? state.tools.filter(tool => tool.attemptId === attemptId) : state.tools;
       check((attemptId ? tools.length > 0 : state.terminal === 'completed')
         && tools.every(tool => tool.result && tool.result.outcome !== 'unknown'), 'capture-boundary-incomplete');
