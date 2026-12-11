@@ -12,7 +12,7 @@
 
 ## 读收据
 
-本工作区在干净代码提交 `6ca515dcae9e7176bbe570d859a9434472a16d46` 上生成的 Windows 合成收据为 `artifacts/euler-t25-H9rZBa/evidence/receipt.json`，`storeId=a05b07e8-68de-4c30-b4c2-963b65b8a834`，规范 JSON 摘要为 `e6609e00ade2013cbea1794fd93c703707a80b2866f168c616dda7a085783764`（1 条合格记录、11 条拒绝记录，含 `bad-hash` 原始字节 `hash-mismatch` 隔离收据）。同目录 `report.json` 有 12 对观测、18 个故障/对照收据与全部 sidecar 摘要；同库重跑新增 canonical event、job、batch 均为 0。另一次执行会生成新的准备库身份（如后续文档提交推进了 `HEAD`，按该次重跑结果核验 `verifyShadowReport`）。
+本工作区在干净代码提交 `ae3b674da618c0104a9ae918746be86822944d6a` 上生成的 Windows 合成收据为 `artifacts/euler-t25-F0H5te/evidence/receipt.json`，`storeId=08494f0d-2904-47eb-8ec7-053d15dda0c9`，规范 JSON 摘要为 `171d9a975fa3fa3081c57a1f967f70be92581476c22fe3d801463601af23850b`（1 条合格记录、11 条拒绝记录，含 `bad-hash` 原始字节 `hash-mismatch` 隔离收据）。同目录 `report.json` 有 12 对观测、18 个故障/对照收据与全部 sidecar 摘要；同库重跑新增 canonical event、job、batch 均为 0。另一次执行会生成新的准备库身份（如后续文档提交推进了 `HEAD`，按该次重跑结果核验 `verifyShadowReport`）。
 
 - `evidence/snapshot.json`：选择集、源目录计数、映射依据、原始定位与拒绝项（含缺失、`hash-mismatch`、未映射 scope、错 owner 与重复项）。
 - `evidence/receipt.json`：`t25-synthetic-shadow@1`、`storeId`、scope、DB 文件身份和摘要、carrier、job、可用的 head 与拒绝项。`consumePreparation` 接受已验 receipt 及其固定摘要，只读核对原准备库与 carrier，不重新提取，不颁发 owner token。
