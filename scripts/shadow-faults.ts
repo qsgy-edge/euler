@@ -296,9 +296,16 @@ export function verifyFaultReceipts(result: Awaited<ReturnType<typeof runShadowF
       if (!before || !after || !boundary(point,before) || !exit || exit.signal !== 'SIGKILL' || exit.checkpoint !== point || exit.timedOut
         || !unique(jobKeys(after)) || !unique(eventKeys(after)) || !before.jobs.every(j=>after.jobs.some(k=>equal(k,j)))
         || !before.canonical.every(e=>after.canonical.some(f=>equal(e,f)))) throw new Error('shadow-kill-receipt');
+      if (point === 'assembly' || point === 'started') {
+        const leases = before.work.map(w => Number(w.lease_until));
+        if (!leases.length || !leases.every(until => Number.isSafeInteger(until) && until > 0)
+          || typeof c.retriedAt !== 'number' || !Number.isSafeInteger(c.retriedAt)
+          || leases.some(until => c.retriedAt! < until) || !c.afterFirstReopen) throw new Error('shadow-retry-timing');
+      }
       if (point === 'started') {
         if (c.disposition !== 'safe-stop' || !before.attempts.some(a => a.outcome === 'unknown-sent')
           || before.receiver !== after.receiver || !equal(before.attempts,after.attempts)
+          || before.receiver !== c.afterFirstReopen?.receiver || !equal(before.attempts,c.afterFirstReopen?.attempts)
           || !equal(canonicalState(before),canonicalState(after))) throw new Error('shadow-unknown-resent');
       } else if (point === 'assembly' && c.disposition === 'safe-stop') {
         if (!after.work.some(w => w.stage === 'blocked' && w.reason === 'capture-deadline')

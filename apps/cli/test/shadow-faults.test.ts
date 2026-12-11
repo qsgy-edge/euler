@@ -51,6 +51,18 @@ test('shadow fault evidence inspects every killed store, completed rerun and fai
   const lostSourceCorrupt = structuredClone(roundTrip);
   lostSourceCorrupt.cases.find((item: { point: string }) => item.point === 'corrupt-preparation')!.details.sourceIntact = false;
   assert.throws(() => verifyFaultReceipts(lostSourceCorrupt), /shadow-control-receipt/);
+  for (const point of ['started', 'assembly'] as const) {
+    const missingRetry = structuredClone(roundTrip);
+    missingRetry.cases.find((item: { point: string }) => item.point === point)!.retriedAt = null;
+    assert.throws(() => verifyFaultReceipts(missingRetry), /shadow-retry-timing/);
+    const earlyRetry = structuredClone(roundTrip);
+    const entry = earlyRetry.cases.find((item: { point: string }) => item.point === point)!;
+    entry.retriedAt = Math.max(...entry.before.work.map((w: { lease_until: number }) => Number(w.lease_until))) - 1;
+    assert.throws(() => verifyFaultReceipts(earlyRetry), /shadow-retry-timing/);
+    const missingFirstReopen = structuredClone(roundTrip);
+    missingFirstReopen.cases.find((item: { point: string }) => item.point === point)!.afterFirstReopen = null;
+    assert.throws(() => verifyFaultReceipts(missingFirstReopen), /shadow-retry-timing/);
+  }
   const expected = ['verifier-truncated','snapshot','source-ack','job','candidate','verification','activation','projection','assembly','started','report',
     'bad-snapshot','bad-scope','same-key-different-content','corrupt-preparation','same-file-alias','unauthorized-location','normal-rerun'];
   assert.deepEqual(evidence.cases.map(c => c.point).sort(), expected.sort());
