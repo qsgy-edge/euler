@@ -71,24 +71,31 @@ function splitArgs(args: readonly string[]) {
   const flags: string[] = [];
   const paths: string[] = [];
   let separator = false;
-  let watch = false;
+  let singleProcess = false;
   for (let index = 0; index < args.length; index++) {
     const arg = args[index]!;
     if (separator || !arg.startsWith('-')) paths.push(arg);
     else if (arg === '--') separator = true;
     else {
-      const name = arg.split('=', 1)[0]!.replaceAll('_', '-');
+      const equals = arg.indexOf('=');
+      const name = (equals === -1 ? arg : arg.slice(0, equals)).replaceAll('_', '-');
       if (name === '--test-concurrency') return null;
-      if (name === '--watch' || name === '--watch-path') watch = true;
+      if (name === '--watch' || name === '--watch-path' || name === '--test-rerun-failures' || name === '--test-shard') {
+        singleProcess = true;
+      }
       flags.push(arg);
-      if (!arg.includes('=') && valueFlags.has(name)) {
-        const value = args[++index];
+      let value: string | undefined = equals === -1 ? undefined : arg.slice(equals + 1);
+      if (equals === -1 && valueFlags.has(name)) {
+        value = args[++index];
         if (value === undefined) throw new Error(`${arg} requires a value`);
         flags.push(value);
       }
+      if (name === '--test-reporter-destination' && value !== 'stdout' && value !== 'stderr') {
+        singleProcess = true;
+      }
     }
   }
-  return { flags, paths, separator, watch };
+  return { flags, paths, separator, singleProcess };
 }
 
 interface TestPlanInputs {
@@ -140,13 +147,17 @@ export function planTestRun(args: readonly string[], input: TestPlanInputs) {
     return true;
   });
   const repoPaths = (files: string[]) => files.map(file => `${testDirectory}/${file}`);
-  // A watch process does not exit to let the next phase start.
-  const phases = workers === 1 || group === 'windows-pid' || parsed.watch
+  const parallelFiles = files.filter(file => !serialTests.has(file));
+  const serialFiles = files.filter(file => serialTests.has(file));
+  // Watch mode, file-backed reports/state, and sharding require one Node process so phases do not clobber each other.
+  const phases = workers === 1 || group === 'windows-pid'
     ? [phase('serial', 1, repoPaths(files))]
-    : [
-        phase('parallel', workers, repoPaths(files.filter(file => !serialTests.has(file)))),
-        phase('serial', 1, repoPaths(files.filter(file => serialTests.has(file)))),
-      ];
+    : parsed.singleProcess
+      ? [serialFiles.length > 0 ? phase('serial', 1, repoPaths(files)) : phase('parallel', workers, repoPaths(files))]
+      : [
+          phase('parallel', workers, repoPaths(parallelFiles)),
+          phase('serial', 1, repoPaths(serialFiles)),
+        ];
   return { mode: 'grouped' as const, phases: phases.filter(phase => phase.files.length > 0), fileCount: files.length, countUnit: 'files' };
 }
 

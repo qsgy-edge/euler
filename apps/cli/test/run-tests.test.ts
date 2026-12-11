@@ -79,18 +79,38 @@ test('an explicit concurrency flag opts out of scheduling', () => {
 test('valued flags, including flag-like values, and -- are preserved across phases', () => {
   const flags = [
     '--test-name-pattern', '--test-concurrency=2', '--test-skip-pattern', 'case with spaces',
-    '--test-reporter', 'tap', '--test-reporter-destination', 'stdout', '--test-shard', '1/2',
-    '--test-timeout', '1000', '--test-rerun-failures', 'state.json', '--test-global-setup', 'setup.mjs',
-    '--test-isolation', 'process',
+    '--test-reporter', 'tap', '--test-reporter-destination', 'stdout', '--test-timeout', '1000',
+    '--test-global-setup', 'setup.mjs', '--test-isolation', 'process',
   ];
   const plan = planTestRun([...flags, '--', budget, maintenance], input);
   assert.equal(plan.mode, 'grouped');
   assert.deepEqual(plan.phases.map(phase => phase.args), [
     ['--test-concurrency=4', ...flags, '--', budget], ['--test-concurrency=1', ...flags, '--', maintenance],
   ]);
+  const stderrPlan = planTestRun(['--test-reporter=tap', '--test-reporter-destination=stderr', budget, maintenance], input);
+  assert.equal(stderrPlan.mode, 'grouped');
+  assert.equal(stderrPlan.phases.length, 2);
   const literal = planTestRun(['--', '--test-concurrency=2'], input);
   assert.equal(literal.mode, 'grouped');
   assert.deepEqual(literal.phases.map(phase => phase.args), [['--test-concurrency=1', '--', '--test-concurrency=2']]);
+});
+
+test('file-backed test reports, rerun state, and sharding run in a single Node process', () => {
+  for (const flags of [
+    ['--test-reporter=tap', '--test-reporter-destination=report.tap'],
+    ['--test-reporter', 'tap', '--test-reporter-destination', 'report.tap'],
+    ['--test_reporter_destination=report.tap'],
+    ['--test-rerun-failures=state.json'],
+    ['--test-rerun-failures', 'state.json'],
+    ['--test-shard=1/2'],
+  ]) {
+    const mixed = planTestRun([...flags, budget, maintenance], input);
+    assert.equal(mixed.mode, 'grouped');
+    assert.deepEqual(mixed.phases.map(phase => phase.args), [['--test-concurrency=1', ...flags, budget, maintenance]]);
+    const parallelOnly = planTestRun([...flags, budget], input);
+    assert.equal(parallelOnly.mode, 'grouped');
+    assert.deepEqual(parallelOnly.phases.map(phase => phase.args), [['--test-concurrency=4', ...flags, budget]]);
+  }
 });
 
 test('flags without file selections apply to discovered files in the selected group', () => {
