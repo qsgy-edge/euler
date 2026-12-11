@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { readdirSync } from 'node:fs';
 import { availableParallelism, constants } from 'node:os';
+import { posix, win32 } from 'node:path';
 import { performance } from 'node:perf_hooks';
 
 const testDirectory = 'apps/cli/test';
@@ -48,14 +49,105 @@ const WINDOWS_PID_SENSITIVE_TESTS = new Set([
   'scope-resolution.test.ts',
 ]);
 
-function concurrency(): number {
-  const value = process.env.EULER_TEST_CONCURRENCY;
-  if (value === undefined) return Math.max(1, Math.min(4, availableParallelism()));
+function concurrency(value: string | undefined, parallelism: number): number {
+  if (value === undefined) return Math.max(1, Math.min(4, parallelism));
   const count = Number(value);
   if (!/^\d+$/.test(value) || !Number.isSafeInteger(count) || count < 1) {
     throw new Error('EULER_TEST_CONCURRENCY must be a positive integer');
   }
   return count;
+}
+
+const valueFlags = new Set([
+  '--test-name-pattern', '--test-skip-pattern', '--test-reporter', '--test-reporter-destination',
+  '--test-shard', '--test-timeout', '--test-rerun-failures', '--test-global-setup', '--test-isolation',
+  '--experimental-test-isolation', '--test-random-seed', '--test-coverage-branches', '--test-coverage-functions',
+  '--test-coverage-lines', '--test-coverage-include', '--test-coverage-exclude',
+  '--import', '--require', '-r', '--loader', '--experimental-loader', '--conditions', '-C', '--env-file', '--env-file-if-exists',
+  '--watch-path', '--watch-kill-signal',
+]);
+
+function splitArgs(args: readonly string[]) {
+  const flags: string[] = [];
+  const paths: string[] = [];
+  let separator = false;
+  let watch = false;
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index]!;
+    if (separator || !arg.startsWith('-')) paths.push(arg);
+    else if (arg === '--') separator = true;
+    else {
+      const name = arg.split('=', 1)[0]!.replaceAll('_', '-');
+      if (name === '--test-concurrency') return null;
+      if (name === '--watch' || name === '--watch-path') watch = true;
+      flags.push(arg);
+      if (!arg.includes('=') && valueFlags.has(name)) {
+        const value = args[++index];
+        if (value === undefined) throw new Error(`${arg} requires a value`);
+        flags.push(value);
+      }
+    }
+  }
+  return { flags, paths, separator, watch };
+}
+
+interface TestPlanInputs {
+  files: readonly string[];
+  cwd: string;
+  platform: NodeJS.Platform;
+  parallelism: number;
+  concurrency?: string | undefined;
+  group?: string | undefined;
+}
+
+export function planTestRun(args: readonly string[], input: TestPlanInputs) {
+  const parsed = splitArgs(args);
+  if (!parsed) return { mode: 'passthrough' as const, args };
+
+  const workers = concurrency(input.concurrency, input.parallelism);
+  const group = input.group ?? 'all';
+  if (group !== 'all' && group !== 'primary' && group !== 'windows-pid') {
+    throw new Error('EULER_TEST_GROUP must be all, primary, or windows-pid');
+  }
+  const { flags, paths, separator } = parsed;
+  if (group !== 'all' && paths.length > 0) throw new Error('EULER_TEST_GROUP cannot select a group with explicit test files');
+
+  const discovered = input.files;
+  const configuredSerial = [...SERIAL_TESTS, ...WINDOWS_PID_SENSITIVE_TESTS];
+  const missing = configuredSerial.filter(file => !discovered.includes(file));
+  if (missing.length > 0) throw new Error(`SERIAL_TESTS files not found: ${missing.join(', ')}`);
+  const windows = input.platform === 'win32';
+  const serialTests = windows ? new Set(configuredSerial) : SERIAL_TESTS;
+  const path = windows ? win32 : posix;
+  const key = (file: string) => windows ? file.toLowerCase() : file;
+  const known = new Map(discovered.map(file => [key(path.resolve(input.cwd, testDirectory, file)), file]));
+  const explicit = paths.map(file => known.get(key(path.resolve(input.cwd, file))));
+
+  function phase(label: 'parallel' | 'serial', workers: number, files: string[]) {
+    return { label, workers, files, args: [`--test-concurrency=${workers}`, ...flags, ...(separator ? ['--'] : []), ...files] };
+  }
+
+  // Node resolves other selectors (including globs) itself. They may match a serial-only file.
+  if (explicit.some(file => file === undefined)) {
+    return { mode: 'grouped' as const, phases: [phase('serial', 1, paths)], fileCount: paths.length, countUnit: 'selectors' };
+  }
+
+  let files: string[];
+  if (paths.length > 0) files = [...new Set(explicit.filter(file => file !== undefined))];
+  else files = [...discovered].sort().filter(file => {
+    if (group === 'primary') return !WINDOWS_PID_SENSITIVE_TESTS.has(file);
+    if (group === 'windows-pid') return WINDOWS_PID_SENSITIVE_TESTS.has(file);
+    return true;
+  });
+  const repoPaths = (files: string[]) => files.map(file => `${testDirectory}/${file}`);
+  // A watch process does not exit to let the next phase start.
+  const phases = workers === 1 || group === 'windows-pid' || parsed.watch
+    ? [phase('serial', 1, repoPaths(files))]
+    : [
+        phase('parallel', workers, repoPaths(files.filter(file => !serialTests.has(file)))),
+        phase('serial', 1, repoPaths(files.filter(file => serialTests.has(file)))),
+      ];
+  return { mode: 'grouped' as const, phases: phases.filter(phase => phase.files.length > 0), fileCount: files.length, countUnit: 'files' };
 }
 
 let child: ChildProcess | undefined;
@@ -66,7 +158,7 @@ function onSignal(signal: NodeJS.Signals): void {
   child?.kill(signal);
 }
 
-function run(args: string[]): Promise<{ code: number; signal: NodeJS.Signals | null }> {
+function run(args: readonly string[]): Promise<{ code: number; signal: NodeJS.Signals | null }> {
   return new Promise(resolve => {
     const runner = spawn(process.execPath, ['--test', ...args], { stdio: 'inherit' });
     child = runner;
@@ -81,50 +173,40 @@ function run(args: string[]): Promise<{ code: number; signal: NodeJS.Signals | n
 const secondsSince = (start: number): string => `${((performance.now() - start) / 1000).toFixed(2)}s`;
 
 async function main(): Promise<number> {
-  const args = process.argv.slice(2);
-  if (args.length > 0) return (await run(args)).code;
-
-  const workers = concurrency();
-  const files = readdirSync(testDirectory, { withFileTypes: true })
-    .filter(entry => entry.isFile() && entry.name.endsWith('.test.ts'))
-    .map(entry => entry.name).sort();
-  const configuredSerial = [...SERIAL_TESTS, ...WINDOWS_PID_SENSITIVE_TESTS];
-  const missing = configuredSerial.filter(file => !files.includes(file));
-  if (missing.length > 0) throw new Error(`SERIAL_TESTS files not found: ${missing.join(', ')}`);
-
-  const serialTests = process.platform === 'win32'
-    ? new Set(configuredSerial)
-    : SERIAL_TESTS;
-  const phases = workers === 1
-    ? [{ label: 'serial', workers, files }]
-    : [
-        { label: 'parallel', workers, files: files.filter(file => !serialTests.has(file)) },
-        { label: 'serial', workers: 1, files: files.filter(file => serialTests.has(file)) },
-      ];
+  const plan = planTestRun(process.argv.slice(2), {
+    get files() {
+      return readdirSync(testDirectory, { withFileTypes: true })
+        .filter(entry => entry.isFile() && entry.name.endsWith('.test.ts')).map(entry => entry.name);
+    },
+    cwd: process.cwd(), platform: process.platform, parallelism: availableParallelism(),
+    concurrency: process.env.EULER_TEST_CONCURRENCY, group: process.env.EULER_TEST_GROUP,
+  });
+  if (plan.mode === 'passthrough') return (await run(plan.args)).code;
   const start = performance.now();
   const summary: string[] = [];
   let exitCode = 0;
-  for (const phase of phases) {
-    if (phase.files.length === 0) continue;
+  for (const phase of plan.phases) {
     const phaseStart = performance.now();
-    const result = await run([`--test-concurrency=${phase.workers}`, ...phase.files.map(file => `${testDirectory}/${file}`)]);
-    summary.push(`${phase.label}: ${phase.files.length} files, concurrency=${phase.workers}, ${secondsSince(phaseStart)}`);
+    const result = await run(phase.args);
+    summary.push(`${phase.label}: ${phase.files.length} ${plan.countUnit}, concurrency=${phase.workers}, ${secondsSince(phaseStart)}`);
     if (exitCode === 0) exitCode = result.code;
     if (interrupted || result.signal) break;
   }
-  console.log(`[run-tests] ${summary.join('; ')}; total: ${files.length} files, ${secondsSince(start)}`);
+  console.log(`[run-tests] ${summary.join('; ')}; total: ${plan.fileCount} ${plan.countUnit}, ${secondsSince(start)}`);
   return exitCode;
 }
 
-process.on('SIGINT', onSignal);
-process.on('SIGTERM', onSignal);
-try {
-  const code = await main();
-  process.exitCode = interrupted ? 128 + constants.signals[interrupted] : code;
-} catch (error) {
-  console.error(`run-tests: ${error instanceof Error ? error.message : String(error)}`);
-  process.exitCode = 1;
-} finally {
-  process.off('SIGINT', onSignal);
-  process.off('SIGTERM', onSignal);
+if (import.meta.main) {
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
+  try {
+    const code = await main();
+    process.exitCode = interrupted ? 128 + constants.signals[interrupted] : code;
+  } catch (error) {
+    console.error(`run-tests: ${error instanceof Error ? error.message : String(error)}`);
+    process.exitCode = 1;
+  } finally {
+    process.off('SIGINT', onSignal);
+    process.off('SIGTERM', onSignal);
+  }
 }
