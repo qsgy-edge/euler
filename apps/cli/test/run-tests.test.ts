@@ -19,7 +19,8 @@ test('Linux and macOS keep the cross-platform serial group and cap default worke
     assert.equal(parallel?.workers, 4);
     assert.ok(parallel?.files.includes(maintenance));
     assert.equal(serial?.workers, 1);
-    assert.equal(serial.files.length, 10);
+    assert.equal(serial.files.length, 11);
+    assert.ok(serial.files.includes(file('shadow-faults')));
     assert.ok(serial.files.includes(preflight));
     const covered = plan.phases.flatMap(phase => phase.files).sort();
     assert.deepEqual(covered, files.map(file => `apps/cli/test/${file}`).sort());
@@ -34,7 +35,7 @@ test('Windows adds PID-sensitive files to the default serial group', () => {
   assert.equal(parallel?.workers, 2);
   assert.ok(parallel.files.includes(budget));
   assert.equal(serial?.workers, 1);
-  assert.equal(serial.files.length, 34);
+  assert.equal(serial.files.length, 35);
   assert.ok(serial.files.includes(maintenance));
   assert.ok(serial.files.includes(preflight));
 });
@@ -45,7 +46,7 @@ test('Windows CI groups partition all discovered files exactly once', () => {
   assert.equal(primary.mode, 'grouped');
   assert.equal(pid.mode, 'grouped');
   assert.equal(primary.phases.length, 2);
-  assert.equal(primary.phases[1]?.files.length, 10);
+  assert.equal(primary.phases[1]?.files.length, 11);
   assert.equal(pid.phases.length, 1);
   assert.equal(pid.phases[0]?.workers, 1);
   const primaryFiles = primary.phases.flatMap(phase => phase.files);

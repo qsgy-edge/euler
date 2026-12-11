@@ -31,7 +31,8 @@
     "evidence:controlled-cleanup": "node scripts/evidence-controlled-cleanup.ts",
     "evidence:provider": "node scripts/evidence-provider.ts",
     "evidence:session": "node scripts/evidence-session.ts",
-    "evidence:scope": "node scripts/evidence-scope.ts"
+    "evidence:scope": "node scripts/evidence-scope.ts",
+    "evidence:shadow": "node scripts/evidence-shadow.ts"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

@@ -29,11 +29,12 @@ export type { PreparedTurn, ProbeReceipt } from './context/probe-session.ts';
 export type { FileIdentity, BoundFile, StoreResources } from './store/probe-store.ts';
 export type { StoreSnapshot, SnapshotFile, SnapshotCleanupManifest } from './store/snapshots.ts';
 export { ProbeStore, fileIdentity, sameFile, probeSchemaDigest } from './store/probe-store.ts';
+export { shadowWriteTables } from './store/shadow-writes.ts';
 export { REQUEST_POLICY_HASH, REQUEST_ENCODING, REQUEST_HASH_ALGORITHM, assemblyIdentityHash, deriveAssemblyState, freezeRequestPayload } from './store/request-ledger.ts';
 export type { RequestAssembly, RequestAssemblyInput, RequestAttempt, RequestAttemptOutcome, RequestAssemblyState, RequestEvent, RequestEventKind, RequestOwnerKind, RequestRun, RequestRunState, RequestStatus, RequestRecovery, RequestReconciliation } from './store/request-ledger.ts';
 export type {
   Activity, ExecutionOwner, ExecutionStream, AttemptOwnership, Intent, IntentTransition, MemoryType, MemoryLifecycle, MemoryVerification, MemoryScopeKind,
-  MemoryScope, MemoryCaptureOptions, MemoryRecord, MemoryOperation, MemoryPromotion, MemoryComparison, CaptureJob, CaptureLease, ProposedMemory, CaptureVerification, ConflictOperation, RememberRequest, RememberVerification, RememberResult, HostInfo, HostInfoDelivery, HostInfoView,
+  MemoryScope, MemoryCaptureOptions, MemoryRecord, MemoryOperation, MemoryPromotion, MemoryComparison, CaptureJob, CaptureLease, CaptureSourcePage, RebuildCaptureEnvelope, ProposedMemory, CaptureVerification, ConflictOperation, RememberRequest, RememberVerification, RememberResult, HostInfo, HostInfoDelivery, HostInfoView,
   MemoryChange, MemoryPresentation, MemoryOperationResult, OwnerReceipt, ActivationBatch,
   EvolutionProposalInput, EvolutionProposal, SearchTarget, MemoryDiscoveryApproval, SearchRequest, SearchResult, SearchPage, SearchProjectionReceipt,
   SourceAppend, SourceUnitInput, SourceUnit, SourceSearchRequest, SourceSearchHit, SourceSearchPage, SourceExpandRequest, SourceUnitExcerpt,

@@ -4,7 +4,8 @@ import { API_VERSION, DEFAULT_BUDGET, ProbeSession, ProbeStore, sha256, validate
 import type { Activity, Binding, SourceAck, ExecutionOwner, ProbeBudget, PurgeCarrierSelection, PurgeLineAck, PurgeLinePlan, RequestRecovery, RequestAttempt, RequestReconciliation } from '@euler/core';
 import { CliArchive, preparePurgeLines, purgeLines } from './archive.ts';
 import type { ArchiveJournal } from './archive.ts';
-import { bindingOf, openSandbox, resourcesOf } from './sandbox.ts';
+import { acquirePreparationWriter,preparationOpen } from './shadow-stage.ts';
+import { bindingOf, refreshSandbox, resourcesOf } from './sandbox.ts';
 import type { Sandbox } from './sandbox.ts';
 
 export class CountingTransport {
@@ -75,7 +76,13 @@ export class CountingTransport {
 
 export function openProbe(sandbox: Sandbox, budget: ProbeBudget = DEFAULT_BUDGET, registration?: ExecutionOwner | { newOwner: 'job' } | string, selectedBinding?: Binding, recovery?: RequestRecovery, diagnosticsOnly = false) {
   validateBudget(budget);
-  sandbox = openSandbox(sandbox.root);
+  sandbox = refreshSandbox(sandbox);
+  const release = acquirePreparationWriter(sandbox);
+  try { return openRegisteredProbe(sandbox,budget,registration,selectedBinding,recovery,diagnosticsOnly,release); }
+  catch(error) { release?.(); throw error; }
+}
+function openRegisteredProbe(sandbox:Sandbox,budget:ProbeBudget,registration:ExecutionOwner | {newOwner:'job'} | string | undefined,
+  selectedBinding:Binding|undefined,recovery:RequestRecovery|undefined,diagnosticsOnly:boolean,release:(()=>void)|undefined) {
   let binding = selectedBinding ?? bindingOf(sandbox);
   let activity: Activity;
   const transport = new CountingTransport(sandbox);
@@ -87,21 +94,21 @@ export function openProbe(sandbox: Sandbox, budget: ProbeBudget = DEFAULT_BUDGET
     if (sourceReader?.key !== key) sourceReader = { key, archive: archiveFor(input.binding, action => action()) };
     return sourceReader.archive.read(input);
   };
-  let store = new ProbeStore(resourcesOf(sandbox), sandbox.storeId, bindingOf(sandbox), false, readSource, sandbox.appId, queryRequest);
+  let store = preparationOpen(sandbox,() => new ProbeStore(resourcesOf(sandbox), sandbox.storeId, bindingOf(sandbox), false, readSource, sandbox.appId, queryRequest));
   if (selectedBinding) {
     try {
       const source = store.sessionSource(binding);
       store.close();
-      store = new ProbeStore({ ...resourcesOf(sandbox), source }, sandbox.storeId, binding, false, readSource, sandbox.appId, queryRequest);
+      store = preparationOpen(sandbox,() => new ProbeStore({ ...resourcesOf(sandbox), source }, sandbox.storeId, binding, false, readSource, sandbox.appId, queryRequest));
     } catch (error) { try { store.close(); } catch {} throw error; }
   }
-  binding = store.currentBinding(binding.sessionId);
   function archiveFor(sourceBinding: Binding, gate: <T>(action: () => T) => T, journal?: ArchiveJournal): CliArchive {
     const source = store.sessionSource(sourceBinding);
     return new CliArchive({ ...sandbox, sourceName: basename(source.path), archiveIdentity: source.identity,
       fixture: { ...sandbox.fixture, ...sourceBinding } }, gate, journal);
   }
   try {
+    binding = store.currentBinding(binding.sessionId);
     if (typeof registration === 'string') activity = store.claimChild(registration);
     else if (registration && 'newOwner' in registration) activity = store.registerNewOwner(registration.newOwner);
     else activity = store.register(registration);
@@ -116,6 +123,6 @@ export function openProbe(sandbox: Sandbox, budget: ProbeBudget = DEFAULT_BUDGET
       : new ProbeSession(store, activity, { version: API_VERSION, binding, source: archive, transport }, budget, recovery);
     return { store, activity, archive, transport, binding,
       get session() { return session ??= new ProbeSession(store, activity, { version: API_VERSION, binding, source: archive, transport }, budget, recovery); },
-      close: () => { try { session?.close(); } finally { store.close(); } } };
+      close: () => { try { session?.close(); } finally { try { store.close(); } finally { release?.(); release = undefined; } } } };
   } catch (error) { store.close(); throw error; }
 }

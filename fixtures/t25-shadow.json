@@ -1,0 +1,240 @@
+{
+  "schema": "euler-synthetic-shadow@1",
+  "installId": "synthetic-shadow-install",
+  "selector": "selected-project-sessions",
+  "policy": {
+    "version": "explicit-owner-project@1",
+    "bindings": [
+      {
+        "authority": "synthetic-project-owner",
+        "scope": "project",
+        "project": "release-checklist"
+      }
+    ],
+    "carriers": [
+      {
+        "session": "primary",
+        "path": "primary/session.jsonl"
+      },
+      {
+        "session": "secondary",
+        "path": "secondary/session.jsonl"
+      }
+    ]
+  },
+  "messages": [
+    {
+      "session": "primary",
+      "id": "decision",
+      "text": "Decision: use Juniper as the label for the synthetic release checklist."
+    },
+    {
+      "session": "primary",
+      "id": "format",
+      "text": "Record each synthetic checklist result on its own line."
+    },
+    {
+      "session": "secondary",
+      "id": "format",
+      "text": "Record each synthetic checklist result on its own line."
+    },
+    {
+      "session": "unselected",
+      "id": "format",
+      "text": "Record each synthetic checklist result on its own line."
+    },
+    {
+      "session": "primary",
+      "id": "unregistered",
+      "text": "Unregistered source message outside selected byte ranges."
+    },
+    {
+      "session": "primary",
+      "id": "no-hash",
+      "text": "Synthetic negative sample: no-hash."
+    },
+    {
+      "session": "primary",
+      "id": "bad-hash",
+      "text": "Synthetic negative sample: bad-hash."
+    },
+    {
+      "session": "primary",
+      "id": "no-owner",
+      "text": "Synthetic negative sample: no-owner."
+    },
+    {
+      "session": "secondary",
+      "id": "cwd",
+      "text": "Synthetic negative sample: cwd."
+    },
+    {
+      "session": "secondary",
+      "id": "path",
+      "text": "Synthetic negative sample: path."
+    },
+    {
+      "session": "secondary",
+      "id": "prefix",
+      "text": "Synthetic negative sample: prefix."
+    },
+    {
+      "session": "secondary",
+      "id": "ecosystem",
+      "text": "Synthetic negative sample: ecosystem."
+    },
+    {
+      "session": "secondary",
+      "id": "universe",
+      "text": "Synthetic negative sample: universe."
+    },
+    {
+      "session": "secondary",
+      "id": "wrong-owner",
+      "text": "Synthetic decision of a different owner."
+    }
+  ],
+  "manifest": [
+    {
+      "session": "primary",
+      "id": "decision",
+      "authority": "synthetic-project-owner",
+      "scope": "project",
+      "project": "release-checklist"
+    },
+    {
+      "session": "primary",
+      "id": "format",
+      "authority": "synthetic-project-owner",
+      "scope": "project",
+      "project": "release-checklist"
+    },
+    {
+      "session": "secondary",
+      "id": "format",
+      "authority": "synthetic-project-owner",
+      "scope": "project",
+      "project": "release-checklist"
+    },
+    {
+      "session": "unselected",
+      "id": "format",
+      "authority": "synthetic-project-owner",
+      "scope": "project",
+      "project": "release-checklist",
+      "selector": "not-selected"
+    },
+    {
+      "session": "primary",
+      "id": "missing-record",
+      "authority": "synthetic-project-owner",
+      "scope": "project",
+      "project": "release-checklist"
+    },
+    {
+      "session": "primary",
+      "id": "no-hash",
+      "authority": "synthetic-project-owner",
+      "scope": "project",
+      "project": "release-checklist",
+      "omitHash": true
+    },
+    {
+      "session": "primary",
+      "id": "bad-hash",
+      "authority": "synthetic-project-owner",
+      "scope": "project",
+      "project": "release-checklist",
+      "corruptHash": true
+    },
+    {
+      "session": "primary",
+      "id": "no-owner",
+      "authority": null,
+      "scope": "project",
+      "project": "release-checklist"
+    },
+    {
+      "session": "secondary",
+      "id": "wrong-owner",
+      "authority": "other-synthetic-owner",
+      "scope": "project",
+      "project": "release-checklist"
+    },
+    {
+      "session": "secondary",
+      "id": "cwd",
+      "authority": "synthetic-project-owner",
+      "scope": "cwd",
+      "project": "/synthetic/release-checklist"
+    },
+    {
+      "session": "secondary",
+      "id": "path",
+      "authority": "synthetic-project-owner",
+      "scope": "project",
+      "project": "/synthetic/release-checklist"
+    },
+    {
+      "session": "secondary",
+      "id": "prefix",
+      "authority": "synthetic-project-owner",
+      "scope": "project",
+      "project": "release-checklist-copy"
+    },
+    {
+      "session": "secondary",
+      "id": "ecosystem",
+      "authority": "synthetic-project-owner",
+      "scope": "ecosystem",
+      "project": "release-checklist"
+    },
+    {
+      "session": "secondary",
+      "id": "universe",
+      "authority": "synthetic-project-owner",
+      "scope": "universe",
+      "project": "release-checklist"
+    },
+    {
+      "session": "primary",
+      "id": "decision",
+      "authority": "synthetic-project-owner",
+      "scope": "project",
+      "project": "release-checklist"
+    }
+  ],
+  "legacy": {
+    "memories": [
+      "Synthetic legacy memory; never rebuild this as a fact."
+    ],
+    "user_memories": [
+      "Synthetic historical user memory; not an owner binding."
+    ],
+    "notes": [
+      "Synthetic private note; not source evidence."
+    ],
+    "summaries": [
+      "Synthetic summary; never a substitute for missing raw bytes."
+    ]
+  },
+  "truncatedDecisions": [
+    "Decision: mark sample 01.",
+    "Decision: mark sample 02.",
+    "Decision: mark sample 03.",
+    "Decision: mark sample 04.",
+    "Decision: mark sample 05.",
+    "Decision: mark sample 06.",
+    "Decision: mark sample 07.",
+    "Decision: mark sample 08.",
+    "Decision: mark sample 09.",
+    "Decision: mark sample 10.",
+    "Decision: mark sample 11.",
+    "Decision: mark sample 12.",
+    "Decision: mark sample 13.",
+    "Decision: mark sample 14.",
+    "Decision: mark sample 15.",
+    "Decision: mark sample 16.",
+    "Decision: mark sample 17."
+  ]
+}

@@ -1,6 +1,7 @@
-import { closeSync, fsyncSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { closeSync, fsyncSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, readdirSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
+import { acquirePreparationWriter, checkedPreparation, preparationOpen, withShadowPaths, type ShadowLayout } from './shadow-stage.ts';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { check, sha256 } from '@euler/core';
 import fixtureData from '../../../fixtures/first-turn.json' with { type: 'json' };
@@ -88,6 +89,18 @@ function createDisposable<B extends Binding>(identity: B & Omit<Fixture, keyof B
     mkdirSync(path, { mode: 0o700 }); // Existing identities are opened, never reset.
     root = realpathSync(path);
   }
+  return initializeDisposable(root, appId, identity, sessionBinding);
+}
+
+export function initializePreparation(layout:ShadowLayout,appId:string) {
+  check(/^euler-t25-[a-f0-9]{64}$/.test(appId),'shadow-preparation-required');
+  return withShadowPaths(layout,undefined,() => {
+    check(readdirSync(layout.stage).length === 0,'shadow-stage-not-empty');
+    return initializeDisposable(layout.stage,appId,fixture,undefined,(sandbox,open) => withShadowPaths(layout,sandbox,open));
+  });
+}
+/** Only callers that have already reserved the root may initialize it. */
+function initializeDisposable<B extends Binding>(root: string, appId: string, identity: B & Omit<Fixture, keyof Binding>, sessionBinding?: B, guardOpen?: (sandbox: Sandbox<B>, open: () => ProbeStore) => ProbeStore): Sandbox<B> {
   const archive = join(root, 'session.jsonl');
   const store = join(root, appId === 'euler' ? 'probe.sqlite' : 'store.sqlite3');
   writeFileSync(archive, JSON.stringify({ schema: 'cli-session@1', binding: bindingOf({ fixture: identity } as Sandbox<B>) }) + '\n', { flag: 'wx', mode: 0o600 });
@@ -107,7 +120,8 @@ function createDisposable<B extends Binding>(identity: B & Omit<Fixture, keyof B
     rootIdentity: fileIdentity(root), archiveIdentity: fileIdentity(archive), storeIdentity: fileIdentity(store),
     fixtureDigest, fixture: identity, ...(sessionBinding ? { sessionBinding } : {}),
   };
-  const initialized = new ProbeStore(resourcesOf(sandbox), sandbox.storeId, bindingOf(sandbox), true, undefined, appId);
+  const open = () => new ProbeStore(resourcesOf(sandbox), sandbox.storeId, bindingOf(sandbox), true, undefined, appId);
+  const initialized = guardOpen ? guardOpen(sandbox,open) : open();
   initialized.close();
   const { fixture: _fixture, ...manifest } = sandbox;
   writeFileSync(join(root, 'sandbox.json'), JSON.stringify(manifest) + '\n', { flag: 'wx', mode: 0o600 });
@@ -117,8 +131,12 @@ function createDisposable<B extends Binding>(identity: B & Omit<Fixture, keyof B
 }
 
 export function createSandboxSession(sandbox: Sandbox, binding: Binding): void {
-  sandbox = openSandbox(sandbox.root);
-  const store = new ProbeStore(resourcesOf(sandbox), sandbox.storeId, bindingOf(sandbox), false, undefined, sandbox.appId);
+  sandbox = refreshSandbox(sandbox);
+  const release = acquirePreparationWriter(sandbox);
+  try { bindSandboxSession(sandbox,binding); } finally { release?.(); }
+}
+function bindSandboxSession(sandbox:Sandbox,binding:Binding) {
+  const store = preparationOpen(sandbox,() => new ProbeStore(resourcesOf(sandbox), sandbox.storeId, bindingOf(sandbox), false, undefined, sandbox.appId));
   try {
     const activity = store.register();
     store.withActivity(activity, () => {
@@ -131,6 +149,11 @@ export function createSandboxSession(sandbox: Sandbox, binding: Binding): void {
       syncDirectory(sandbox.root);
     });
   } finally { store.close(); }
+}
+
+// Harness-issued objects can revalidate their entire isolated resource set; paths alone never acquire this capability.
+export function refreshSandbox(sandbox: Sandbox): Sandbox {
+  return checkedPreparation(sandbox) ?? openSandbox(sandbox.root);
 }
 
 export function openSandbox(path: string): Sandbox {
