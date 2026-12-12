@@ -7,6 +7,7 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { loopbackProvider } from './support/loopback-provider.ts';
 import type { SourceAck } from '@euler/core';
 import { AGENT_BUDGET } from '../src/agent-cli.ts';
 import { startCli, sendCommand } from '../src/process-driver.ts';
@@ -46,7 +47,8 @@ test('ordinary CLI continues an unbound raw owner agreement and stays live with 
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const start = (args: string[]) => {
     const cli = startCli(['session', '--sandbox', sandbox.root, ...args], 150000, undefined,
-      { ...process.env, EULER_SCOPE_TEST_KEY: 'synthetic-scope-only', ...(args.length ? {
+      { ...process.env, ...(args.length ? {
+        ...loopbackProvider(args[1]!, 'synthetic-scope-only'),
         T13_PREREQUISITE_FIXTURE: 'accept', T13_PREREQUISITE_TARGETS: 'session,capture', NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${new URL('./support/capture-prerequisite-fixture.mjs', import.meta.url).href}`,
       } : {}) });
     clients.push(cli); return cli;
@@ -97,7 +99,8 @@ test('ordinary CLI resumes untyped capture through HTTP proposal and independent
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const start = (args: string[]) => {
     const cli = startCli(['session', '--sandbox', sandbox.root, ...args], 150000, undefined,
-      { ...process.env, EULER_SCOPE_TEST_KEY: 'synthetic-scope-only', ...(args.length ? {
+      { ...process.env, ...(args.length ? {
+        ...loopbackProvider(args[1]!, 'synthetic-scope-only'),
         T13_PREREQUISITE_FIXTURE: 'accept', T13_PREREQUISITE_TARGETS: 'session,capture', NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${new URL('./support/capture-prerequisite-fixture.mjs', import.meta.url).href}`,
       } : {}) });
     clients.push(cli); return cli;

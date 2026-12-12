@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { sha256 } from '@euler/core';
 import { AGENT_BUDGET } from '../apps/cli/src/agent-cli.ts';
+import { loopbackProvider } from '../apps/cli/test/support/loopback-provider.ts';
 import { startCli } from '../apps/cli/src/process-driver.ts';
 
 assert.equal(process.platform, 'win32', 'Windows native file evidence requires Windows');
@@ -34,7 +35,7 @@ const route = { provider: 'fixture', model: 't54-loopback', authNamespace: 'synt
   authorization: 'synthetic-test-only', budget: AGENT_BUDGET };
 const config = join(configDir, 'route.json'); writeFileSync(config, JSON.stringify(route));
 const fixtureHash = sha256(readFileSync(new URL(import.meta.url)));
-const env = { ...process.env, EULER_T54_TEST_KEY: 'synthetic-loopback-only' };
+const env = { ...process.env, ...loopbackProvider(config, 'synthetic-loopback-only') };
 const clients: ReturnType<typeof startCli>[] = [];
 function start(name: string, args: string[]) {
   writeFileSync(join(directory, `${name}-command.json`), JSON.stringify(args));

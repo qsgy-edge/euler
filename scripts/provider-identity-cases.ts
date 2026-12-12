@@ -69,9 +69,11 @@ export async function measureProviderIdentities(directory: string) {
         let attempt: RequestAttempt | undefined, observed: TransportObservation | undefined;
         const count = transport.count;
         try {
-          for await (const event of transport.stream(prepared, AbortSignal.timeout(10000), (payload, adapterVersion) => {
+          for await (const event of transport.stream(prepared, AbortSignal.timeout(10000), (outbound, adapterVersion) => {
             assert.equal(attempt, undefined);
-            attempt = run.startModel(prepared, payload, adapterVersion); assert.equal(run.maySend(attempt.attemptId, payload), true); return attempt;
+            assert.equal(outbound, prepared);
+            attempt = run.startModel(prepared, prepared.payload, adapterVersion);
+            assert.equal(run.maySend(attempt.attemptId, prepared.payload), true); return attempt;
           }, observation => { observed = observation; })) run.finishModel(attempt!.attemptId, event.reply);
         } finally {
           if (transport.count === count) replies.pop();
@@ -108,7 +110,7 @@ export async function measureProviderIdentities(directory: string) {
               estimatedTokens: Buffer.byteLength(payload), budget,
               zones: { p0: Buffer.byteLength(JSON.stringify(value.p0)), p1: 2, p2: 2, p3: Buffer.byteLength(JSON.stringify(value.p3)) },
               selection: [{ ordinal: 0, hash: intent.goalInput.hash, reason: 'mandatory-source' }], degradation: 'none' });
-            return { assemblyId: assembly.assemblyId, payload, payloadHash: sha256(payload) };
+            return { assemblyId: assembly.assemblyId, payload, payloadHash: sha256(payload), target: route };
           };
           let current = assemble(neutral);
           const sender: Sender = { runId, nextModel: () => current,

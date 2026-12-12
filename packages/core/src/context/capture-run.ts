@@ -208,7 +208,8 @@ export class CaptureRun {
       intent: ledger.run.intent, payload, payloadHash: sha256(payload), byteLength: bytes, estimatedTokens: bytes,
       budget: this.#budget, zones: { p0: Buffer.byteLength(policy), p1: 0, p2: 0, p3: bytes - Buffer.byteLength(policy) },
       selection: sources.map((ref, index) => ({ ordinal: index, hash: ref.hash, reason: 'mandatory-source' })), degradation: 'none' });
-    const request = { assemblyId: assembly.assemblyId, payload, payloadHash: sha256(payload) };
+    const request = Object.freeze({ assemblyId: assembly.assemblyId, payload, payloadHash: sha256(payload),
+      target: Object.freeze({ provider: route.provider, model: route.model, route: route.route, authNamespace: route.authNamespace }) });
     this.#prepared = { request, route: routeBytes, phase, ordinal };
     return request;
   }

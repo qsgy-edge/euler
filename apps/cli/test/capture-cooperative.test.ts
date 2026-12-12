@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { promisify } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { loopbackProvider } from './support/loopback-provider.ts';
 import { sha256 } from '@euler/core';
 import { AGENT_BUDGET } from '../src/agent-cli.ts';
 import { createSandbox, resourcesOf } from '../src/sandbox.ts';
@@ -86,7 +87,7 @@ test('agent rechecks Info for a batch committed while the first HTTP response is
       contextWindow: 32000, maxTokens: 1024, budget: AGENT_BUDGET, authorization: 'synthetic-test-only' }));
     const child = await new Promise<{ code: number | null; stdout: string; stderr: string }>(resolve => {
       execFile(process.execPath, ['apps/cli/src/main.ts', 'agent', '--scenario', 'real', '--sandbox', sandbox.root, '--transport-config', configPath],
-        { encoding: 'utf8', timeout: 150000, maxBuffer: 4 * 1024 * 1024, env: { ...process.env, T14_INFO_TEST_TOKEN: 'SYNTHETIC-INFO-TOKEN' } },
+        { encoding: 'utf8', timeout: 150000, maxBuffer: 4 * 1024 * 1024, env: { ...process.env, ...loopbackProvider(configPath, 'SYNTHETIC-INFO-TOKEN') } },
         (error, stdout, stderr) => resolve({ code: error ? typeof error.code === 'number' ? error.code : null : 0, stdout, stderr }));
     });
     assert.equal(receiverError, undefined);
@@ -161,7 +162,7 @@ for (const command of ['capture-drain', 'agent', 'remember']) test(`${command} w
     const run = async () => {
       const child = startCli([command, '--sandbox', sandbox.root, '--capture-config', configPath,
         ...(command === 'agent' ? ['--scenario', 'plain'] : [])], 150000, undefined,
-      { ...process.env, T14_CAPTURE_INFO_TOKEN: 'SYNTHETIC-CAPTURE-INFO-TOKEN',
+      { ...process.env, ...loopbackProvider(configPath, 'SYNTHETIC-CAPTURE-INFO-TOKEN'),
         T13_PREREQUISITE_FIXTURE: 'accept', T13_PREREQUISITE_TARGETS: 'capture', NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${new URL('./support/capture-prerequisite-fixture.mjs', import.meta.url).href}` });
       try {
         await child.waitFor('capture-queue');
@@ -248,7 +249,7 @@ test('the configured worker consumes ordinary jobs at startup and agent_end over
     writeFileSync(configPath, JSON.stringify({ provider: 'synthetic-http', model: 'capture-http-test',
       baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}`, authNamespace: 'synthetic-http', credentialEnv: 'T13_TEST_TOKEN',
       contextWindow: 32000, maxTokens: 1024, budget: { ...AGENT_BUDGET, maxModelAttempts: 8 }, authorization: 'synthetic-test-only', captureCapability: 'standard' }));
-    const env = { ...process.env, T13_TEST_TOKEN: 'SYNTHETIC-CAPTURE-TOKEN' };
+    const env = { ...process.env, ...loopbackProvider(configPath, 'SYNTHETIC-CAPTURE-TOKEN') };
     const result = await promisify(execFile)(process.execPath,
       ['apps/cli/src/main.ts', 'agent', '--sandbox', sandbox.root, '--scenario', 'tool', '--capture-config', configPath],
       { encoding: 'utf8', env, timeout: 150000, maxBuffer: 4 * 1024 * 1024 });
