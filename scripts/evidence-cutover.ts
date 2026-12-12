@@ -61,16 +61,25 @@ export async function runCase(point:Checkpoint,persistent=false) {
     boot(site,'old-request');
     const exit = await killAt(site,point);
     writeFileSync(join(evidence,'exit.json'),JSON.stringify(exit),{flag:'wx'});
-    const before = boot(site,'inspect');
-    assert.equal(before.configured,'mc');
+    const startup = {configured:'mc' as const,resident:[]};
+    const before = boot(site,'inspect',undefined,startup);
+    writeFileSync(join(evidence,'startup.json'),JSON.stringify({startup,owner:before.owner,epoch:before.epoch,phase:before.phase}),{flag:'wx'});
     await snapshot(site,'before');
     const receiver = join(evidence,'receiver.jsonl');
     copyFileSync(receiver,join(evidence,'before.jsonl'));
-    if (preCommit.includes(point)) {
-      assert.equal(boot(site,'cancel').phase,'open');
+    const cancellation = preCommit.includes(point) ? boot(site,'cancel') : null;
+    if (cancellation) {
+      const control = new DatabaseSync(join(root,'cutover.sqlite'),{readOnly:true});
+      try { await backup(control,join(evidence,'cancelled.sqlite')); } finally { control.close(); }
       boot(site,'commit');
     }
-    assert.throws(() => boot(site,'cancel'),/already-committed/);
+    let rejection:string|null = null;
+    try { boot(site,'cancel'); } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      rejection = error.message;
+    }
+    writeFileSync(join(evidence,'cancel.json'),JSON.stringify({cancellation,rejection}),{flag:'wx'});
+    assert.equal(rejection,'already-committed');
     const paused = ['hook','assembly','started','received'].includes(point);
     if (paused) assert.throws(() => boot(site,'send'),/paused/);
     assert.deepEqual(readFileSync(receiver),readFileSync(join(evidence,'before.jsonl')));

@@ -49,8 +49,8 @@ export async function prepareCutover(persistent = false) {
     const db = new DatabaseSync(path);
     try {
       db.prepare('ATTACH DATABASE ? AS guard').run(fence);
-      db.exec('CREATE TABLE guard.fence(id INTEGER PRIMARY KEY CHECK(id=1), digest TEXT NOT NULL) STRICT');
-      db.prepare('INSERT INTO guard.fence VALUES(1,?)').run(digest(anchor));
+      db.exec('CREATE TABLE guard.fence(id INTEGER PRIMARY KEY CHECK(id=1), digest TEXT NOT NULL, admitted TEXT NOT NULL) STRICT');
+      db.prepare('INSERT INTO guard.fence VALUES(1,?,?)').run(digest(anchor),digest([]));
       db.exec(ddl);
       db.prepare("INSERT INTO owner VALUES(1,?,'mc',1,'open')").run(digest(anchor));
     } finally { db.close(); }
@@ -85,14 +85,18 @@ export function boot(site:Site, command:Command, checkpoint:(point:Checkpoint)=>
       for (const schema of ['main','guard']) {
         check(db.prepare(`PRAGMA ${schema}.journal_mode`).get()?.journal_mode === 'delete','cutover-journal');
       }
+      const admitted = () => db.prepare('SELECT attempt FROM legacy ORDER BY attempt').all();
       function read() {
         sameFile(path,site.identity);
         sameFile(join(layout.stage,'store.sqlite3'),receipt.database.identity);
         sameFile(fence,site.fenceIdentity);
         sameFile(join(layout.evidence,'receiver.jsonl'),site.receiverIdentity);
-        const veto = db.prepare('SELECT digest FROM guard.fence WHERE id=1').get()?.digest;
+        const guard = db.prepare('SELECT digest,admitted FROM guard.fence WHERE id=1').get();
+        const veto = guard?.digest;
+        const attempts = admitted();
+        check(guard?.admitted === digest(attempts),'legacy-set-gap');
         const requests = observeStore(site,sandbox.appId);
-        const oldDispatches = Number(db.prepare('SELECT count(*) n FROM legacy').get()!.n);
+        const oldDispatches = attempts.length;
         const isolatedSet = db.prepare("SELECT attempt FROM legacy WHERE status='isolated' ORDER BY attempt").all();
         const isolated = isolatedSet.length;
         const lifecycle = {synthetic:true,anchorDigest,storeId,...binding,oldOwner:'mc',newOwner:'euler',oldEpoch:1,newEpoch:2,
@@ -172,13 +176,18 @@ export function boot(site:Site, command:Command, checkpoint:(point:Checkpoint)=>
       qualify();
       if (command === 'inspect') return current;
       if (command === 'old-request') {
-        check(current.phase === 'open','admission-closed');
+        db.exec('BEGIN IMMEDIATE');
+        check(read().phase === 'open','admission-closed');
         db.exec("INSERT INTO legacy(status) VALUES('unknown-sent')");
+        db.prepare('UPDATE guard.fence SET admitted=? WHERE id=1').run(digest(admitted()));
+        db.exec('COMMIT');
         return read();
       }
       db.exec("UPDATE owner SET phase='closed'");
       checkpoint('quiesce');
-      db.exec("UPDATE legacy SET status='isolated' WHERE status='unknown-sent'");
+      db.exec('BEGIN IMMEDIATE');
+      check(read().phase === 'closed','admission-closed');
+      db.exec("UPDATE legacy SET status='isolated' WHERE status='unknown-sent'; COMMIT");
       if (command === 'cancel') {
         qualify();
         db.exec('BEGIN IMMEDIATE');

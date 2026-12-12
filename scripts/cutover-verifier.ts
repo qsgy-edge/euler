@@ -7,11 +7,13 @@ import { fileIdentity, sha256 } from '@euler/core';
 import { inspectShadowLayout } from '../apps/cli/src/shadow-stage.ts';
 import type { Site, Checkpoint } from './cutover.ts';
 
-const artifacts = ['exit.json','stdout','stderr','receipt.json','gate.json','snapshot.json','before.jsonl','receiver.jsonl',
+const artifacts = ['startup.json','cancel.json','exit.json','stdout','stderr','receipt.json','gate.json','snapshot.json','before.jsonl','receiver.jsonl',
   ...['before','after'].flatMap(stage => ['cutover','fence','store'].map(name => `${stage}-${name}.sqlite`))];
 export function inventory(site:Site) {
   inspectShadowLayout(site.layout);
-  return artifacts.map(name => {
+  const cancelled = JSON.parse(readFileSync(join(site.layout.evidence,'cancel.json'),'utf8')).cancellation;
+  const names = cancelled ? [...artifacts,'cancelled.sqlite'] : artifacts;
+  return names.map(name => {
     const path = join(site.layout.evidence,name);
     fileIdentity(path);
     return {name,hash:sha256(readFileSync(path))};
@@ -35,6 +37,21 @@ export function verifyCase(input:{site:Site;point:Checkpoint;files:ReturnType<ty
   assert.equal(digest(JSON.parse(read('gate.json'))),gateDigest);
   const anchor = digest({binding,receiptDigest,gateDigest,storeId});
   const committed = !['quiesce','exit','before','during'].includes(point);
+  const startup = JSON.parse(read('startup.json'));
+  assert.deepEqual(startup.startup,{configured:'mc',resident:[]});
+  const {cancellation,rejection} = JSON.parse(read('cancel.json'));
+  assert.equal(rejection,'already-committed');
+  if (committed) assert.equal(cancellation,null);
+  else {
+    const db = new DatabaseSync(pathToFileURL(join(site.layout.evidence,'cancelled.sqlite')).href+'?immutable=1',{readOnly:true});
+    try {
+      const row = db.prepare('SELECT * FROM owner').get()!;
+      assert.deepEqual([row.name,row.epoch,row.phase,row.binding],['mc',1,'open',anchor]);
+      assert.deepEqual([cancellation.owner,cancellation.epoch,cancellation.phase,cancellation.lifecycle],['mc',1,'open',null]);
+      assert.equal(db.prepare('SELECT 1 FROM lifecycle').get(),undefined);
+      assert.equal(db.prepare("SELECT count(*) AS n FROM legacy WHERE status='isolated'").get()?.n,1);
+    } finally { db.close(); }
+  }
   const paused = ['hook','assembly','started','received'].includes(point);
   const delivered = Number(['received','finished'].includes(point));
   function observe(stage:'before'|'after') {
@@ -47,11 +64,13 @@ export function verifyCase(input:{site:Site;point:Checkpoint;files:ReturnType<ty
       }
       const owner = db.prepare('SELECT * FROM cutover.owner').get()!;
       assert.equal(owner.binding,anchor);
+      if (!after) assert.deepEqual([startup.owner,startup.epoch,startup.phase],[owner.name,owner.epoch,owner.phase]);
       assert.equal(owner.name,euler ? 'euler':'mc');
       assert.equal(owner.epoch,after && paused ? 3 : euler ? 2 : 1);
       assert.equal(owner.phase,euler ? 'active' : point === 'quiesce' ? 'closed':'detached');
       const legacy = db.prepare('SELECT * FROM cutover.legacy').all();
       assert.equal(legacy.length,1);
+      assert.equal(db.prepare('SELECT admitted FROM fence.fence').get()?.admitted,digest([{attempt:legacy[0]!.attempt}]));
       assert.equal(legacy[0]?.status,after || point !== 'quiesce' ? 'isolated':'unknown-sent');
       const event = db.prepare('SELECT body FROM cutover.lifecycle').get();
       assert.equal(!!event,euler);

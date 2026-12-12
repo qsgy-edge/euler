@@ -131,3 +131,14 @@ test('offline verifier rejects changed receiver bytes and relabelled crash evide
   writeFileSync(join(result.site.layout.evidence,'receiver.jsonl'),'');
   assert.throws(() => verifyCase(result));
 });
+
+test('replacing an admitted attempt at quiesce cannot change the isolated set across restarts', async t => {
+  const site = await prepareTestSite(t);
+  boot(site,'old-request');
+  assert.throws(() => boot(site,'commit',point => {
+    if (point !== 'quiesce') return;
+    const db = new DatabaseSync(join(site.layout.root,'cutover.sqlite'));
+    try { db.exec('UPDATE legacy SET attempt=2'); } finally { db.close(); }
+  }),/legacy-set-gap/);
+  assert.throws(() => boot(site,'cancel'),/legacy-set-gap/);
+});
