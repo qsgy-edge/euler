@@ -678,7 +678,7 @@ Windows [合成对照](../../apps/cli/test/provider-binding.test.ts)使用同一
 |---|---|
 | 1–12：四条件 | `initial` 首包原账为 `unknown-sent`，续测首步是离线回放，不能判为整轮端到端通过。另三组各自有三个真实 HTTP attempt。`repeat`、`p3-change` 的首包仅动态尾部不同，稳定前缀均为 3,722 字节；`fresh-window` 第三包引入 P1，前缀变为 4,207 字节，window、epoch、assembly 均更新。 |
 | 13–15：工具 schema/order | 仅将 `controlled_echo` 的 `maxLength` 从 1024 改为 1023 或仅反转工具顺序。三份稳定前缀摘要、assembly 各异。底层 Host 账本没有 `cacheEpoch`，不证明运行中热改工具表。 |
-| 16–17：显式重试 | 首次收到完整官方 200 后，本机向传输层交付 503；显式再发同一 payload，原 assembly 的 ordinal 从 1 到 2。上游两次都是 200；不代表真实上游故障或自动重发。 |
+| 16–17：Host 账本显式重试 | 仅验 Host-ledger fixture，不是 `AgentRun` 重试。首次收到完整官方 200 后，本机向传输层交付 503；显式再发同一 payload，原 assembly 的 ordinal 从 1 到 2。上游两次都是 200；不代表真实上游故障或自动重发。 |
 | 18–19：同前缀换窗 | P0/P1、namespace 及 3,722 字节稳定前缀相同；新 window、新 epoch。 |
 | 20–23：AGENTS | 对照与变更首包相同。对照前缀不变；修改组同一窗口中旧 epoch 失效（seq 15）早于下一次发送登记（seq 19）。 |
 | 24–26：Skill 释放 | 同一任务续接时请求体和 instruction snapshot 相同；显式结束后新任务移除 Skill，guidance epoch 依次为 1/1/2，稳定前缀从 6,450 降至 5,048 字节。不同 run 不主张复用同一模型请求 epoch。 |
