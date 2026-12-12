@@ -352,12 +352,23 @@ function compare(snapshotDigest: string, projectId: string, scenario: Scenario, 
     control, treatment, classification, verdict: classification === 'regression' ? 'FAIL' : classification === 'inconclusive' ? 'INCONCLUSIVE' : 'PASS' };
 }
 export function runShadowPairs(sandbox: Sandbox, evidenceDir: string, snapshotDigest: string) {
+  return runPairs(sandbox,evidenceDir,snapshotDigest,scenarioNames);
+}
+
+/** Re-run only the registered first-request control/treatment for a disposable cutover. */
+export function firstRequestGate(sandbox: Sandbox, evidenceDir: string, snapshotDigest: string) {
+  const pair = runPairs(sandbox,evidenceDir,snapshotDigest,['first']).pairs[0]!;
+  check(pair.verdict === 'PASS' && !pair.treatment.hardGates.length && !pair.control.hardGates.length,'synthetic-gate');
+  return pair;
+}
+
+function runPairs(sandbox: Sandbox, evidenceDir: string, snapshotDigest: string, selected: readonly Scenario[]) {
   const root = evidenceRoot(sandbox, evidenceDir);
   check(readdirSync(root).length === 0, 'shadow-evidence-not-empty');
   check(/^[a-f0-9]{64}$/.test(snapshotDigest), 'shadow-snapshot-digest');
   const gold = preparedDecision(sandbox, snapshotDigest), project = join(root, 'project');
   mkdirSync(project, { mode: 0o700 }); newFile(join(project, 'AGENTS.md'), rule);
-  return { pairs: scenarioNames.map(scenario => compare(snapshotDigest, sandbox.fixture.projectId!, scenario,
+  return { pairs: selected.map(scenario => compare(snapshotDigest, sandbox.fixture.projectId!, scenario,
     runArm(sandbox, root, snapshotDigest, scenario, 'control', gold), runArm(sandbox, root, snapshotDigest, scenario, 'treatment', gold))) };
 }
 

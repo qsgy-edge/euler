@@ -32,7 +32,8 @@
     "evidence:provider": "node scripts/evidence-provider.ts",
     "evidence:session": "node scripts/evidence-session.ts",
     "evidence:scope": "node scripts/evidence-scope.ts",
-    "evidence:shadow": "node scripts/evidence-shadow.ts"
+    "evidence:shadow": "node scripts/evidence-shadow.ts",
+    "evidence:cutover": "node scripts/evidence-cutover.ts"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
