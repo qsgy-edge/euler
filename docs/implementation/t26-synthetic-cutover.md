@@ -12,12 +12,13 @@
 
 ## Windows 观测
 
-实现 `d2343c994e5d3ed180737c4a3acdb23cca89a2a5`，Windows 10.0.28120 x64、Node v24.18.0、SQLite 3.53.1。本地 `artifacts/t26-d2343c9.json` SHA-256：`152d7f18899ed2d9a17d97b14144b47e450f6b29fb8ae9e833bb99cffc09e568`。`fixtures/first-turn.json` 和 `fixtures/t25-shadow.json` 的 SHA-256 分别为 `b281d60fc6c6a1c65a97f31b628d4e4ceeeea2a550400f05c04838fd6ae53d04`、`b375fde4bde9dda8283fb5330fafd49131175e82da5dcd19e47af702af64aa4a`。
+实现 `ac529198e12825aa0fdc5bf042ad014612063475`，Windows 10.0.28120 x64、Node v24.18.0、SQLite 3.53.1。本地 `artifacts/t26-ac52919.json` SHA-256：`0acff6096436136734f2091aa35da2b14785ef910f48055ceee4f793089c2ee6`。`fixtures/first-turn.json` 和 `fixtures/t25-shadow.json` 的 SHA-256 分别为 `b281d60fc6c6a1c65a97f31b628d4e4ceeeea2a550400f05c04838fd6ae53d04`、`b375fde4bde9dda8283fb5330fafd49131175e82da5dcd19e47af702af64aa4a`。
 
 | SIGKILL 检查点 | 重启 owner | 已交付次数 | 后续 |
 | --- | --- | ---: | --- |
 | quiesce、exit、before、during | MC / 1 | 0 | 复核后取消，再切换 |
 | after | Euler / 2 | 0 | 首次请求 |
+| opened（run 已创建，尚无 assembly） | Euler / 2 | 0 | 封存原 run，以关联的新 run 修复至 3 |
 | hook、assembly、started | Euler / 2 | 0 | 显式修复至 3 |
 | received | Euler / 2 | 1 | 旧尝试仍未知，显式修复至 3 |
 | finished | Euler / 2 | 1 | 正常新请求 |
