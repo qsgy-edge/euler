@@ -142,3 +142,13 @@ test('replacing an admitted attempt at quiesce cannot change the isolated set ac
   }),/legacy-set-gap/);
   assert.throws(() => boot(site,'cancel'),/legacy-set-gap/);
 });
+
+test('cancellation snapshot must preserve admitted identities even before inventory sealing', async t => {
+  const { runCase } = await import('../../../scripts/evidence-cutover.ts');
+  const { inventory, verifyCase } = await import('../../../scripts/cutover-verifier.ts');
+  const result = await runCase('during',true);
+  t.after(() => rmSync(result.site.layout.root,{recursive:true,force:true,maxRetries:5}));
+  const db = new DatabaseSync(join(result.site.layout.evidence,'cancelled.sqlite'));
+  try { db.exec('UPDATE legacy SET attempt=2'); } finally { db.close(); }
+  assert.throws(() => verifyCase({...result,files:inventory(result.site)}));
+});

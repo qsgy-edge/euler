@@ -39,6 +39,13 @@ export function verifyCase(input:{site:Site;point:Checkpoint;files:ReturnType<ty
   const committed = !['quiesce','exit','before','during'].includes(point);
   const startup = JSON.parse(read('startup.json'));
   assert.deepEqual(startup.startup,{configured:'mc',resident:[]});
+  // Each case admits exactly the first legacy request in a fresh database.
+  const admittedDigest = digest([{attempt:1}]);
+  function verifyLegacy(db:DatabaseSync, schema:'main'|'cutover', status:string) {
+    const rows = db.prepare(`SELECT attempt,status FROM ${schema}.legacy ORDER BY attempt`).all();
+    assert.equal(digest(rows.map(({attempt})=>({attempt}))),admittedDigest);
+    assert.equal(rows[0]?.status,status);
+  }
   const {cancellation,rejection} = JSON.parse(read('cancel.json'));
   assert.equal(rejection,'already-committed');
   if (committed) assert.equal(cancellation,null);
@@ -49,7 +56,8 @@ export function verifyCase(input:{site:Site;point:Checkpoint;files:ReturnType<ty
       assert.deepEqual([row.name,row.epoch,row.phase,row.binding],['mc',1,'open',anchor]);
       assert.deepEqual([cancellation.owner,cancellation.epoch,cancellation.phase,cancellation.lifecycle],['mc',1,'open',null]);
       assert.equal(db.prepare('SELECT 1 FROM lifecycle').get(),undefined);
-      assert.equal(db.prepare("SELECT count(*) AS n FROM legacy WHERE status='isolated'").get()?.n,1);
+      verifyLegacy(db,'main','isolated');
+      assert.equal(cancellation.pending.isolatedDigest,admittedDigest);
     } finally { db.close(); }
   }
   const paused = ['hook','assembly','started','received'].includes(point);
@@ -68,10 +76,8 @@ export function verifyCase(input:{site:Site;point:Checkpoint;files:ReturnType<ty
       assert.equal(owner.name,euler ? 'euler':'mc');
       assert.equal(owner.epoch,after && paused ? 3 : euler ? 2 : 1);
       assert.equal(owner.phase,euler ? 'active' : point === 'quiesce' ? 'closed':'detached');
-      const legacy = db.prepare('SELECT * FROM cutover.legacy').all();
-      assert.equal(legacy.length,1);
-      assert.equal(db.prepare('SELECT admitted FROM fence.fence').get()?.admitted,digest([{attempt:legacy[0]!.attempt}]));
-      assert.equal(legacy[0]?.status,after || point !== 'quiesce' ? 'isolated':'unknown-sent');
+      verifyLegacy(db,'cutover',after || point !== 'quiesce' ? 'isolated':'unknown-sent');
+      assert.equal(db.prepare('SELECT admitted FROM fence.fence').get()?.admitted,admittedDigest);
       const event = db.prepare('SELECT body FROM cutover.lifecycle').get();
       assert.equal(!!event,euler);
       const lifecycle = event ? JSON.parse(String(event.body)) : null;
@@ -79,7 +85,7 @@ export function verifyCase(input:{site:Site;point:Checkpoint;files:ReturnType<ty
         assert.equal(lifecycle.anchorDigest,anchor);
         assert.equal(lifecycle.sessionId,binding.sessionId);
         assert.equal(lifecycle.storeId,storeId);
-        assert.equal(lifecycle.isolatedDigest,digest([{attempt:legacy[0]!.attempt}]));
+        assert.equal(lifecycle.isolatedDigest,admittedDigest);
       }
       assert.equal(db.prepare('SELECT digest FROM fence.fence').get()?.digest,euler ? digest(lifecycle):anchor);
       assert.equal(db.prepare('SELECT store_id FROM store.schema_meta').get()?.store_id,storeId);
