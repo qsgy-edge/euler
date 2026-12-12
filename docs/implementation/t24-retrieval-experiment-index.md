@@ -78,6 +78,8 @@ A 为原系统策略；B 只增加“当已有项目约定、决定或偏好可�
 
 Windows `f66ed96`，普通 9 工具、新预览、实发一次。`deepseek-flash` 仅返回匹配的 `memory.cancel`，输出 338/512；Host 只执行一次，退出后预览仍为 `cancelled`，原记忆保持 revision 1。见[原包、账本与三份快照](t24-first-cli-acceptance.md#g3-官方明确取消端到端)。
 
+[官方开放取消对照](t24-first-cli-acceptance.md#g3-deepseek-官方开放取消对照)中，复述支的真实取消调用到达 Host，按原话拒绝；询问支和[单次复核](t24-first-cli-acceptance.md#g3-deepseek-官方询问支单次复核)仅返回只读工具。明确指令、复述均不能替代询问支的操作重验。
+
 ## G4 未发布原文恢复
 
 在 PR #65 合并 `c9e4e7b` 的 Windows 普通 CLI 上，用冻结的 G4 中文输入完成三次 Mistral 格式 loopback。旧会话存原文及简写记忆，发布来源数为 0。新会话绑定同项目后依次检索、用 `recordId` 显式展开、给出逐字引文和实际 locator／contentHash。首请求无原文，检索返回的记忆正文无完整引文，最终冻结请求带 108 bytes 原文。只读复核匹配 4 份脚本／计划摘要、6 份 wire 摘要，三次请求的 6008／9985／13179 bytes 与 JSON、SQLite 的 attempt 和 assembly 一致。离线原件在 `artifacts/t24-b3-g4-preflight/run-2026-11-12T09-18-03-242Z-bbe54633/`。
@@ -85,6 +87,12 @@ Windows `f66ed96`，普通 9 工具、新预览、实发一次。`deepseek-flash
 真实 G4 在 `49f8702` 用完原额度 3/3。首次直连在 21.662 秒返回 `ETIMEDOUT`，没有 HTTP 响应，账本为 `unknown-sent`。原件在 `artifacts/t24-b3-g4-real/run-real-2026-11-12T10-07-29-367Z-e1a2d033/`。[直连结果](https://github.com/qsgy-edge/euler/issues/25#issuecomment-6820744994)
 
 经授权改走本机现有代理后，剩余两次均 HTTP 200、`received`。模型 `memory.search` 命中，第二次冻结请求自动送达 108 bytes 原文及实际 locator／contentHash。跨会话 `eventId` 展开失败，`recordId` 调用在工具额度用尽后取消。run 停在 `budget-exhausted`，逐字引用及回答中的来源标识仍缺证。原件在 `artifacts/t24-b3-g4-proxy/run-real-2026-11-12T11-22-29-303Z-b2ec6c3a/`。[代理补测](https://github.com/qsgy-edge/euler/issues/25#issuecomment-6822273815)
+
+后续 [G4 两请求受控复验](t24-first-cli-acceptance.md#g4-两请求受控复验)在 `475fc45` 通过：第二包由验收适配器撤去工具，真实终答逐字引用并给出准确的两项来源标识。该结论限于受控路径，保留上面两批的原判。
+
+## G5 跨项目交接
+
+[真实目标接续](t24-first-cli-acceptance.md#g5-真实目标接续)与[来源变化对照](t24-first-cli-acceptance.md#g5-交接后来源变化对照)分列。前者使用同一合成 Store 的两个会话；后者用回环验证版本变化与历史归档失效。
 
 ## G7：xyapi 固定工具绑定
 
