@@ -14,6 +14,14 @@ Issue：[#25](https://github.com/qsgy-edge/euler/issues/25)。综合证据核对
 
 ## 被测身份与原始证据
 
+### PR #78 三平台复算
+
+[PR CI 48978584343](https://github.com/qsgy-edge/euler/actions/runs/48978584343/attempts/1) 的候选 `d040447` 与临时合并提交 `527b6eb` 共用 tree `e5cad3497b2e5ec224b6df211dbd1d6311d6b986`。Windows 1,276 通过、4 跳过；Ubuntu 和 macOS 各 1,184 通过、96 跳过；三平台均无失败或取消。三个 ZIP、57 份顶层收据（19 `pass`、38 `evidence-gap`）及 23,654 条文件摘要复核一致。X-06 另验 132 份合成崩溃原件，每平台保留 16 个未知结果，其中 4 个各有一个关联后继。合成接收器不能证明上游收讫。
+
+本机 `artifacts/t24-restore-78/` 留存 PR 原件，`artifacts/t24-ci-83164b3/recheck.json` 与原 `audit.json` 的 SHA-256 均为 `8fc4b7f2b5faa2e4908c0cc218cbb03cc82adf65619c4b07243f28333153c76e`，X-06 索引另见 `artifacts/t24-ci-83164b3/*-dispatch.json`。从该候选到实际合并 `83164b3` 仅五份文档变化，含[第五案余险接受](#pr-78-windows-info-恢复拒绝)。合并后 [push 48987189617](https://github.com/qsgy-edge/euler/actions/runs/48987189617/attempts/1) 仅核实 14/14 作业成功，未复算该次 ZIP。
+
+**DeepSeek 官方路由（2026-12-12）。** [缓存说明](https://api-docs.deepseek.com/guides/kv_cache)明确默认启用、命中不保证、闲置后自动清理；这些行为不能证明首发账户能主动关闭或强制冷重置，也不足以判为 `unsupported`。按 [X-14](../architecture/issues/12-build-evidence-experiment-matrix.md#x-14--provider-cache延迟与成本的真实边界)，两项仍为 `evidence-gap`。
+
 ### PR #77 三平台复算
 
 [PR #77](https://github.com/qsgy-edge/euler/pull/77) 的 head `c0eac06`、[PR CI 48961605886](https://github.com/qsgy-edge/euler/actions/runs/48961605886/attempts/1) 的临时合并提交 `1124fc0` 和实际合并提交 [`9197645`](https://github.com/qsgy-edge/euler/commit/91976457a35898868eb73fe026e85feb691ed749) 的 Git tree 均为 `cc6f5d7571208c1d88b68137dbeb02a1bb2e4d71`。下列原件来自 PR CI（14/14 作业成功），与合并后自动触发的 [push 48963841213](https://github.com/qsgy-edge/euler/actions/runs/48963841213) 分列。
