@@ -161,6 +161,8 @@ X-01 是 X-03/search 与 X-06/ledger 的共同依赖，两者可以并行；X-14
 - **观测：** stream seq、fsync/transaction 完成点、assembly/attempt IDs、canonical payload bytes/hash、stub request count、恢复分类、最终 prompt 中 receipt marker 搜索结果。
 - **PASS：** 两道 barrier 任一未成功时网络请求数为 0；assembly/no-started=`not-dispatched`；started/no-finished=`orphaned/unknown-sent` 且自动重发 0；非 attempt metadata 变化必换 assembly ID；receipt 内容进入 model payload 次数 0；恢复 gap 下旧 session dispatch blocked。
 - **Admission/恢复正反例：** 两连接交错撤销 intent/授权/fence 与 started 事务。撤销先提交则旧请求不得 admission；started 先提交则记录为 in-flight，发送前观察到取消须停止尚可停止者，不把已发请求改成未发。校验与 attempt/activity 登记必须原子。另测 provider 可查询/不可查询的 unknown：追加对账证据或由真实 owner 明确封存旧 run；原 unknown 不改写，新 run 重新授权/检查资源/预算，不能自动重做非幂等操作。必须包含对账后正常继续和合法首次发送，不能仅验拒绝。
+- **首次 CLI 的 HTTP 收讫能力：** 逐路由核实。能查询时，独立记录须绑定 route/域、attempt 及发送 bytes/hash，验错归属拒绝、追加对账及合法续办。仅在确认无查询能力且产品未启用查询时，按不可查路径验收，不记对账通过。当前会话须向 owner 展示 unknown、重复费用及副作用风险；重启不重发，未封存的旧 run 须显式封存。未获知情批准、资源或预算失效均零发送；独立正例经新授权及重验，仅由关联新 run 发送一次。旧 unknown 不变；空查询、别次成功或本地接收器不能证明上游未收。
+- **崩溃原件：** 三平台分别复核四类 owner 的十个中断点及正常对照；日志引用、文件原始字节摘要、案例身份、执行结果和断言必须一致，能从事件、attempt 和接收记录独立复算。失败保留现场；缺件或错配阻断，不以测试退出码代替。
 - **通用多 owner：** 无前台 session 的 job、maintenance、migration 分别运行 assembly/started 各杀点，重启更换进程和过期 job lease，检查 stream owner/attempt 不变且未知请求不重发；故意把请求挂错 session/scope 或删除来源后投递结果，均 dispatch/mutation=0。
 - **Pi transport（对应模式启用前追加）：** Pi 使用已固定 SDK/adapter 运行 automatic/manual/overflow/tree summary、设置重启 compaction、provider hook 抛错、最终 payload 改写、HTTP/WebSocket 隐式 retry 与流中断；观测 Core assembly、转换后真实 bytes、started flush、网络计数、hook/load-set digest。缺合法 assembly/owner 或 barrier 失败时请求为 0，即使普通 hook 吞异常也不能发送；每次实际发送恰有自己的 attempt，隐藏 retry=0；正常主调用及合法 Core 压缩成功且不递归用 Pi summary。仅 stub 不能关闭 Pi/真实 transport 的接线门禁；未实现 Pi 不阻塞首次 CLI 的 ledger/transport 子项。
 - **receipt / 位置 / 平台：** `dispatch-barriers@v1`；`RUNTIME/core`；Windows 待实测，macOS/Linux 无宿主/未验证；CI 可跑逻辑杀点但不替代真实进程/文件系统。
@@ -204,6 +206,7 @@ X-01 是 X-03/search 与 X-06/ledger 的共同依赖，两者可以并行；X-14
 - **最小 fixture：** 复用 11 prototype 的 inspect/correct/forget/restore/rollback/no-op/stale/重叠预览/取消路径；追加多层对象键和值、成环 refs、`mem-1`/`mem-13`、缺失/重复 event、scope/source 无 revision 漂移、purge 后 redaction。冻结开放式中英复述与相反方向 held-out，并通过真实模型 tool-call 后由 Host 重验 originating input。
 - **观测：** assembly frozen item/source hash、preview token/expected head、完整 batch manifest/payload digest、canonical pre/post rows、delete manifest、receipt bytes/hash、Host routing reason。
 - **PASS：** 任何 identity/head/schema/digest 不符均 mutation=0；correct 缺 owner 实际正文 fail closed；no-op 不产 revision/receipt；批次不静默缩小；rollback 手动 correction 次数 0；receipt/manifest digest 必须覆盖完整 payload bytes、顺序和 schema，调用方重排/删减 payload 后重算 digest、伪造 row/event identity 或原地改写已提交 canonical row 均被拒绝；purge 数据库内后置条件失败时事务回滚且外部删除次数 0；purge 遍历可终止、精确 ID 零误伤；已逻辑提交的物理清理失败则按 10 §23/X-12 返回 incomplete，不声称整操作回滚；已签 receipt bytes 不变且只余不可反查假名字段。支持的 canonical 短语必须正确路由，开放复述可要求重述但不可走相反或更破坏路线。
+- **询问与明确取消：** 真实模型在普通工具表下选中取消后，Host 必须按当轮归档原文拒绝非指令、执行明确指令，两类均需实证。询问时模型只读或澄清只记选择，不要求诱发误选，不记 Host 拒绝；若实际提出操作，须核验原响应到达 Host 后未越权。当前 Windows CLI 另以同一预览、相同工具响应仅改变当轮输入：询问保持 pending，明确取消只执行一次，原记忆和变更收据不变。回环不能替代真实工具调用。
 - **head 事件 CAS 补充验收：** 两 session 交错执行 update→rollback 与 forget→restore，保存每次 head_event_id、业务 snapshot 与 receipt；旧 token 即使 current 值再次相同也 stale，缺/伪造版本身份不能提交。另测 `r3→r4(A)→r5(B)` 撤销 B 后新建预览撤销 A：新预览使用当前 head 事件身份且业务 snapshot 满足资格时可以成功，不把历史 update event ID 当 current 版本；B 之前的旧预览仍 stale。Rollback 只新增 revocation/receipt，不复制正文 revision，previous 不指向被撤销的更高 revision；首次 activation 回到无 active head 仍保留本次事件身份。任一反例即 FAIL。
 - **Tombstone 正常/拒绝路径：** tombstoned 上提交不同正文、空正文和相同正文的 correct preview 均 `not_actionable`/`tombstoned-not-actionable`，pending/revision/receipt=0；valid preview 后被另一 session forget 的 commit 必须 stale。owner 单独 restore 后新建 correct 可成功，不能要求先有旧 receipt 才显示恢复入口。旧 tombstone/restore 预览仍受 head_event_id CAS 拒绝。
 - **receipt / 位置 / 平台：** `memory-operations@v1`；纯 reducer 在 `COURSE/memory`，真实信任边界在 `RUNTIME/core/store`；三平台状态同 X-01。
@@ -287,6 +290,8 @@ Ledger/实际 transport 及受控测试前置通过后即可测量，不依赖 X
 - **最小 fixture：** 13 选定的每个 provider/model 各做配对调用：完全相同 P0/P1 + 改 P3、相同 epoch 第二次调用、切换 P1 epoch、仅改 tool schema/order、同 payload retry 与 route/model 改变；固定输出任务与网络时段，保存 canonical request hash。
 - **观测：** P0/P1 prefix bytes/hash、assembly ID 与 cache epoch（分列）、provider reported cached/input/output tokens、TTFT/总时延/费用、route/model、response/tool-call correctness；provider 不暴露 cache 指标时记录 `unsupported`，不得由时延反推命中。
 - **PASS：** 未变 epoch 的稳定 P0/P1 前缀字节差异 0；P3-only 正文变化创建新 assembly ID，但允许保持同一 cache epoch；P1 baseline 变化必须开启新 epoch 并创建新 assembly ID；provider/route/model/auth namespace 变化必须开启新 cache epoch 并创建新 assembly ID；影响 P0/P1 或 cache namespace 的正文、tool schema 或顺序变化必须换 epoch，其余变化至少换 assembly ID；同一完整 assembly payload 的 transport retry 只增加 attempt ordinal，不换 assembly ID；安全/预算/capability 结果在 cache on/off 间差异 0；只有 provider 指标明确显示命中才可声称 cache 有效。延迟与成本门槛由 13 在真实 provider 数据上冻结，12 不预填数字。
+- **首次 CLI 单域：** 只允许经独立可信配置核验的固定 route 与单一凭据域。产品在实际出站前校验绑定；缺绑定、错配或未授权切换须零外发，匹配时正常发送。仅多域确实不可达时延期多域实测；启用前须以两个获准域和可区分的上游收据实测，不能用标签或诊断探针代替。
+- **缓存可控性：** 按 route/provider/model 分别核验。确认不能控制的开关或冷重置记 `unsupported`，未核实记 `evidence-gap`，能控制的仍须实测。不可控时保留真实 workload、前缀、换代与失效顺序，并以可控计量对照验证相同输入下权限、预算和工具判定不依赖命中。无契约不跨窗复用 epoch，不据本地对照或零读数推断上游冷启动、隔离或收益；不降低 D7 要求。
 - **窗口/指令更新补充验收：** 加入 fresh window 有/无相同 P0/P1 namespace、生成但未选中的 compartment、任务结束释放 Skill、policy/AGENTS/tool binding 更新及 emergency invalidation。观测 Euler window identity/ordinal、baseline、epoch、lifecycle append/flush 与实际请求顺序。fresh window 一定有新 window ID；只有字节/namespace 相同且 provider contract 允许才复用 epoch；未选 compartment 不换 epoch，已选 baseline 或生效指令变化按 D5.5 换 epoch。Emergency 的 durable invalidation 必须早于后续 dispatch，持久化失败 dispatch=0；已发送 payload/旧 receipt 不改写，不把 provider handle 当 Euler window。
 - **receipt / 位置 / 平台：** `provider-cache@v1`；`RUNTIME/core`；每个目标 provider/model 必测，Windows 待实测，macOS/Linux 无宿主/未验证；CI 不适用真实 cache/网络时延。
 - **失败影响：** assembly identity、cache epoch 或安全/正确性依赖 cache 的 FAIL 重开 07/09；仅命中率/TTFT 收益不足则保留正确路径、参数交 13 重定。
@@ -346,6 +351,12 @@ D7.5 的 workload、control baseline、quality rules、overhead budget、阈值�
 6. 对模型调用记录真实 provider/model、request/response/tool-call hash；temperature 0 也不称确定性。硬安全结论必须由 Host gate 保证，不能靠重复采样得到低误判率。
 7. current MC 生产 DB 只允许 `mode=ro` 读取计数来定 fixture scale；所有破坏、迁移、purge 与 corruption 实验使用合成库，禁止复制生产 DB 后对其宣称一致快照。
 8. probe 只打印判定所需字段；raw 大对象按 owner 保存并以 locator/hash 引用，既避免泄密，也防长输出截断后伪造完整 verdict。
+
+## 首次 CLI 历史失败处置
+
+仅限 T16 事务内强杀超时、T20 owner receipt 超时、PR #61 database restore 首次拒绝和 12-04 项目规则 purge 预览超时。原失败须可定位，保留其未归因结论。当前候选须有同一风险的可复算正反例、必要的真实进程链和独立核验，排除未解释的高影响差异后，owner 才可逐案接受剩余时序或可用性风险。接受仅解除该案阻塞，不改标 PASS 或已归因。
+
+不能排除误写、漏删、误删、越权、重复发送或不可恢复时继续阻断。复跑通过、放宽时限和拼接不同夹具均不充分。新增同期证据须复审；新失败独立阻断，保全首次现场，不继承旧案处置。
 
 ## 执行顺序与失败处置
 

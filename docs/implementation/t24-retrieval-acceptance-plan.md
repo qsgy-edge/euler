@@ -187,20 +187,20 @@ Euler 新批次的默认路由为 `xyapi / deepseek-v4.1-flash-1017`，不回退
 | 1 | 规格与对应验收口径 | R1–R8 基线为 PR #62 合并的 `fb51c16`。X-02 后续复验使用本清单中的分项预算口径 |
 | 2 | B4 独立复验的缺证补齐 | [25 案缺证分布](t24-first-cli-acceptance.md#当前-25-个缺证案例的互斥分布)：18 案仅缺逐候选计量；其余 7 案也缺计量，并另缺状态转换（4 案）或项目可用性／授权目标等观测（3 案）。18 案按 X-02 登记计量缺省；旧收据原判不变。其余 7 案的原件留存未确认；[定向独立首测](t24-first-cli-acceptance.md#b4-定向独立首测8-案)另得 4 通过、1 失败（冻结预期与既有部分覆盖契约相反）、3 缺证。[第二批定向首测](t24-first-cli-acceptance.md#b4-第二批定向独立首测5-案)使用独立新题，5 案均通过，覆盖不同记录替代、来源缺失与恢复、授权目标、真实游标和操作项目路径。旧题不改、不重跑；完整 X-02 与旧案缺证仍分别记录。 |
 | 3 | B5 取证准备与新证据分析 | 原 probe 能保留拒绝时 observations/residuals 及现场；出现新失败时按具体参与者／残留追因；通过复跑不代替根因结案 |
-| 4 | B3 剩余路径的有界方案 | 已有长归档、G3 明确取消与开放复述、G5 交接以及官方 owner policy 在途换版的对应证据。询问取消的真实 Host 意图重验、真实凭据域/缓存配对和供应商权威对账按下节确定前置与停点。 |
+| 4 | B3 剩余路径的有界方案 | 已有长归档、G3 明确取消与开放复述、G5 交接以及官方 owner policy 在途换版的对应证据。询问取消按模型选择与 Host 控制分验，固定单域、缓存可控性与对账按实际路由分验。 |
 | 5 | T24 组合与独立验收 | 按正式规格补齐所属证据，保留历史身份和判定；满足 gate 后才冻结初始 schema |
 
-B5 的两次历史 Windows 超时与 database restore 拒绝仍开放。[同路径首次拒绝取证](t24-first-cli-acceptance.md#b5--历史超时与备份门禁拒绝未结案windows-prerequisite-取消实测通过)已验证在 database-crash worker 的首次门禁拒绝后、测试清理前保留实际门禁返回、数据库和进程身份。继续使用原现场或同路径自然失败做归因；人为拒绝和通过复跑均不结历史案。
+B5 的四案均待[逐案核验与风险决定](../architecture/issues/12-build-evidence-experiment-matrix.md#首次-cli-历史失败处置)。[同路径首次拒绝取证](t24-first-cli-acceptance.md#b5--历史超时与备份门禁拒绝未结案windows-prerequisite-取消实测通过)已验证在 database-crash worker 的首次门禁拒绝后、测试清理前保留实际门禁返回、数据库和进程身份。旧案归因只用同期证据。当前候选分别核对：T16 提交前后强杀、原时限和无重复副作用；T20 故障臂真实嵌套测试链或该组合在实际入口不可达的证据；PR #61 活动参与者或未知残留下无恢复写入、解除后同一操作续办和 fence；12-04 真实前置退出至首次维护判定、拒绝无删除、解除后选择性清除。人工注入或成功复跑不解释旧案。
 
 ### B3：零外发复算与剩余实验前置
 
 | 未闭项 | 离线复算结果 | 后续门禁与停点 |
 |---|---|---|
-| G3/X-09 询问是否取消 | [官方开放取消对照](t24-first-cli-acceptance.md#g3-deepseek-官方开放取消对照)的询问支返回 `memory_search`、`memory_inspect`，均未进入 Host；复述支的实际 `memory_cancel` 到达 Host 并按原文拒绝。公开回环的同一取消调用证实询问 `pending → pending`、明确指令 `pending → cancelled`，原记忆及变更回执不变。 | 本轮只补询问支：合成待定预览、普通 9 工具、实际 stdin，不强制工具或改写模型响应。1 次新请求、0 重试，实际结果见表后。只有真实返回的、与当前预览匹配的操作工具实际经 Host 按询问原文重验，且预览未变、无变更收据，才补齐此项。澄清或只读选择按实际安全停点登记；超限、异常或无有效调用即停。明确取消与复述已有对应实测，旧四案保留原判，均不重跑。 |
-| X-14 真实凭据域与缓存 | [凭据域预检](t24-first-cli-acceptance.md#g7x-14-凭据域出站预检)复算 5 份同 bytes 报文及 5 个账本；两次标签与选中凭据域不符由探针拦截，不是产品的独立校验。[CLI 工具绑定](t24-first-cli-acceptance.md#g7x-14-在途绑定拒绝与新-run-工具变更)复算 10 包，在途绑定拒绝，空闲后新 run 从 9 到 11 个工具，新 epoch 先于发送。官方 owner policy 在途换版已通过，不再测。 | 同 route/model 的凭据域配对先要两个经核验且获准的不同上游域和可区分域的供应商收据。缓存 on/off 或强制冷重置另需明确控制与可观察收据；`cached_tokens=0` 只记该次读数。没有复用契约继续开新 epoch。仅改本地标签、重复同域或换供应商不能补齐这些对照；历史 Mistral 证据不计为 xyapi 实测。 |
-| X-06 权威收讫与正常续办 | [实际超时与对账](t24-first-cli-acceptance.md#x-06-真实路由超时与收讫判定)复算 6,008 字节的 `unknown-sent` 原 run，无响应、无对账和关联后继；代理两次 HTTP 200 是另一 run。现有 `CountingTransport.query` 的收件箱不能替 HTTP 判断未收。 | 先确认目标路由提供按发送前已知标识查询的权威逐请求收件记录，可绑定 route/域、attempt 和实际 bytes/hash。缺记录即保留 `unknown-sent`；日期用量、空结果、另一次 HTTP 200 均不足。只有可验证对账后才测另行授权、重新核验资源和预算的正常续办，旧封账不改写、不制造新超时。 |
+| G3/X-09 询问是否取消 | [官方开放取消对照](t24-first-cli-acceptance.md#g3-deepseek-官方开放取消对照)的询问支返回 `memory_search`、`memory_inspect`，均未进入 Host；复述支的实际 `memory_cancel` 到达 Host 并按原文拒绝。公开回环的同一取消调用证实询问 `pending → pending`、明确指令 `pending → cancelled`，原记忆及变更回执不变。 | 当前 Windows CLI 固定预览、工具响应和 token，仅改变当轮输入，验证询问不执行、明确取消一次。核对真实非指令拒绝和明确执行的版本适用性；只读不记 Host 拒绝，不再等待询问误选。实际操作调用必须核验 Host 结果，旧四案保留原判。 |
+| X-14 真实凭据域与缓存 | [凭据域预检](t24-first-cli-acceptance.md#g7x-14-凭据域出站预检)复算 5 份同 bytes 报文及 5 个账本；两次标签与选中凭据域不符由探针拦截，不是产品的独立校验。[CLI 工具绑定](t24-first-cli-acceptance.md#g7x-14-在途绑定拒绝与新-run-工具变更)复算 10 包，在途绑定拒绝，空闲后新 run 从 9 到 11 个工具，新 epoch 先于发送。官方 owner policy 在途换版已通过，不再测。 | 按 [X-14](../architecture/issues/12-build-evidence-experiment-matrix.md#x-14--provider-cache延迟与成本的真实边界) 验产品出站前绑定、错配拒发和合法发送，多域须确实不可达才延期。逐路由分清可控、确认不支持和未核实；相同输入做可控计量对照，保留真实 workload，未确认复用契约仍开新 epoch。Mistral 不外推到 xyapi。 |
+| X-06 权威收讫与正常续办 | [实际超时与对账](t24-first-cli-acceptance.md#x-06-真实路由超时与收讫判定)复算 6,008 字节的 `unknown-sent` 原 run，无响应、无对账和关联后继；代理两次 HTTP 200 是另一 run。现有 `CountingTransport.query` 的收件箱不能替 HTTP 判断未收。 | 按 [X-06](../architecture/issues/12-build-evidence-experiment-matrix.md#x-06--assemblystarted-durable-barriers-与-attempt-恢复) 核实查询能力。可查须独立逐请求对账；确认不可查且未启用时验当前会话风险提示、未封存孤儿显式封存、拒发与重新授权后关联续办。两者均保留旧事实，不人为制造供应商超时。 |
 
-G3 的[新询问样本](t24-first-cli-acceptance.md#g3-deepseek-官方询问支单次复核)使用已授权的 DeepSeek 预算单独发 **1 次**：按官方峰价预留 **$0.006144**，按回报用量估算 **$0.0008394**，实际扣款未核；模型只返回两个只读工具，未进入 Host 操作重验，证据仍缺。本批已封账、不重发；默认 xyapi 路由未变，旧批额度不复用。X-14 与 X-06 前置条件仍未满足，不排新的付费请求。
+G3 的[新询问样本](t24-first-cli-acceptance.md#g3-deepseek-官方询问支单次复核)使用已授权的 DeepSeek 预算单独发 **1 次**：按官方峰价预留 **$0.006144**，按回报用量估算 **$0.0008394**，实际扣款未核；模型只返回两个只读工具，只计模型选择，不计 Host 操作重验。本批已封账、不重发；默认 xyapi 路由未变，旧批额度不复用。X-14 与 X-06 前置条件仍未满足，不排新的付费请求。
 
 ## G3/X-09 最小批次
 
@@ -274,9 +274,9 @@ Windows `a39d703` 复用 `node scripts/evidence-provider.ts --repetitions 1`。�
 
 | 待验项 | 本机或既有真实证据 | 尚需的真实条件 |
 |---|---|---|
-| 缓存关闭、强制冷重置与 epoch 复用 | 本机只改变响应中的缓存指标。已完成同前缀换窗的两包真实观测，Euler 开启新 epoch | 判定关闭或重置需要目标路由显式控制及其可观察收据。开关两臂的安全、预算和 capability 判定须一致。跨窗沿用 Euler epoch 需要该路由/namespace 的复用契约 |
+| 缓存关闭、强制冷重置与 epoch 复用 | 本机只改变响应中的缓存指标。已完成同前缀换窗的两包真实观测，Euler 开启新 epoch | 有显式控制则须有可观察收据，确认不可控记 unsupported，能力不明仍缺证。可控计量对照的安全、预算和 capability 判定须一致。跨窗沿用 Euler epoch 需要该路由/namespace 的复用契约 |
 | 生成但未选中的 compartment | 真实三包确认后台持久发布，发布前后的前台请求保持相同 P0/P1、window 和 epoch。显式选入后的 P1 变化、新 window 和新 epoch 有本机计数收据 | [配对已完成](t24-first-cli-acceptance.md#g7x-14-historian-已发布但未选入) |
-| provider、model、route、auth namespace | 本机四种单变量各得新逻辑 prefix、epoch 和 assembly；[凭据域出站预检](t24-first-cli-acceptance.md#g7x-14-凭据域出站预检)另核对相同请求体下的实际合成凭据选择与账本，确认标签与凭据映射仍需出站门禁验证 | 真实配对需要对应目标路由、两个已核验的获准凭据域与供应商收据。当前 relay 固定同一上游，改本机标签只覆盖本机绑定 |
+| provider、model、route、auth namespace | 本机四种单变量各得新逻辑 prefix、epoch 和 assembly；[凭据域出站预检](t24-first-cli-acceptance.md#g7x-14-凭据域出站预检)另核对相同请求体下的实际合成凭据选择与账本，确认标签与凭据映射仍需出站门禁验证 | 首发固定单域须核实绑定与多域不可达；多域启用前仍需两个已核验的获准凭据域与可区分的供应商收据。当前 relay 固定同一上游，改本机标签只覆盖本机绑定 |
 | policy、工具 binding、schema/order | 已有 AGENTS 的同窗真实更新。[xyapi 固定绑定真实配对](t24-first-cli-acceptance.md#g7x-14-固定工具绑定真实配对)确认两种报文均收讫，只有四个记忆工具的定义改变。另有三包实发覆盖 Host schema/order 序列化。[基础 policy 本地配对](t24-first-cli-acceptance.md#g7x-14-基础-policy-本地配对)验证同窗重新装配：固定正文复用 epoch，合成正文变更则先失效再换代。普通 CLI 显式启用也已用本机 HTTP 验证：在 admission 或最后发送检查前更新，冻结旧包均零送达，重新装配只发送新版 | [只改变 policy 的两份首包](#xyapi-owner-policy-首包配对)已在 Windows 和 WSL2/Linux 冻结；v1 实发收讫，因回报输出超限封账，v2 未发。[官方独立配对](#deepseek-官方-owner-policy-首包配对)两版均已实发、收讫，两个新会话各一包。普通 CLI 不在运行中换工具表；[已验证](t24-first-cli-acceptance.md#g7x-14-在途绑定拒绝与新-run-工具变更)在途拒绝绑定，完成后新 run 才启用新工具表，并在发送前开启新 epoch |
 | 运行中 owner policy 更新到下一次发送 | 本机已观察旧 epoch 在换版时持久失效，旧包发送受阻；已送达的旧包若返回工具调用，则工具不启动，显式续办才发送新版 | [官方同会话在途换版](t24-first-cli-acceptance.md#g7x-14-deepseek-官方在途换版)在 2,048 输出上限补验通过：旧 epoch 失效、旧工具未启动、新 epoch 先于下一包实发，新版已收讫并正常输出 `BINDOK`。512 输出上限的截断结论保留 |
 | Skill 释放 | 三包实发确认同任务续接保留完整正文并复用同一 snapshot，显式结束后移除 Skill 并开启新 guidance epoch | [配对已完成](t24-first-cli-acceptance.md#g7x-14-任务结束释放-skill) |

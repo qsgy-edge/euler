@@ -4,7 +4,7 @@ Issue：[#25](https://github.com/qsgy-edge/euler/issues/25)。综合证据核对
 
 ## 结论
 
-**Gate：BLOCKED。B1/B2 已闭合，B4 的 Windows 独立检索项通过。[B3、B5 搁置](https://github.com/qsgy-edge/euler/issues/25#issuecomment-7431203600)，保留未通过判定；[合并后的三平台 CI](#合并后的三平台-ci) 作业成功，但 [X-06 崩溃原件](#x-06-崩溃原件与日志不符) 132/132 份与日志不符，独立阻断冻结。`ac0f574` 的实验库为 schema 39，独立迁移测试副本为 40。#25 保持开放，初始 schema 未冻结。**
+**Gate：BLOCKED。B1/B2 已闭合，B4 的 Windows 独立检索项通过。[B3、B5 待验](#放行条件与支持范围)，不主动付费补样；[合并后的三平台 CI](#合并后的三平台-ci) 作业成功，但 [X-06 崩溃原件](#x-06-崩溃原件与日志不符) 132/132 份与日志不符，独立阻断冻结。`ac0f574` 的实验库为 schema 39，独立迁移测试副本为 40。#25 保持开放，初始 schema 未冻结。**
 
 普通 CLI 输入、显式项目绑定及待定候选自动续办已由 [#54 / PR #56](https://github.com/qsgy-edge/euler/pull/56)、[#55 / PR #58](https://github.com/qsgy-edge/euler/pull/58) 交付，并在合并基线上通过受影响组合复验。共享 Core 三平台回归、Windows 实际 CLI/文件操作、候选验证、恢复与清理证据符合下述限定场景。真实 provider 与部分独立证据尚未齐备。
 
@@ -201,7 +201,7 @@ T18 counting 归档只有 payload hash/长度，不据此宣称完整 wire bytes
 | G6 Historian | 真实后台摘要、精确锚点及 compartment 发布通过。重放后真实无工具 JSON Schema 前台答复忠实保留数值、来源、Windows 限定及未核验事项，普通有工具前台历史停点保留。[组合收据](https://github.com/qsgy-edge/euler/issues/25#issuecomment-6850872889) |
 | G7 X-14 | 固定 workload 四条件 12/12 次 HTTP 200，已核对相同首包、P3 变体与 P1 变化的换窗，10/12 次供应商报告缓存读取。另一个配对批次以 4/4 次 HTTP 200 验证同一窗口内 AGENTS 更新使旧 epoch 在下一包启动前失效。显式重试使用本机注入的 503，同一 assembly 的两次真实请求逐字节一致。同 P0/P1、同 namespace 的两包换窗保持稳定前缀，并在第二包启动前开启新 window 和新 epoch。三包工具 schema/order 配对确认 Host 实发报文和 assembly 随单变量改变。非流式 TTFT 为 `unsupported`。[四条件测量](https://github.com/qsgy-edge/euler/issues/25#issuecomment-6853405204) · [AGENTS 更新配对](#g7x-14-同窗口-agents-更新) · [同 payload 显式重试](#g7x-14-同-payload-显式重试) · [同前缀换窗](#g7x-14-同-p0p1-与-namespace-换窗) · [工具 schema/order](#g7x-14-工具-schemaorder-序列化) · [固定工具绑定](#g7x-14-固定工具绑定真实配对) |
 
-**B3 待验。** G3 的四案独立真实模型批次已结算，三案通过 `memory.inspect` 到达 Host。英文开放复述返回 `explicit-correction-command-required`，中英文相反方向均返回冲突和重述提示。中文开放复述停在 `memory.search`。独立开放复述／相反方向四案中，仍未观察到真实模型提出变更或取消，并由 Host 重验当轮输入。T15 修复已由 [PR #73](https://github.com/qsgy-edge/euler/pull/73) 合并为 `b1aeaae`；`ac0f574` 的 Core 与 CLI `memory-correction.ts` 均与 `7376502` 相同。[G3 独立批次](#g3-独立四案真实补验)。[公开取消配对](#g3-公开取消真实首轮)因首轮回报输出超过请求上限而封账。[xyapi 独立明确取消请求](#g3-独立明确取消实测)选对工具与 token，但在 Host 执行前被拦截。[DeepSeek 官方独立请求](#g3-官方明确取消端到端)补齐了明确指令的真实执行正例；[官方开放取消对照](#g3-deepseek-官方开放取消对照)另取到一次真实取消工具经 Host 按当轮原话拒绝；独立四案原判及询问支的 Host 缺证保留。X-14 剩余真实配对仍待验。X-06 已核实真实路由的客户端超时与 `unknown-sent`；供应商侧断点及对账后正常续办仍待验。后续真实请求默认使用 [xyapi 项目配置](t24-retrieval-acceptance-plan.md#后续真实模型路由)；[owner policy 官方配对](t24-retrieval-acceptance-plan.md#deepseek-官方-owner-policy-首包配对)单列，实发预算按批批准。归属 #7、#13–#19、#24。
+**B3 待验。** G3 的四案独立真实模型批次已结算，三案通过 `memory.inspect` 到达 Host。英文开放复述返回 `explicit-correction-command-required`，中英文相反方向均返回冲突和重述提示。中文开放复述停在 `memory.search`。独立开放复述／相反方向四案中，仍未观察到真实模型提出变更或取消，并由 Host 重验当轮输入。T15 修复已由 [PR #73](https://github.com/qsgy-edge/euler/pull/73) 合并为 `b1aeaae`；`ac0f574` 的 Core 与 CLI `memory-correction.ts` 均与 `7376502` 相同。[G3 独立批次](#g3-独立四案真实补验)。[公开取消配对](#g3-公开取消真实首轮)因首轮回报输出超过请求上限而封账。[xyapi 独立明确取消请求](#g3-独立明确取消实测)选对工具与 token，但在 Host 执行前被拦截。[DeepSeek 官方独立请求](#g3-官方明确取消端到端)补齐了明确指令的真实执行正例；[官方开放取消对照](#g3-deepseek-官方开放取消对照)另取到一次真实取消工具经 Host 按当轮原话拒绝；独立四案原判保留。询问只读不计 Host 拒绝，真实正反例与当前同响应对照分验。X-14 剩余真实配对仍待验。X-06 已核实真实路由的客户端超时与 `unknown-sent`；供应商侧断点及对账后正常续办仍待验。后续真实请求默认使用 [xyapi 项目配置](t24-retrieval-acceptance-plan.md#后续真实模型路由)；[owner policy 官方配对](t24-retrieval-acceptance-plan.md#deepseek-官方-owner-policy-首包配对)单列，实发预算按批批准。归属 #7、#13–#19、#24。
 
 2026-12-12 复核 [DeepSeek 缓存](https://api-docs.deepseek.com/guides/kv_cache)、[Responses 参数](https://api-docs.deepseek.com/guides/responses_api)和 [Mistral 缓存](https://docs.mistral.ai/inference/conversations/advanced/prompt-caching.md)：DeepSeek 自动管理且不支持手动缓存键或保留期，Mistral 的键只提高命中机会。上述公开接口均未给出按请求禁用缓存或强制冷重置的控制，不据此推断 xyapi 的上游域或实际缓存状态。
 
@@ -972,12 +972,12 @@ PR #61 最终 head `c3a6993`（tree `dea7613`）的 database restore 单用例�
 
 另用合成会话在真实前置检查尚活时执行 `maintain`，首次门禁拒绝。三条 `alive` 活动中两条属于同一会话 CLI，另一条只有 `launch_pid`；其 PID 22208 与父会话 PID 56768、活动登记、`session-prerequisites-started` 及 Windows 进程创建／退出时间全部对齐，门禁观察后约 7.901 秒才退出；7 个残留均为 `expected`。拒绝时保全的 SQLite/WAL 复读确认该活动仍为 `alive` 且 fence 为 `closing`。随后取消维护，fence 打开。`overlap/session.jsonl` 和 `overlap/cli-56768.jsonl` 记录前置检查正常退出后，旧会话返回 `admission-closed` 并以 1 退出；对照脚本将未到达 `session-ready` 记为失败。两组均无外部模型请求、无残留子进程。原件和 `python -I -B artifacts/t24-b5-purge-process-e119d0a/verify.py` 只读核对入口在 `artifacts/t24-b5-purge-process-e119d0a/`。人为重叠只验证取证链能认领当前进程，未重现 12-04 原用例的单条 `alive`，不用于给原案或 PR #61 restore 归因。
 
-**B5 原件复核与停点。** 已按保留清单复算 22 份历史证据副本（T02 3、T20 17、T57 2），另复核 T16 同作业成功对照、两起维护拒绝的原日志及 restore/purge 两套进程取证收据。T16 仍缺超时实例的阶段时标；T20 仍缺原证据进程和嵌套测试是否启动的同期记录；PR #61 restore 缺拒绝时参与者与残留判定；12-04 purge 缺活动 ID 与进程身份的同期绑定。没有新增可归因原件，不加跑。将来若同路径自然失败，按确切 HEAD、调用路径、第一次拒绝和同一时间窗保全；新失败单列，归因仅对可绑定的实例有效。
+**B5 原件复核与停点。** 已按保留清单复算 22 份历史证据副本（T02 3、T20 17、T57 2），另复核 T16 同作业成功对照、两起维护拒绝的原日志及 restore/purge 两套进程取证收据。T16 仍缺超时实例的阶段时标；T20 仍缺原证据进程和嵌套测试是否启动的同期记录；PR #61 restore 缺拒绝时参与者与残留判定；12-04 purge 缺活动 ID 与进程身份的同期绑定。没有新增可归因原件，不复跑旧案取代归因。将来若同路径自然失败，按确切 HEAD、调用路径、第一次拒绝和同一时间窗保全；新失败单列，归因仅对可绑定的实例有效。
 
 #25 登记的 GitHub 前置均已关闭。B5 仍留 #2/T02、#12/owner-evidence 两次历史超时内部原因，以及 #20/T20 备份恢复维护门禁拒绝。12-04 的 `purge-preview` 超时另列。Linux 的退出顺序单列，不计为 Windows 失败。规则擦除中断恢复 P1 和 #38 的 T15 轮询竞态已有独立修复证据，不重新打开，也不用于关闭其他未解释失败。
 
 ## 放行条件与支持范围
 
-B1/B2 的实施及受影响组合证据已闭合，B4 的 Windows 独立批通过。B3、B5 暂停主动补测，仍是冻结前置。B3 按缺项恢复：有能检验询问进入 Host 的新取证条件、可区分的上游凭据域／缓存控制，或能按请求身份对账的供应商收据时，只补对应项；不重复付费抽样。B5 只在取得历史实例的同期记录时重开该案归因；自然复发另案保全，不回填旧判。三平台作业成功不替代原件复算；[X-06 崩溃原件错配](#x-06-崩溃原件与日志不符)仍阻断，B3、B5 未放行。历史判定保留。初始 `migrations/001-initial.sql`、schema version、DDL SHA-256 和实现 commit 在通过后冻结，此后只做 forward migration。
+B1/B2 的实施及受影响组合证据已闭合，B4 的 Windows 独立批通过。[B3](t24-retrieval-acceptance-plan.md#b3零外发复算与剩余实验前置) 分验真实模型选择与 Host 控制，首发限定经核验的固定路由和单域，缓存与收讫依已核实能力分别验收。未启用能力不得冒充通过，不主动付费补样。[B5 四案](../architecture/issues/12-build-evidence-experiment-matrix.md#首次-cli-历史失败处置)原判保留；当前正反例及必要进程链须独立核验，owner 尚未逐案接受剩余风险。三平台作业成功不替代原件复算；[X-06 崩溃原件错配](#x-06-崩溃原件与日志不符)仍阻断，B3、B5 未放行。历史判定保留。初始 `migrations/001-initial.sql`、schema version、DDL SHA-256 和实现 commit 在通过后冻结，此后只做 forward migration。
 
 有效结论为共享 Core 三平台 CI、Windows 合成普通 CLI、候选续办与本文列出的组合路径通过；首次完整 capability 仍 blocked。该结论不授权 MC 重建、真实数据迁移、owner 切换或 T27 canary。
