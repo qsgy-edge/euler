@@ -155,9 +155,28 @@ function lock(layout:ShadowLayout,exclusive:boolean) {
 }
 export function acquirePreparationWriter(sandbox: Sandbox) {
   const layout = issued.get(sandbox);
-  return layout ? lock(layout,false) : undefined;
+  if (!layout || activeHost.has(sandbox)) return undefined;
+  const release = lock(layout,false);
+  try {
+    check(!lstatSync(join(layout.root,'cutover.sqlite'),{throwIfNoEntry:false}), 'shadow-preparation-retired');
+    return release;
+  } catch (error) { release(); throw error; }
+}
+// Only the newly reopened host object can write while the process owns the exclusive lock.
+const activeHost = new WeakSet<Sandbox>();
+const hostLocks = new WeakSet<ShadowLayout>();
+export function withSyntheticHost<T>(layout:ShadowLayout, snapshot:string, policy:string, action:(sandbox:Sandbox)=>T):T {
+  const release = lock(layout,true);
+  try {
+    const sandbox = reopenShadow(layout,snapshot,policy);
+    hostLocks.add(layout);
+    activeHost.add(sandbox);
+    try { return action(sandbox); }
+    finally { activeHost.delete(sandbox); hostLocks.delete(layout); }
+  } finally { release(); }
 }
 export function withQuiescentShadow<T>(layout:ShadowLayout,inspectClosed:()=>T): T {
+  if (hostLocks.has(layout)) return inspectClosed();
   const release = lock(layout,true);
   try { return inspectClosed(); } finally { release(); }
 }

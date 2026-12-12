@@ -20,6 +20,7 @@ const SERIAL_TESTS = new Set([
   'file-crash.test.ts',
   'persistence.test.ts',
   'shadow-faults.test.ts',
+  'cutover.test.ts',
 ]);
 // Windows aggressively recycles exited PIDs under multi-worker child churn,
 // which can collide with process.kill(pid, 0) liveness checks in maintenance and reconciliation.
