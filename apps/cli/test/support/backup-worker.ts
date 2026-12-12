@@ -259,6 +259,14 @@ if (action === 'issue-workers' || action === 'resume-workers') {
   syncBuiltinESMExports();
   try { await backupSandbox(sandbox); throw new Error('expected-backup-failure'); }
   catch (error) { console.log(JSON.stringify({ event: 'backup-failed', reason: (error as NodeJS.ErrnoException).code })); }
+} else if (action === 'restore-release-residual') {
+  await import('./restore-gate.ts');
+  const release = ProbeStore.prototype.releaseMaintenance;
+  ProbeStore.prototype.releaseMaintenance = function (coordinator) {
+    fs.writeFileSync(join(sandbox.root, 'release-residual'), '', { flag: 'wx' });
+    return release.call(this, coordinator);
+  };
+  await restoreSandboxSnapshot(sandbox, value!);
 } else if (action === 'restore-crash' || action === 'restore-failure') {
   const mkdir = fs.mkdirSync;
   fs.mkdirSync = ((path: fs.PathLike, ...args: unknown[]) => {

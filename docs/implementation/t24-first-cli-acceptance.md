@@ -4,7 +4,7 @@ Issue：[#25](https://github.com/qsgy-edge/euler/issues/25)。综合证据核对
 
 ## 结论
 
-**Gate：BLOCKED。B1/B2 已闭合，B4 的 Windows 独立检索项通过。[PR #77 三平台复算](#pr-77-三平台复算)的 X-06 崩溃原件 132/132 一致，[旧批次错配](#x-06-崩溃原件与日志不符)保留原判。[B5 四案](#四案的当前风险对照)已逐案接受余险，不再阻断，原失败均未归因。剩余阻塞为 [B3](#放行条件与支持范围)：首发已选 DeepSeek 官方，[宿主单域绑定](#x-14-宿主单域绑定)已通过 Windows 合成验证；真实凭据首次归属、缓存控制与收讫查询能力仍待核验。不主动付费补样。`ac0f574` 的实验库为 schema 39，独立迁移测试副本为 40。#25 保持开放，初始 schema 未冻结。**
+**Gate：BLOCKED。B1/B2 已闭合，B4 的 Windows 独立检索项通过。[PR #77 三平台复算](#pr-77-三平台复算)的 X-06 崩溃原件 132/132 一致，[旧批次错配](#x-06-崩溃原件与日志不符)保留原判。[B5 四案](#四案的当前风险对照)已逐案接受余险，原失败均未归因。[PR #78 的 Windows Info 恢复拒绝](#pr-78-windows-info-恢复拒绝)是独立的 B5 阻塞。另有 [B3](#放行条件与支持范围)：首发已选 DeepSeek 官方，[宿主单域绑定](#x-14-宿主单域绑定)已通过 Windows 合成验证；真实凭据首次归属、缓存控制与收讫查询能力仍待核验。不主动付费补样。`ac0f574` 的实验库为 schema 39，独立迁移测试副本为 40。#25 保持开放，初始 schema 未冻结。**
 
 普通 CLI 输入、显式项目绑定及待定候选自动续办已由 [#54 / PR #56](https://github.com/qsgy-edge/euler/pull/56)、[#55 / PR #58](https://github.com/qsgy-edge/euler/pull/58) 交付，并在合并基线上通过受影响组合复验。共享 Core 三平台回归、Windows 实际 CLI/文件操作、候选验证、恢复与清理证据符合下述限定场景。真实 provider 与部分独立证据尚未齐备。
 
@@ -158,7 +158,7 @@ B1/B2 的完整回归采用与 `a23c0a2` 同 tree 的三平台 CI，本机对变
 
 ## Capability × host × X-card
 
-`已证实` 仅覆盖列出的场景；整卡剩余阻塞见 [B3](t24-retrieval-acceptance-plan.md#b3零外发复算与剩余实验前置)。
+`已证实` 仅覆盖列出的场景；整卡剩余阻塞见 [B3](t24-retrieval-acceptance-plan.md#b3零外发复算与剩余实验前置) 和 [PR #78 的 B5 恢复拒绝](#pr-78-windows-info-恢复拒绝)。
 
 | 能力 / X-card | 实际机制与运行证据 | 独立核验与结论 |
 |---|---|---|
@@ -1017,8 +1017,16 @@ PR #61 最终 head `c3a6993`（tree `dea7613`）的 database restore 单用例�
 | PR #61 | `restore-gate-d2119acd/` 同库依次因会话存活、未登记文件而拒绝，均无恢复记录或事件。解除后 `backup-worker.ts` 在 database 点中断，`phase-3` 为 prepared 且 fence 未开放；PID 5508 接替 9208，在 `phase-4` 完成同一 `fe7ae5c3-ec08-4d94-8153-8445c859ad46`，唯一恢复回执未变，fence 开放，新会话成功。 | 接受恢复首次被拒的可用性风险。原拒绝时的参与者与残留未知。 |
 | 12-04 | `purge-real/` 的写、读会话均执行真实的十文件前置，PID 41192/2468 在首次维护判定均为 absent。额外活动会话 35320 使首次获取被拒；解除后同一维护进程预览、提交并完成。拒绝与预览阶段记忆、请求、归档和项目文件未删。预览清单 `6063ceaa…` 的 23 表 133 行原像和变更范围相符；项目文件仅清空批准区间 `[46,97)`，原 BOM 与无关规则不变。独立请求及检索词保留，不代表全局关键词擦除。 | 接受项目规则清除预览偶发超时风险。额外会话改变等待窗口，未重现历史 PID 时序，不推断当时的阻塞者。 |
 
+### PR #78 Windows Info 恢复拒绝
+
+**独立阻塞，首败未归因。** `1fe780e` 的 [Windows 测试分片](https://github.com/qsgy-edge/euler/actions/runs/48973184140/job/150628577997) 首次在 `backup-info.test.ts:31` 收到 `maintenance-residuals-or-participants`；[汇总作业](https://github.com/qsgy-edge/euler/actions/runs/48973184140/job/150631735905) 拒收失败分片，不是第二次恢复失败。原件 `artifacts/t24-ci-5bd68ca/` 的 `win-part1-attempt1.zip` 中 `verification-part1.log:802–811` 没有当时的门禁判定或恢复状态。不得据此判定尚未写回，也不能把该次失败归因于 PID 复用或套用前四案的接受决定。
+
+Windows 合成对照（`artifacts/t24-restore-78/`）：`pressure1` 和 `pressure2` 均在五个同步 CLI 进程退出、PID 探测返回 `ESRCH` 后，由另一真实进程占用旧 `backup` PID，入口判 `alive`，无异常残留；`release1` 中占用旧 PID 的新进程在门禁前退出，两次检查均放行。`unconfirmed` 的探测拒绝产生 `unknown`。`entry` 与 `release` 分别在取得独占前和写回后注入未登记文件，错误码相同。前者退出后围栏为 `closing`、没有恢复计划，Info 保留恢复前内容；后者为 `exclusive`、计划 `prepared`、已有安装事件，Info 与快照一致。这些受控反例证明了可行的失败路径，不替代首次现场。
+
+`backup-info.test.ts` 进入 Windows 既有 PID 敏感串行组，减少同一 runner 的并发进程复用机会，不能排除外部进程或恢复进程本身取得旧 PID。测试辅助程序 `runBackupCli` 在 `restore-snapshot` 拒绝时记录实际阶段、进程观察及异常残留摘要；Info 用例另记前序退出 PID、退出后的围栏、恢复状态与 Info 摘要。产品的退出证明、残留检查和失败判定不变。后续通过只证明对应候选和场景。
+
 ## 放行条件与支持范围
 
-B1/B2 的实施及受影响组合证据已闭合，B4 的 Windows 独立批通过，[B5 四案](#四案的当前风险对照)已逐案接受余险。[X-06 合成原件](#pr-77-三平台复算)已解除错配阻塞。仍须按 [B3](t24-retrieval-acceptance-plan.md#b3零外发复算与剩余实验前置) 核验 DeepSeek 官方固定路由的单域绑定、缓存控制与逐请求收讫查询能力。未启用能力不得冒充通过，不主动付费补样。初始 `migrations/001-initial.sql`、schema version、DDL SHA-256 和实现 commit 在通过后冻结，此后只做 forward migration。
+B1/B2 的实施及受影响组合证据已闭合，B4 的 Windows 独立批通过，[B5 四案](#四案的当前风险对照)已逐案接受余险。[X-06 合成原件](#pr-77-三平台复算)已解除错配阻塞。[PR #78 的新 B5 失败](#pr-78-windows-info-恢复拒绝)须独立处置。仍须按 [B3](t24-retrieval-acceptance-plan.md#b3零外发复算与剩余实验前置) 核验 DeepSeek 官方固定路由的单域绑定、缓存控制与逐请求收讫查询能力。未启用能力不得冒充通过，不主动付费补样。初始 `migrations/001-initial.sql`、schema version、DDL SHA-256 和实现 commit 在通过后冻结，此后只做 forward migration。
 
-有效结论为共享 Core 三平台 CI、Windows 合成普通 CLI、候选续办与本文列出的组合路径通过；首次完整 capability 仍 blocked。该结论不授权 MC 重建、真实数据迁移、owner 切换或 T27 canary。
+上述通过项仅覆盖各自基线的共享 Core 三平台 CI、Windows 合成普通 CLI、候选续办与本文列出的组合路径；首次完整 capability 仍 blocked。该结论不授权 MC 重建、真实数据迁移、owner 切换或 T27 canary。

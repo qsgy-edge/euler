@@ -192,7 +192,7 @@
 | 4 | B3 剩余路径的有界方案 | 已有长归档、G3 明确取消与开放复述、G5 交接以及官方 owner policy 在途换版的对应证据。询问取消按模型选择与 Host 控制分验，固定单域、缓存可控性与对账按实际路由分验。 |
 | 5 | T24 组合与独立验收 | 按正式规格补齐所属证据，保留历史身份和判定；满足 gate 后才冻结初始 schema |
 
-B5 的[四案对照与 owner 决定](t24-first-cli-acceptance.md#四案的当前风险对照)符合[历史失败处置条件](../architecture/issues/12-build-evidence-experiment-matrix.md#首次-cli-历史失败处置)，不再阻断；原失败均未归因。[同路径首次拒绝取证](t24-first-cli-acceptance.md#b5--四案余险已接受历史原因未明windows-prerequisite-取消实测通过)已验证在 database-crash worker 的首次门禁拒绝后、测试清理前保留实际门禁返回、数据库和进程身份。旧案归因只用同期证据。已核对的风险包括：T16 提交前后强杀、原时限和无重复副作用；T20 故障臂真实嵌套测试链；PR #61 活动参与者或未知残留下无恢复写入、解除后同一操作续办和 fence；12-04 真实前置退出至首次维护判定、拒绝无删除、解除后选择性清除。人工注入或成功复跑不解释旧案。
+B5 的[四案对照与 owner 决定](t24-first-cli-acceptance.md#四案的当前风险对照)符合[历史失败处置条件](../architecture/issues/12-build-evidence-experiment-matrix.md#首次-cli-历史失败处置)，不再阻断；原失败均未归因。[同路径首次拒绝取证](t24-first-cli-acceptance.md#b5--四案余险已接受历史原因未明windows-prerequisite-取消实测通过)已验证在 database-crash worker 的首次门禁拒绝后、测试清理前保留实际门禁返回、数据库和进程身份。旧案归因只用同期证据。已核对的风险包括：T16 提交前后强杀、原时限和无重复副作用；T20 故障臂真实嵌套测试链；PR #61 活动参与者或未知残留下无恢复写入、解除后同一操作续办和 fence；12-04 真实前置退出至首次维护判定、拒绝无删除、解除后选择性清除。人工注入或成功复跑不解释旧案。[PR #78 的 Windows Info 恢复拒绝](t24-first-cli-acceptance.md#pr-78-windows-info-恢复拒绝)是新的 B5 阻塞，不在这四案的接受范围内。
 
 ### B3：零外发复算与剩余实验前置
 

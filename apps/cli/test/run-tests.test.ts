@@ -18,6 +18,7 @@ test('Linux and macOS keep the cross-platform serial group and cap default worke
     const [parallel, serial] = plan.phases;
     assert.equal(parallel?.workers, 4);
     assert.ok(parallel?.files.includes(maintenance));
+    assert.ok(parallel.files.includes(file('backup-info')));
     assert.equal(serial?.workers, 1);
     assert.equal(serial.files.length, 12);
     assert.ok(serial.files.includes(file('cutover')));
@@ -36,7 +37,8 @@ test('Windows adds PID-sensitive files to the default serial group', () => {
   assert.equal(parallel?.workers, 2);
   assert.ok(parallel.files.includes(budget));
   assert.equal(serial?.workers, 1);
-  assert.equal(serial.files.length, 36);
+  assert.ok(serial.files.includes(file('backup-info')));
+  assert.equal(serial.files.length, 37);
   assert.ok(serial.files.includes(file('cutover')));
   assert.ok(serial.files.includes(maintenance));
   assert.ok(serial.files.includes(preflight));
@@ -54,7 +56,8 @@ test('Windows CI groups partition all discovered files exactly once', () => {
   assert.equal(pid.phases[0]?.workers, 1);
   const primaryFiles = primary.phases.flatMap(phase => phase.files);
   const pidFiles = pid.phases[0].files;
-  assert.equal(pidFiles.length, 24);
+  assert.ok(pidFiles.includes(file('backup-info')));
+  assert.equal(pidFiles.length, 25);
   assert.equal(primaryFiles.filter(file => pidFiles.includes(file)).length, 0);
   assert.deepEqual([...primaryFiles, ...pidFiles].sort(), files.map(file => `apps/cli/test/${file}`).sort());
 });
@@ -121,7 +124,7 @@ test('flags without file selections apply to discovered files in the selected gr
   const nameFilter = ['--test_name_pattern', 'maintenance'];
   const plan = planTestRun(nameFilter, { ...input, group: 'windows-pid' });
   assert.equal(plan.mode, 'grouped');
-  assert.equal(plan.fileCount, 24);
+  assert.equal(plan.fileCount, 25);
   assert.equal(plan.phases.length, 1);
   assert.deepEqual(plan.phases[0]?.args.slice(0, 3), ['--test-concurrency=1', ...nameFilter]);
   assert.ok(plan.phases[0]?.files.includes(maintenance));
