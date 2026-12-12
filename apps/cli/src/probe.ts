@@ -1,12 +1,18 @@
 import { basename, join } from 'node:path';
 import { openSync, closeSync, readFileSync, writeSync, fsyncSync } from 'node:fs';
 import { API_VERSION, DEFAULT_BUDGET, ProbeSession, ProbeStore, sha256, validateBudget, check, sameFile } from '@euler/core';
-import type { Activity, Binding, SourceAck, ExecutionOwner, ProbeBudget, PurgeCarrierSelection, PurgeLineAck, PurgeLinePlan, RequestRecovery, RequestAttempt, RequestReconciliation } from '@euler/core';
+import type { Activity, Binding, SourceAck, ExecutionOwner, ProbeBudget, RequestStatus, PurgeCarrierSelection, PurgeLineAck, PurgeLinePlan, RequestRecovery, RequestAttempt, RequestReconciliation } from '@euler/core';
 import { CliArchive, preparePurgeLines, purgeLines } from './archive.ts';
 import type { ArchiveJournal } from './archive.ts';
 import { acquirePreparationWriter,preparationOpen } from './shadow-stage.ts';
 import { bindingOf, refreshSandbox, resourcesOf } from './sandbox.ts';
 import type { Sandbox } from './sandbox.ts';
+
+export function requestWarning(status: RequestStatus): string | null {
+  if (status.recovery) return 'Recovered from snapshot with a gap. This old stream is blocked; start a new session.';
+  return status.attempts.some(attempt => attempt.outcome === 'unknown-sent')
+    ? 'Unknown delivery: repeating work may duplicate cost or side effects. Reconcile or explicitly accept this risk for a linked new run.' : null;
+}
 
 export class CountingTransport {
   readonly kind = 'local-counting@1';

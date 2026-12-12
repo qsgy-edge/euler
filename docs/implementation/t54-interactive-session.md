@@ -151,7 +151,7 @@ Without a grant, an unbound session reads no project memories or published proje
 
 ## Unknown delivery and recovery
 
-Reopen the same store/session and inspect `/status` or `/request RUN_ID`. It does not resend old attempts or reset their usage. Seal an interrupted old run with `/seal RUN_ID` if needed. `/reconcile ATTEMPT_ID` uses the existing receipt reader; configured HTTP has no independent receiver-query protocol, so it returns `reconciliation-reader-unavailable` rather than consulting the counting receiver.
+Reopen the same store/session and inspect `/status` or `/request RUN_ID`. The per-run `warning` in `session-ready`, `/status` and `/request RUN_ID` flags unknown delivery and the risk of duplicate cost or side effects. Reopening does not resend old attempts or reset their usage. Seal an interrupted old run with `/seal RUN_ID` if needed. `/reconcile ATTEMPT_ID` uses the existing receipt reader; configured HTTP has no independent receiver-query protocol, so it returns `reconciliation-reader-unavailable` rather than consulting the counting receiver.
 
 To explicitly authorize a new linked request despite possible duplicate delivery:
 
