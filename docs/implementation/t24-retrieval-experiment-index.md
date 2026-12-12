@@ -104,6 +104,6 @@ Windows `f66ed96`，普通 9 工具、新预览、实发一次。`deepseek-flash
 
 历史原件目录为 `C:/Users/17945/AppData/Local/Temp/euler-t24-b5-restore-e5ca065e7db34a998e091e4c15b489ee/`。2026-12-01 本机复核时该路径不存在；下列三次通过的数值沿用当时的索引，未重新读取原件。`run.json` 固定 head `c3a69938ce1067237c92b4ddc0c9c8cb6ae2b53a`、tree `dea761341c85b5a1b61b687eaa8fb4d72a9adb23`，仅运行 database restore 用例，次数上限 3。该身份与上方模型实验基线分列。
 
-三份 `attempt-N/test.log` 均为 1 pass / 0 fail / 0 cancelled；三份 `maintenance.jsonl` 均为 `acquired: true`、`participantCount: 2`、`residualCount: 8`。参与者／残留数是 probe 的观测字段，acquired=true 的运行没有提供原失败的拒绝判定。没有找回首次被清理的 sandbox，本轮不关闭 B5。
+三份 `attempt-N/test.log` 均为 1 pass / 0 fail / 0 cancelled；三份 `maintenance.jsonl` 均为 `acquired: true`、`participantCount: 2`、`residualCount: 8`。参与者／残留数是 probe 的观测字段，acquired=true 的运行没有提供原失败的拒绝判定。首次被清理的 sandbox 未找回，三次复跑不能解释原拒绝。
 
-本索引记录开发实验和 B5 取证。B4 的 [Windows 新批独立首测](t24-retrieval-acceptance-plan.md#windows-新批独立首测结果)通过；[旧集复验](t24-first-cli-acceptance.md#同一封存集的-windows-独立复验)保留原判。B3、B5 仍开放。
+本索引记录开发实验和 B5 取证。B4 的 [Windows 新批独立首测](t24-retrieval-acceptance-plan.md#windows-新批独立首测结果)通过；[旧集复验](t24-first-cli-acceptance.md#同一封存集的-windows-独立复验)保留原判。B5 四案经独立核验，owner 已逐案接受时序或可用性余险，原失败仍未归因。剩余阻塞为 [B3 的 DeepSeek 官方路由核验](t24-retrieval-acceptance-plan.md#b3零外发复算与剩余实验前置)。

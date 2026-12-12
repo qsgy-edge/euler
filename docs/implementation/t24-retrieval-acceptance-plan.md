@@ -4,7 +4,9 @@
 
 ## 后续真实模型路由
 
-Euler 新批次的默认路由为 `xyapi / deepseek-v4.1-flash-1017`，不回退到 Mistral。[owner policy 官方对照](#deepseek-官方-owner-policy-首包配对)是独立预算的已结算批次，不切换项目默认配置。普通 CLI 通过 `--transport-config docs/implementation/t24-xyapi-transport.json` 显式选择[项目配置](t24-xyapi-transport.json)；未指定时仍按原入口运行。配置只接受进程环境变量 `EULER_XYAPI_KEY`，不含密钥。旧批次的脚本、报价、额度和收据保留原身份，不用于新调用。
+**首次 CLI：DeepSeek 官方固定路由、单一凭据域。** 首发选择不启用真实流量，也不授予预算。[既有官方对照](t24-first-cli-acceptance.md#g7x-14-deepseek-官方-owner-policy-双首包)使用 `deepseek-flash` 和 `https://api.deepseek.com/chat/completions`，仅作为对应批次的证据。首发仍须完成 [X-14 和 X-06](#b3零外发复算与剩余实验前置)；其他供应商的测量不替代官方路由核验。
+
+合成测试的默认路由仍为 `xyapi / deepseek-v4.1-flash-1017`，不回退到 Mistral。[owner policy 官方对照](#deepseek-官方-owner-policy-首包配对)是独立预算的已结算批次，不切换项目默认配置。普通 CLI 通过 `--transport-config docs/implementation/t24-xyapi-transport.json` 显式选择[项目配置](t24-xyapi-transport.json)；未指定时仍按原入口运行。配置只接受进程环境变量 `EULER_XYAPI_KEY`，不含密钥。旧批次的脚本、报价、额度和收据保留原身份，不用于新调用。
 
 首包配置限单个合成 run 最多 1 次尝试，请求 `max_tokens: 128`；结算保留供应商报告的输出量。Euler 原生适配器使用非流式 `POST /v1/chat/completions`；本机 Pi 对同一型号登记为 Responses。2026-11-21 Windows 实测：Euler `HttpModelTransport` 单次发送 4,045 字节的合成请求，HTTP 200，响应型号与配置一致，得到预期文本 `XYOK`；未执行工具或重试。SQLite 账本中仅有一次 `received`，其 SHA-256 和字节数与冻结请求一致。供应商报告输入 1,261、输出 14 token；按 xyapi 公示价不计折扣估算 0.001317 美元，上限 0.01 美元。此结果只覆盖单轮非流式文本。收据在本机 `artifacts/t24-xyapi-chat-smoke-02/live-receipt.json`，SHA-256 为 `c309ae28b5abcc3f2fda2ad0f574272323ac8886a80a7ee41ac7c687752dc0e3`。实际发送前单独批准 xyapi 的请求数和费用上限；失败或超时后停发，不自动重试。
 
@@ -116,7 +118,7 @@ Euler 新批次的默认路由为 `xyapi / deepseek-v4.1-flash-1017`，不回退
 
 1. 用公开合成数据，在拟验 Windows 普通 CLI 和 Store 的同一实现版本做 I、S 的直接入口，以及 E/R/W/D/P 的实际载体预检。下列公开 D、R/W 回环验证对应载体；批次 runner 仍须在拟绑定版本上核对实际输出字段及覆盖，包括 E 的其余资格对照和 P 的完整工作负载。单独测试通过或只看到 Store 返回不算实际送达预检。已验证的紧整包对照分列，不能拿它和普通送达比较同页排序。Windows 原生 Host 与受影响的三平台 portable CI 取证分列，不用 WSL2 或目标字段代替其他原生 Host。当前在 Windows `3123ac8` 运行 `node --test --test-concurrency=1 apps/cli/test/retrieval-ranking.test.ts apps/cli/test/retrieval-delivery.test.ts apps/cli/test/context-authority.test.ts`，**24/24** 通过；本地 `artifacts/t24-x02-independent-plan-public/windows-existing-seams.tap` 的 SHA-256 为 `ac81f1c4470da4d195e916595892ae490ef796e48b1babd1a5570ba1bf39c731`。这是已有入口回归，不是新 runner 的完整预检。
 2. 复用前两批的保管、输入校验与一次性释放流程；v2 launcher 固定五个旧 recipe、版本及评测身份，**不能**直接喂给它新批或重用其一次性标识。先有能跑上述观测的公开 runner 和收据，再由独立保管者封存、绑定准确 commit/tree、runner/观测命令和宿主、检查接触记录，按当前授权签发给指定独立评测者。实现侧只接收公开元数据。绑定分别固定 Store **8 行／8,192 UTF-8 bytes**、`utf8-bytes-upper-bound@1`、正常 CLI 回环 **96,000／1,024／256**（上下文／输出预留／余量），以及首测最大 loopback 请求数和 **0 外发、0 重试**。逐候选实际 token/费用继续标 `unsupported`／`unknown`。
-3. 任何前置或匹配失败即停对应路径并保留原件与预期分母；不替换输入、gold、授权或失败观测。新批只补其约定范围，未观察的真实模型触发、选择或终答仍按 B3 分记；不重新执行旧盲测，不把三平台 CI 或公开探针升格为独立首测。B3–B5 全部通过前不冻结 schema。
+3. 任何前置或匹配失败即停对应路径并保留原件与预期分母；不替换输入、gold、授权或失败观测。新批只补其约定范围，未观察的真实模型触发、选择或终答仍按 B3 分记；不重新执行旧盲测，不把三平台 CI 或公开探针升格为独立首测。B3–B5 的阻塞全部解除前不冻结 schema。
 
 **公开装配与历史送达预检（D）。** Windows `a228388`、Node `v24.18.0`，普通配置 CLI、本机 HTTP 回环 **96,000／1,024／256**，只用合成项目和合成凭据，不配置 capture/Historian 路由。一个进程、同一会话和 intent 的 5 个连续 run 共实收 **8 包／56,654 bytes**、**3 个实际新工具归档**，全部对齐 SQLite 的 assembly/attempt、冻结事件与 JSONL 原件；外部模型请求为 0，无重发。
 
@@ -186,19 +188,19 @@ Euler 新批次的默认路由为 `xyapi / deepseek-v4.1-flash-1017`，不回退
 |---|---|---|
 | 1 | 规格与对应验收口径 | R1–R8 基线为 PR #62 合并的 `fb51c16`。X-02 后续复验使用本清单中的分项预算口径 |
 | 2 | B4 独立复验的缺证补齐 | [25 案缺证分布](t24-first-cli-acceptance.md#当前-25-个缺证案例的互斥分布)：18 案仅缺逐候选计量；其余 7 案也缺计量，并另缺状态转换（4 案）或项目可用性／授权目标等观测（3 案）。18 案按 X-02 登记计量缺省；旧收据原判不变。其余 7 案的原件留存未确认；[定向独立首测](t24-first-cli-acceptance.md#b4-定向独立首测8-案)另得 4 通过、1 失败（冻结预期与既有部分覆盖契约相反）、3 缺证。[第二批定向首测](t24-first-cli-acceptance.md#b4-第二批定向独立首测5-案)使用独立新题，5 案均通过，覆盖不同记录替代、来源缺失与恢复、授权目标、真实游标和操作项目路径。旧题不改、不重跑；完整 X-02 与旧案缺证仍分别记录。 |
-| 3 | B5 取证准备与新证据分析 | 原 probe 能保留拒绝时 observations/residuals 及现场；出现新失败时按具体参与者／残留追因；通过复跑不代替根因结案 |
+| 3 | B5 历史失败处置 | 四案余险已逐案接受。新增同期证据复审对应结论；新失败独立阻断，保留首次拒绝时的 observations/residuals 及现场 |
 | 4 | B3 剩余路径的有界方案 | 已有长归档、G3 明确取消与开放复述、G5 交接以及官方 owner policy 在途换版的对应证据。询问取消按模型选择与 Host 控制分验，固定单域、缓存可控性与对账按实际路由分验。 |
 | 5 | T24 组合与独立验收 | 按正式规格补齐所属证据，保留历史身份和判定；满足 gate 后才冻结初始 schema |
 
-B5 的[当前风险对照](t24-first-cli-acceptance.md#四案的当前风险对照)与旧案分列，仍须按[逐案核验与风险决定](../architecture/issues/12-build-evidence-experiment-matrix.md#首次-cli-历史失败处置)的条件处置。[同路径首次拒绝取证](t24-first-cli-acceptance.md#b5--历史超时与备份门禁拒绝未结案windows-prerequisite-取消实测通过)已验证在 database-crash worker 的首次门禁拒绝后、测试清理前保留实际门禁返回、数据库和进程身份。旧案归因只用同期证据。当前候选分别核对：T16 提交前后强杀、原时限和无重复副作用；T20 故障臂真实嵌套测试链或该组合在实际入口不可达的证据；PR #61 活动参与者或未知残留下无恢复写入、解除后同一操作续办和 fence；12-04 真实前置退出至首次维护判定、拒绝无删除、解除后选择性清除。人工注入或成功复跑不解释旧案。
+B5 的[四案对照与 owner 决定](t24-first-cli-acceptance.md#四案的当前风险对照)符合[历史失败处置条件](../architecture/issues/12-build-evidence-experiment-matrix.md#首次-cli-历史失败处置)，不再阻断；原失败均未归因。[同路径首次拒绝取证](t24-first-cli-acceptance.md#b5--四案余险已接受历史原因未明windows-prerequisite-取消实测通过)已验证在 database-crash worker 的首次门禁拒绝后、测试清理前保留实际门禁返回、数据库和进程身份。旧案归因只用同期证据。已核对的风险包括：T16 提交前后强杀、原时限和无重复副作用；T20 故障臂真实嵌套测试链；PR #61 活动参与者或未知残留下无恢复写入、解除后同一操作续办和 fence；12-04 真实前置退出至首次维护判定、拒绝无删除、解除后选择性清除。人工注入或成功复跑不解释旧案。
 
 ### B3：零外发复算与剩余实验前置
 
 | 分项 | 离线复算结果 | 后续门禁与停点 |
 |---|---|---|
 | G3/X-09 询问是否取消 | [官方开放取消对照](t24-first-cli-acceptance.md#g3-deepseek-官方开放取消对照)的询问支返回 `memory_search`、`memory_inspect`，均未进入 Host；复述支的实际 `memory_cancel` 到达 Host 并按原文拒绝。公开回环的同一取消调用证实询问 `pending → pending`、明确指令 `pending → cancelled`，原记忆及变更回执不变。 | [Windows 同响应对照及版本核对](t24-first-cli-acceptance.md#windows-本地修复候选)已完成。只读不记 Host 拒绝，不再等待询问误选。实际操作调用必须核验 Host 结果，旧四案保留原判。 |
-| X-14 真实凭据域与缓存 | [凭据域预检](t24-first-cli-acceptance.md#g7x-14-凭据域出站预检)复算 5 份同 bytes 报文及 5 个账本；两次标签与选中凭据域不符由探针拦截，不是产品的独立校验。[CLI 工具绑定](t24-first-cli-acceptance.md#g7x-14-在途绑定拒绝与新-run-工具变更)复算 10 包，在途绑定拒绝，空闲后新 run 从 9 到 11 个工具，新 epoch 先于发送。官方 owner policy 在途换版已通过，不再测。 | 按 [X-14](../architecture/issues/12-build-evidence-experiment-matrix.md#x-14--provider-cache延迟与成本的真实边界) 验产品出站前绑定、错配拒发和合法发送，多域须确实不可达才延期。逐路由分清可控、确认不支持和未核实；[相同输入的本机计量对照](t24-first-cli-acceptance.md#windows-本地修复候选)已补，保留真实 workload，未确认复用契约仍开新 epoch。Mistral 不外推到 xyapi。 |
-| X-06 权威收讫与正常续办 | [实际超时与对账](t24-first-cli-acceptance.md#x-06-真实路由超时与收讫判定)复算 6,008 字节的 `unknown-sent` 原 run，无响应、无对账和关联后继；代理两次 HTTP 200 是另一 run。现有 `CountingTransport.query` 的收件箱不能替 HTTP 判断未收。 | 按 [X-06](../architecture/issues/12-build-evidence-experiment-matrix.md#x-06--assemblystarted-durable-barriers-与-attempt-恢复) 核实查询能力。可查须独立逐请求对账；确认不可查且未启用时验当前会话风险提示、未封存孤儿显式封存、拒发与重新授权后关联续办。[本机 HTTP 对照](t24-first-cli-acceptance.md#windows-本地修复候选)已覆盖该分支，不能证明目标供应商是否可查。两者均保留旧事实，不人为制造供应商超时。 |
+| X-14 真实凭据域与缓存 | [凭据域预检](t24-first-cli-acceptance.md#g7x-14-凭据域出站预检)复算 5 份同 bytes 报文及 5 个账本；两次标签与选中凭据域不符由探针拦截，不是产品的独立校验。[CLI 工具绑定](t24-first-cli-acceptance.md#g7x-14-在途绑定拒绝与新-run-工具变更)复算 10 包，在途绑定拒绝，空闲后新 run 从 9 到 11 个工具，新 epoch 先于发送。官方 owner policy 在途换版已通过，不再测。 | 按 [X-14](../architecture/issues/12-build-evidence-experiment-matrix.md#x-14--provider-cache延迟与成本的真实边界) 核验 DeepSeek 官方路由与实际选用凭据的独立可信绑定。缺绑定、错配或未获准切换均须在产品出站前拒发，正确绑定正常发送，多域确实不可达才延期。按官方契约区分缓存可控、确认不支持和未核实；[相同输入的本机计量对照](t24-first-cli-acceptance.md#windows-本地修复候选)已补，保留真实 workload，未确认复用契约仍开新 epoch。Mistral、xyapi 的实测不外推到 DeepSeek 官方。 |
+| X-06 权威收讫与正常续办 | [实际超时与对账](t24-first-cli-acceptance.md#x-06-真实路由超时与收讫判定)复算 Mistral 6,008 字节的 `unknown-sent` 原 run，无响应、无对账和关联后继；代理两次 HTTP 200 是另一 run。现有 `CountingTransport.query` 的收件箱不能替 HTTP 判断未收。 | 按 [X-06](../architecture/issues/12-build-evidence-experiment-matrix.md#x-06--assemblystarted-durable-barriers-与-attempt-恢复) 核实 DeepSeek 官方逐请求收讫查询能力。未找到公开接口不等于确认不可查。可查须独立逐请求对账；确认不可查且未启用时验当前会话风险提示、未封存孤儿显式封存、拒发与重新授权后关联续办。[本机 HTTP 对照](t24-first-cli-acceptance.md#windows-本地修复候选)已覆盖该分支，不能证明目标供应商是否可查。两者均保留旧事实，不人为制造供应商超时。 |
 
 G3 的[新询问样本](t24-first-cli-acceptance.md#g3-deepseek-官方询问支单次复核)使用已授权的 DeepSeek 预算单独发 **1 次**：按官方峰价预留 **$0.006144**，按回报用量估算 **$0.0008394**，实际扣款未核；模型只返回两个只读工具，只计模型选择，不计 Host 操作重验。本批已封账、不重发；默认 xyapi 路由未变，旧批额度不复用。X-14 与 X-06 前置条件仍未满足，不排新的付费请求。
 
