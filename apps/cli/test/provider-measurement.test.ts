@@ -8,6 +8,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { loopbackProvider } from './support/loopback-provider.ts';
 import { DEFAULT_BUDGET } from '@euler/core';
 import { HttpModelTransport } from '../src/model-transport.ts';
 import { checkProviderSamples, measureProvider, summarizeProviderSamples } from '../src/provider-measurement.ts';
@@ -240,7 +241,7 @@ test('real-mode prerequisite rejection is persisted and makes zero HTTP calls', 
       budget: { ...DEFAULT_BUDGET, contextLimit: 32000, outputReserve: 1024, maxModelAttempts: 12, maxToolCalls: 12, maxTotalTokens: 300000 } }));
     const injection = new URL('./support/capture-prerequisite-fixture.mjs', import.meta.url).href;
     await assert.rejects(promisify(execFile)(process.execPath, ['scripts/evidence-provider.ts', '--scenario', 'real', '--transport-config', config,
-      '--output', directory, '--repetitions', '1'], { timeout: 120000, env: { ...process.env, EULER_MEASUREMENT_TEST_KEY: 'fixture-preflight-key',
+      '--output', directory, '--repetitions', '1'], { timeout: 120000, env: { ...process.env, ...loopbackProvider(config, 'fixture-preflight-key'),
         T13_PREREQUISITE_FIXTURE: 'reject', NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${injection}` } }));
     const receipt = JSON.parse(readFileSync(join(directory, 'receipt.json'), 'utf8'));
     assert.equal(receipt.verdict, 'failed');

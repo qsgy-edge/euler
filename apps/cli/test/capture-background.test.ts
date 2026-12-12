@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { loopbackProvider } from './support/loopback-provider.ts';
 import { AGENT_BUDGET } from '../src/agent-cli.ts';
 import { startCli } from '../src/process-driver.ts';
 import { createSandbox, createSandboxSession, bindingOf, resourcesOf } from '../src/sandbox.ts';
@@ -42,7 +43,7 @@ async function fixture(hold = false, otherSession = false, rejectPrerequisites =
     contextWindow: 32000, maxTokens: 1024, budget: { ...AGENT_BUDGET, maxModelAttempts: 8 }, authorization: 'synthetic-test-only', captureCapability: 'standard' }));
   return { sandbox, job, bodies, requestReceived, release: () => release(),
     start: (command: string, ...args: string[]) => startCli([command, '--sandbox', sandbox.root, '--capture-config', path, ...args], 60000, undefined,
-      { ...process.env, T13_BACKGROUND_TOKEN: 'SYNTHETIC-BACKGROUND-TOKEN',
+      { ...process.env, ...loopbackProvider(path, 'SYNTHETIC-BACKGROUND-TOKEN'),
         NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${prerequisiteFixture}`,
         T13_PREREQUISITE_FIXTURE: rejectPrerequisites ? 'reject' : 'accept' }),
     async close() { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve()));

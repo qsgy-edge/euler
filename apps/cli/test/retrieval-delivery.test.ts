@@ -6,6 +6,7 @@ import { rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import test from 'node:test';
+import { loopbackProvider } from './support/loopback-provider.ts';
 import { AgentRun, sha256, type RequestStatus } from '@euler/core';
 import type { Model } from '@earendil-works/pi-ai';
 import { bindingOf, createSandbox, createSandboxSession, createSessionSandbox } from '../src/sandbox.ts';
@@ -184,7 +185,7 @@ test('ordinary CLI delivers single-Han memory and published sources within the c
       authNamespace: 'synthetic', credentialEnv: 'EULER_LITERAL_TEST_KEY', contextWindow: 32000, maxTokens: 1024,
       authorization: 'synthetic-test-only', budget: AGENT_BUDGET }));
     cli = startCli(['session', '--sandbox', sandbox.root, '--transport-config', path], 150000, undefined,
-      { ...process.env, EULER_LITERAL_TEST_KEY: 'synthetic-literal-header',
+      { ...process.env, ...loopbackProvider(path, 'synthetic-literal-header'),
         T13_PREREQUISITE_FIXTURE: 'accept', T13_PREREQUISITE_TARGETS: 'session', NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${new URL('./support/capture-prerequisite-fixture.mjs', import.meta.url).href}` });
     await cli.waitFor('session-ready');
     await sendCommand(cli, '/task Check the authorized riverbank label', 'session-task');

@@ -6,7 +6,9 @@ import { createServer } from 'node:http';
 import type { ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import test from 'node:test';
+import { loopbackProvider } from './support/loopback-provider.ts';
 import type { TestContext } from 'node:test';
 import { sourceEventId } from '@euler/core';
 import type { AgentStatus, ProbeBudget, RequestStatus, SourceAck } from '@euler/core';
@@ -61,7 +63,7 @@ async function fixture(t: TestContext, respond: (response: ServerResponse, ordin
   configure(budget);
   async function launch(environment: NodeJS.ProcessEnv = {}, sessionId?: string) {
     const cli = startCli(['session', '--sandbox', root, '--transport-config', config, ...(sessionId ? ['--session', sessionId] : [])], 150000, undefined,
-      { ...process.env, EULER_RECOVERY_TEST_KEY: 'synthetic-recovery-key', ...environment,
+      { ...process.env, ...loopbackProvider(config, 'synthetic-recovery-key'), ...environment,
         T13_PREREQUISITE_FIXTURE: 'accept', T13_PREREQUISITE_TARGETS: 'session',
         NODE_OPTIONS: `${environment.NODE_OPTIONS ?? process.env.NODE_OPTIONS ?? ''} --import=${prerequisiteFixture}` });
     clients.push(cli);
@@ -88,7 +90,7 @@ async function fixture(t: TestContext, respond: (response: ServerResponse, ordin
     const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-t54-recovery-project-'))); roots.push(root);
     writeFileSync(join(root, 'AGENTS.md'), 'T54 bound guidance survives an interrupted run.'); return root;
   }
-  return { launch, request, inspect, bodies, budget, projectRoot, root, configure };
+  return { launch, request, inspect, bodies, budget, projectRoot, root, configure, config };
 }
 
 async function closeCli(cli: Cli) {
@@ -203,6 +205,32 @@ test('session /cancel keeps an in-flight HTTP attempt unknown and ignores a late
   assert.equal(f.bodies.length, 1);
 });
 
+test('a credential change after /resume assembly never registers or resends the linked request', async t => {
+  const f = await fixture(t, (response, ordinal) => { if (ordinal > 1) answer(response, 'Unexpected re-send.'); });
+  const cli = await f.launch();
+  const { runId, before } = await cancelledRequest(f, cli);
+  await closeCli(cli);
+  const preload = new URL('rotate-after-assembly.mjs', pathToFileURL(f.config));
+  writeFileSync(preload, `import { HttpModelTransport } from '${new URL('../src/model-transport.ts', import.meta.url).href}';
+const stream = HttpModelTransport.prototype.stream;
+HttpModelTransport.prototype.stream = function (...args) {
+  process.env.EULER_RECOVERY_TEST_KEY = 'synthetic-other-domain';
+  return stream.apply(this, args);
+};`);
+  const reopened = await f.launch({ NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${preload.href}` });
+  const result = await sendCommand(reopened, '/resume ' + JSON.stringify({ relatedRunId: runId,
+    acceptDuplicateRisk: true, input: 'New synthetic input' }), 'session-result');
+  await closeCli(reopened);
+  const linked = f.inspect(result.runId as string);
+  assert.notEqual(result.runId, runId);
+  assert.equal(linked.ledger.run.relatedRunId, runId);
+  assert.equal(linked.ledger.assemblies.length, 1);
+  assert.equal(linked.ledger.attempts.length, 0);
+  assert.equal(result.networkCount, 0);
+  assert.equal(f.bodies.length, 1);
+  assert.deepEqual(f.inspect(runId).ledger, before.ledger);
+});
+
 test('session restart reports durable unknown runs without sending and explicit /resume authorizes a fresh linked budget', async t => {
   const budget = { ...AGENT_BUDGET, maxModelAttempts: 1 };
   const f = await fixture(t, (response, ordinal) => { if (ordinal > 1) answer(response, 'Synthetic resumed answer.'); }, budget);
@@ -210,6 +238,14 @@ test('session restart reports durable unknown runs without sending and explicit 
   await sendCommand(cli, '/bind ' + JSON.stringify({ projectId: randomUUID(), root: f.projectRoot() }), 'session-bound');
   const { runId, before } = await cancelledRequest(f, cli);
   await closeCli(cli);
+  const mismatch = startCli(['session', '--sandbox', f.root, '--transport-config', f.config], 15000, undefined,
+    { ...process.env, ...loopbackProvider(f.config, 'synthetic-recovery-key'), EULER_RECOVERY_TEST_KEY: 'synthetic-other-domain' });
+  mismatch.command('/resume ' + JSON.stringify({ relatedRunId: runId, acceptDuplicateRisk: true, input: 'New synthetic input' }));
+  mismatch.child.stdin.end();
+  assert.equal((await mismatch.exit).code, 1);
+  assert.equal(mismatch.observations.find(row => row.event === 'error')?.reason, 'provider-binding-mismatch');
+  assert.deepEqual(f.inspect(runId).ledger, before.ledger);
+  assert.equal(f.bodies.length, 1);
   const reopened = await f.launch();
   const status = await sendCommand(reopened, '/status', 'session-status');
   assert.equal(status.networkCount, 0);

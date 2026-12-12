@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
+import { loopbackProvider } from './support/loopback-provider.ts';
 import { DEFAULT_BUDGET } from '@euler/core';
 import { startCli } from '../src/process-driver.ts';
 import { createSandbox } from '../src/sandbox.ts';
@@ -68,7 +69,7 @@ if (process.argv.includes('remember') && process.argv.includes(${JSON.stringify(
   };
 }`);
   const cli = startCli(['remember', '--sandbox', sandbox.root, '--transport-config', config], 60000, undefined,
-    { ...process.env, EULER_CORRECTION_TEST_KEY: 'synthetic', T13_PREREQUISITE_FIXTURE: prerequisite,
+    { ...process.env, ...loopbackProvider(config, 'synthetic'), T13_PREREQUISITE_FIXTURE: prerequisite,
       NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${prerequisiteFixture} --import=${pathToFileURL(preload).href}` });
   async function completed(index: number) {
     const end = Date.now() + 15000;
@@ -172,7 +173,7 @@ test('the CLI reports an English irreversible direction conflict before a model-
     credentialEnv: 'EULER_CORRECTION_TEST_KEY', contextWindow: 12288, maxTokens: 4096, authorization: 'synthetic-test-only',
     budget: { ...DEFAULT_BUDGET, contextLimit: 12288, maxModelAttempts: 1, maxTotalTokens: 32000, outputReserve: 4096 } }));
   const cli = startCli(['remember', '--sandbox', sandbox.root, '--transport-config', config], 30000, undefined,
-    { ...process.env, EULER_CORRECTION_TEST_KEY: 'synthetic', T13_PREREQUISITE_FIXTURE: 'accept',
+    { ...process.env, ...loopbackProvider(config, 'synthetic'), T13_PREREQUISITE_FIXTURE: 'accept',
       NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${prerequisiteFixture}` });
   try {
     await cli.waitFor('remember-ready');
@@ -238,7 +239,7 @@ if (process.argv.includes('remember') && process.argv.includes(${JSON.stringify(
   syncBuiltinESMExports();
 }`);
   const cli = startCli(['remember', '--sandbox', sandbox.root, '--transport-config', config], 15000, undefined,
-    { ...process.env, EULER_CORRECTION_TEST_KEY: 'synthetic', NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${pathToFileURL(preload).href}` });
+    { ...process.env, ...loopbackProvider(config, 'synthetic'), NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${pathToFileURL(preload).href}` });
   let heldPid: number | undefined;
   try {
     await cli.waitFor('remember-ready');

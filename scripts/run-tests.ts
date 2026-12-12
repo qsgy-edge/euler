@@ -25,6 +25,7 @@ const SERIAL_TESTS = new Set([
 // Windows aggressively recycles exited PIDs under multi-worker child churn,
 // which can collide with process.kill(pid, 0) liveness checks in maintenance and reconciliation.
 const WINDOWS_PID_SENSITIVE_TESTS = new Set([
+  'backup-info.test.ts',
   'backup-inventory.test.ts',
   'backup-migration.test.ts',
   'backup-project-output.test.ts',

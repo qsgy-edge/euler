@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
+import { loopbackProvider } from './support/loopback-provider.ts';
 import type { TestContext } from 'node:test';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
@@ -79,7 +80,7 @@ test('configured ordinary stdin reaches the durable archive and HTTP route uncha
     authNamespace: 'synthetic-test', credentialEnv: 'EULER_SESSION_TEST_KEY', contextWindow: 32000, maxTokens: 1024,
     authorization: 'synthetic-test-only', budget: AGENT_BUDGET }));
   const cli = startCli(['session', '--sandbox', session.root, '--transport-config', config], 150000, undefined,
-    { ...process.env, EULER_SESSION_TEST_KEY: 'synthetic-session-test-key' });
+    { ...process.env, ...loopbackProvider(config, 'synthetic-session-test-key') });
   const first = '  Explain my synthetic question exactly: 蓝色 17.  ', second = '不要术语，解释我刚才的合成问题。';
   try {
     const ready = await cli.waitFor('session-ready');
@@ -194,7 +195,7 @@ test('configured model and approved native files share one bound session with gu
     authNamespace: 'synthetic-test', credentialEnv: 'EULER_SESSION_TEST_KEY', contextWindow: 32000, maxTokens: 1024,
     authorization: 'synthetic-test-only', budget: AGENT_BUDGET }));
   const cli = startCli(['session', '--sandbox', session.root, '--transport-config', config], 150000, undefined,
-    { ...process.env, EULER_SESSION_TEST_KEY: 'synthetic-session-test-key',
+    { ...process.env, ...loopbackProvider(config, 'synthetic-session-test-key'),
       T13_PREREQUISITE_FIXTURE: 'accept', T13_PREREQUISITE_TARGETS: 'session', NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${prerequisiteFixture}` });
   try {
     const ready = await cli.waitFor('session-ready');
@@ -243,7 +244,7 @@ test('configured capture and Historian drain through the ordinary session and pr
     authNamespace: 'synthetic-test', credentialEnv: 'EULER_SESSION_TEST_KEY', contextWindow: 32000, maxTokens: 1024,
     authorization: 'synthetic-test-only', captureCapability: 'standard', budget: AGENT_BUDGET }));
   const cli = startCli(['session', '--sandbox', session.root, '--transport-config', config, '--capture-config', config, '--historian-config', config],
-    150000, undefined, { ...process.env, EULER_SESSION_TEST_KEY: 'synthetic-session-test-key',
+    150000, undefined, { ...process.env, ...loopbackProvider(config, 'synthetic-session-test-key'),
       T13_PREREQUISITE_FIXTURE: 'accept', T13_PREREQUISITE_TARGETS: 'session,capture', NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${prerequisiteFixture}` });
   try {
     await cli.waitFor('session-ready');
@@ -301,7 +302,7 @@ test('configured capture resumes queued owner input at startup and after the nex
   writeFileSync(config, JSON.stringify({ provider: 'fixture', model: 'owner-capture', baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`,
     authNamespace: 'synthetic-test', credentialEnv: 'EULER_SESSION_TEST_KEY', contextWindow: 32000, maxTokens: 1024,
     authorization: 'synthetic-test-only', captureCapability: 'standard', budget: AGENT_BUDGET }));
-  const captureEnv = { ...process.env, EULER_SESSION_TEST_KEY: 'synthetic-session-test-key',
+  const captureEnv = { ...process.env, ...loopbackProvider(config, 'synthetic-session-test-key'),
     T13_PREREQUISITE_FIXTURE: 'accept', T13_PREREQUISITE_TARGETS: 'capture', NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${prerequisiteFixture}` };
   const cli = startCli(['session', '--sandbox', session.root, '--capture-config', config], 150000, undefined, captureEnv);
   try {

@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { loopbackProvider } from './support/loopback-provider.ts';
 import type { TestContext } from 'node:test';
 import { once } from 'node:events';
 import { DatabaseSync } from 'node:sqlite';
@@ -48,7 +49,7 @@ async function modelRoute(t: TestContext, root: string, respond: (body: string) 
     authNamespace: 'test', credentialEnv: 'EULER_RULE_TEST', authorization: 'synthetic-test-only', contextWindow: AGENT_BUDGET.contextLimit, maxTokens: AGENT_BUDGET.outputReserve, budget: AGENT_BUDGET }));
   return route;
 }
-const localEnv = { ...process.env, EULER_RULE_TEST: 'local-fixture' };
+const localEnv = (route: string) => ({ ...process.env, ...loopbackProvider(route, 'local-fixture') });
 const done = { message: { role: 'assistant', content: 'OK' }, finish_reason: 'stop' };
 
 test('a started rule cleanup accepts partial erasure only within the frozen ranges', () => {
@@ -123,7 +124,7 @@ test('owner rule preview, rejection, publication and selective privacy purge use
   const create = start(['session-create', '--sandbox', sandbox]); assert.equal((await create.exit).code, 0);
   const session = (create.observations.find(o => o.event === 'session-created')!.binding as { sessionId: string }).sessionId;
   const bodies: string[] = [], route = await modelRoute(t, root, body => { bodies.push(body); return done; });
-  const reader = start(['session', '--sandbox', sandbox, '--session', session, '--transport-config', route], localEnv);
+  const reader = start(['session', '--sandbox', sandbox, '--session', session, '--transport-config', route], localEnv(route));
   await reader.waitFor('session-ready'); await sendCommand(reader, bind, 'session-bound');
   assert.equal((await sendCommand(reader, '写维护通报。', 'session-result')).terminal, 'completed');
   const body = JSON.parse(bodies[0]!); const guidance = body.messages.find((m: { role: string; content: string }) => m.role === 'system' && m.content.includes('local-guidance'));
@@ -177,7 +178,7 @@ for (const redact of [false, true, 'late-gap'] as const) test(`a rejected indepe
   });
   const created = start(['session-create', '--sandbox', sandbox]); assert.equal((await created.exit).code, 0);
   const session = (created.observations.find(o => o.event === 'session-created')!.binding as { sessionId: string }).sessionId;
-  const writer = start(['session', '--sandbox', sandbox, '--session', session, '--transport-config', route], localEnv);
+  const writer = start(['session', '--sandbox', sandbox, '--session', session, '--transport-config', route], localEnv(route));
   await writer.waitFor('session-ready'); await sendCommand(writer, bind, 'session-bound');
   const proposal = await sendCommand(writer, 'Propose the local instruction.', 'file-approval');
   assert.equal(proposal.content, proposed); assert.deepEqual(proposal.ruleMemoryIds, []);
@@ -273,7 +274,7 @@ test('a post-snapshot publication is observed by a new reader after restore and 
   const session = (created.observations.find(o => o.event === 'session-created')!.binding as { sessionId: string }).sessionId;
   renameSync(file, join(root, 'agents.md'));
   const route = await modelRoute(t, root, () => done);
-  const reader = start(['session', '--sandbox', sandbox, '--session', session, '--transport-config', route], localEnv);
+  const reader = start(['session', '--sandbox', sandbox, '--session', session, '--transport-config', route], localEnv(route));
   await reader.waitFor('session-ready'); await sendCommand(reader, bind, 'session-bound');
   assert.equal((await sendCommand(reader, 'Read the restored local instructions.', 'session-result')).terminal, 'completed');
   const archive = readFileSync(join(sandbox, 'session-' + session + '.jsonl'), 'utf8');
@@ -339,7 +340,7 @@ for (const restore of [false, true]) test(`a snapshot of a handwritten rule pred
   const route = await modelRoute(t, root, () => done);
   const created = start(['session-create', '--sandbox', sandbox]); assert.equal((await created.exit).code, 0);
   const session = (created.observations.find(o => o.event === 'session-created')!.binding as { sessionId: string }).sessionId;
-  const reader = start(['session', '--sandbox', sandbox, '--session', session, '--transport-config', route], localEnv);
+  const reader = start(['session', '--sandbox', sandbox, '--session', session, '--transport-config', route], localEnv(route));
   await reader.waitFor('session-ready'); await sendCommand(reader, bind, 'session-bound');
   const result = await sendCommand(reader, 'Read the existing local instructions.', 'session-result');
   assert.equal(result.terminal, 'completed');
@@ -393,7 +394,7 @@ test('an ordinary model-proposed addition retains the unrelated pre-existing AGE
       : { name: 'file_write', arguments: JSON.stringify({ path: 'AGENTS.md', content }) };
     return { message: { role: 'assistant', content: null, tool_calls: [{ id: 'rule-' + requests, type: 'function', function: fn }] }, finish_reason: 'tool_calls' };
   });
-  const writer = start(['session', '--sandbox', sandbox, '--transport-config', route], localEnv); await writer.waitFor('session-ready');
+  const writer = start(['session', '--sandbox', sandbox, '--transport-config', route], localEnv(route)); await writer.waitFor('session-ready');
   const preview = await sendCommand(writer, '以后按以前的青砚落款写通报。', 'file-approval'); assert.equal(preview.content, content);
   assert.deepEqual(preview.ruleMemoryIds, [mem.recordId]);
   const written = await sendCommand(writer, String(preview.command), 'session-result'); assert.equal(written.terminal, 'completed');
@@ -401,7 +402,7 @@ test('an ordinary model-proposed addition retains the unrelated pre-existing AGE
   const next = start(['session-create', '--sandbox', sandbox]); await next.exit;
   const session = (next.observations.find(o => o.event === 'session-created')!.binding as { sessionId: string }).sessionId;
   readOnly = true;
-  const reader = start(['session', '--sandbox', sandbox, '--session', session, '--transport-config', route], localEnv);
+  const reader = start(['session', '--sandbox', sandbox, '--session', session, '--transport-config', route], localEnv(route));
   await reader.waitFor('session-ready'); await sendCommand(reader, bind, 'session-bound');
   await sendCommand(reader, '写通报。', 'session-result'); assert.ok(observed.includes(derived));
   reader.command('/exit'); await reader.exit;

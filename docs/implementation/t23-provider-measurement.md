@@ -9,7 +9,7 @@ npm run evidence:provider -- --repetitions 1 --output artifacts/provider-local
 
 默认启动本机 loopback HTTP fixture，不调用外部模型。输出目录必须尚不存在，默认在 `artifacts/provider-<timestamp>/`。`receipt.json` 汇总样本、费用依据、分位数、检查与证据缺口；`observations.jsonl` 在每次 transport 结算时同步追加。三平台 CI 运行同一合成入口并上传产物。
 
-已有明确授权的测试配置与预算时，可运行：
+已有明确授权的测试配置、[宿主绑定](#host-binding)与预算时，可运行：
 
 ```powershell
 npm run evidence:provider -- --scenario real --transport-config C:\test\route.json --pricing C:\test\pricing.json --repetitions 3 --output artifacts/provider-measured
@@ -44,6 +44,27 @@ npm run evidence:provider -- --scenario real --transport-config C:\test\route.js
 这些数值是配置示例，实际调用使用 owner 批准的值。凭据只从指定环境变量解析，不写入测量产物。real 模式先执行既有 transport、ledger、admission、context 和 Historian 前置测试；其命令、退出码、耗时和输出摘要保存在 `prerequisites.json`。失败不发送模型请求。
 
 预算约束整组测量：新 run 只获得扣除前序消耗后的 attempt、tool、token 和 wall-clock 额度。消耗由 Core 账本与 `AgentRun.chargedTokens()` 提供，包含 Core-owned 检索工具；换样本不重置总预算。`Ctrl+C` 取消当前 run，保留已发请求的结果或 unknown。命令退出即停止，不安装后台进程。
+
+## Host binding
+
+所有通过配置文件启用的 HTTP 请求（含回环）都要求可信宿主在进程启动前另行提供 `EULER_PROVIDER_BINDING`。一个进程只接受一条绑定。前台、capture、Historian、显式续办和测量入口沿用同一规则；各自的预算、能力和合成数据限制仍生效。无配置的内建回环 fixture 不依赖宿主凭据。
+
+首次由 owner 在可信来源核对凭据所属域和固定路由，在宿主侧独立保存下列 JSON。示例对应上面的测试路由，尖括号部分须替换。不要把绑定放进项目、会话或路由 JSON，也不要在启动时根据当前路由或密钥自动重算。
+
+```json
+{
+  "provider": "test-provider",
+  "model": "test-model",
+  "baseUrl": "https://provider.example/v1",
+  "authNamespace": "authorized-synthetic-test",
+  "credentialEnv": "EULER_TEST_KEY",
+  "credentialSha256": "<已确认凭据原值 UTF-8 字节的 64 位小写十六进制 SHA-256>"
+}
+```
+
+例如在 PowerShell 7 中，由可信启动环境加载已确认的记录：`$env:EULER_PROVIDER_BINDING = Get-Content -Raw -LiteralPath 'C:\host\provider-binding.json'`。密钥仍只通过指定环境变量提供。轮换须重新确认、更新绑定并重启；指纹只校验与确认时的一致性，不能自行证明首次归属。绑定不授予流量或预算。
+
+加载配置和装配时核对路由、凭据域与指纹。发送登记前再核对请求身份、正文模型、启动绑定与实际 Bearer 值。缺绑定、错配或进程内换绑时该请求不出站，不登记 attempt，也不产生 `unknown-sent`。受信任的是宿主启动环境；能同时替换启动绑定和凭据的宿主不在此机制的保证范围内。
 
 ## 固定 workload 与请求证据
 

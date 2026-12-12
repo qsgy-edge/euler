@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { loopbackProvider } from './support/loopback-provider.ts';
 import { DEFAULT_BUDGET, sha256 } from '@euler/core';
 import type { Binding } from '@euler/core';
 import { startCli } from '../src/process-driver.ts';
@@ -81,7 +82,7 @@ for (const gate of ['full', 'skip-expand', 'reject'] as const) test(`context CLI
     authorization: 'synthetic-test-only', budget: { ...DEFAULT_BUDGET, contextLimit: 24000, outputReserve: 1024,
       maxModelAttempts: 10, maxToolCalls: 10, maxTotalTokens: 600000, wallClockMs: 30000 } }));
   const cli = startCli(['context', '--scenario', 'real', '--sandbox', sandbox.root, '--transport-config', config], 150000, undefined,
-    { ...process.env, EULER_CONTEXT_TEST_KEY: 'synthetic-context-key', ...(gate === 'reject' ? {
+    { ...process.env, ...loopbackProvider(config, 'synthetic-context-key'), ...(gate === 'reject' ? {
       T13_PREREQUISITE_FIXTURE: 'reject', NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${prerequisiteFixture}`,
     } : gate === 'skip-expand' ? {
       T13_PREREQUISITE_FIXTURE: 'accept', T13_PREREQUISITE_TARGETS: 'context', NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${prerequisiteFixture}`,

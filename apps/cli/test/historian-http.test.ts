@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { loopbackProvider } from './support/loopback-provider.ts';
 import { DEFAULT_BUDGET, sha256 } from '@euler/core';
 import { startCli } from '../src/process-driver.ts';
 import { createSandbox } from '../src/sandbox.ts';
@@ -35,7 +36,7 @@ for (const gate of ['full','reject'] as const) test('Historian CLI binds actual 
     captureCapability: 'standard', authorization: 'synthetic-test-only', budget: { ...DEFAULT_BUDGET, contextLimit: 40000, outputReserve: 1024,
       maxModelAttempts: 12, maxToolCalls: 12, maxTotalTokens: 600000, wallClockMs: 30000 } }));
   const cli = startCli(['historian', '--scenario', 'real', '--sandbox', sandbox.root, '--transport-config', config], 150000, undefined,
-    { ...process.env, EULER_HISTORIAN_TEST_KEY: 'synthetic-historian-key', ...(gate === 'reject' ? {
+    { ...process.env, ...loopbackProvider(config, 'synthetic-historian-key'), ...(gate === 'reject' ? {
       T13_PREREQUISITE_FIXTURE: 'reject', NODE_OPTIONS: (process.env.NODE_OPTIONS ?? '') + ' --import=' + prerequisiteFixture,
     } : {}) });
   try {

@@ -11,6 +11,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { sha256 } from '@euler/core';
 import { startCli } from '../apps/cli/src/process-driver.ts';
 import { AGENT_BUDGET } from '../apps/cli/src/agent-cli.ts';
+import { loopbackProvider } from '../apps/cli/test/support/loopback-provider.ts';
 
 const directory = join('artifacts', 't55-' + Date.now());
 mkdirSync(directory, { recursive: true });
@@ -20,9 +21,9 @@ const receipt = { commit: execFileSync('git', ['rev-parse', 'HEAD'], { encoding:
   workingTree: execFileSync('git', ['status', '--short'], { encoding: 'utf8' }).trim(),
   fixtureHash: sha256(readFileSync(new URL(import.meta.url))), startedAt: new Date().toISOString(),
   platform: process.platform, release: release(), node: process.version };
-function start(name: string, args: string[]) {
+function start(name: string, args: string[], env?: NodeJS.ProcessEnv) {
   writeFileSync(join(directory, name + '-command.json'), JSON.stringify(args));
-  const cli = startCli(args, 150000, undefined, { ...process.env, EULER_SCOPE_TEST_KEY: 'synthetic-scope-only' }); clients.push(cli);
+  const cli = startCli(args, 150000, undefined, env); clients.push(cli);
   cli.child.stdout.on('data', bytes => appendFileSync(join(directory, name + '-stdout.jsonl'), bytes));
   cli.child.stderr.on('data', bytes => appendFileSync(join(directory, name + '-stderr.txt'), bytes));
   const send = (line: string) => { appendFileSync(join(directory, name + '-stdin.txt'), line + '\n'); cli.command(line); };
@@ -170,7 +171,8 @@ try {
       baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`, authNamespace: 'synthetic',
       credentialEnv: 'EULER_SCOPE_TEST_KEY', contextWindow: 32000, maxTokens: 1024, authorization: 'synthetic-test-only',
       captureCapability: 'standard', budget: { ...AGENT_BUDGET, maxModelAttempts: 8, maxTotalTokens: 256000 } }));
-    const normal = start('normal-verify', ['session', '--sandbox', normalRoot, '--capture-config', config]);
+    const normal = start('normal-verify', ['session', '--sandbox', normalRoot, '--capture-config', config],
+      { ...process.env, ...loopbackProvider(config, 'synthetic-scope-only') });
     await normal.cli.waitFor('session-ready');
     const result = await normal.command('/drain', 'session-drained');
     const jobs = result.capture as { stage: string; record: { recordId: string; lifecycle: string; source: { binding: { projectId: string | null } } } }[];

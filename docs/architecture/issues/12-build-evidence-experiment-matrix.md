@@ -354,7 +354,9 @@ D7.5 的 workload、control baseline、quality rules、overhead budget、阈值�
 
 ## 首次 CLI 历史失败处置
 
-仅限 T16 事务内强杀超时、T20 owner receipt 超时、PR #61 database restore 首次拒绝和 12-04 项目规则 purge 预览超时。原失败须可定位，保留其未归因结论。当前候选须有同一风险的可复算正反例、必要的真实进程链和独立核验，排除未解释的高影响差异后，owner 才可逐案接受剩余时序或可用性风险。接受仅解除该案阻塞，不改标 PASS 或已归因。
+仅限以下五次历史失败：T16 事务内强杀超时、T20 owner receipt 超时、PR #61 database restore 首次拒绝、12-04 项目规则 purge 预览超时，以及 PR #78 的 [Windows Info 恢复首次拒绝](https://github.com/qsgy-edge/euler/actions/runs/48973184140/job/150628577997)（`1fe780e`，attempt 1）。
+
+原失败须可定位，保留其未归因结论。当前候选须有同一风险的可复算正反例、必要的真实进程链和独立核验，排除未解释的高影响差异后，owner 才可逐案接受剩余时序或可用性风险。接受仅解除该案阻塞，不改标 PASS 或已归因。
 
 不能排除误写、漏删、误删、越权、重复发送或不可恢复时继续阻断。复跑通过、放宽时限和拼接不同夹具均不充分。新增同期证据须复审；新失败独立阻断，保全首次现场，不继承旧案处置。
 

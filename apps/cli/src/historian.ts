@@ -68,8 +68,8 @@ export async function runHistorianDemo(sandbox: Sandbox, scenario: string, confi
         adapterVersion: configured ? 'capture-http@1' : 'capture-counting@1', signal: abort.signal,
         host: { stream: async function* (request, signal, send) {
           if (configured) {
-            yield* configured.transport.stream(request, signal, payload => {
-              const attempt = send(payload);
+            yield* configured.transport.stream(request, signal, (outbound, adapterVersion) => {
+              const attempt = send(outbound, adapterVersion);
               console.log(JSON.stringify({ event: 'historian-request', request, attemptId: attempt.attemptId }));
               return attempt;
             });
