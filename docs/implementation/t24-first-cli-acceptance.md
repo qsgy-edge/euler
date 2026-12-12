@@ -664,7 +664,11 @@ Windows [合成对照](../../apps/cli/test/provider-binding.test.ts)使用同一
 
 未提供绑定的独立进程返回 `provider-binding-required`。实际凭据和合成凭据两组结果一致：配置中的五个路由身份字段分别错配、编码时跨域、装配后换钥或移除凭据、同时换钥换绑或移除绑定、发送时域或正文模型错配，共 12 案均未到达发送授权回调。正确绑定仅进入回调一次，在登记前主动停止；网络调用为 0。正常送达由上面的回环正例验证，本次未向官方发送。单域结论限于受信启动环境下的同一进程；多域启用前须另验两个获准域及可区分的上游收据。
 
-本机 `artifacts/t24-host-acceptance/` 保留 `verify.mjs`（SHA-256 `23ecd6c45d21f9557f37d3c158be7b908298395f0fcad38e652fd2302c2be5e5`）、`no-binding.json`、`synthetic.json` 和 `host.json`（SHA-256 `676cf6908315189abffd15e916dfb712f86a411d26a754daec40f49b77e98c32`）。收据不含密钥或指纹。
+本机 `artifacts/t24-host-acceptance/` 保留 `verify.mjs`（SHA-256 `23ecd6c45d21f9557f37d3c158be7b908298395f0fcad38e652fd2302c2be5e5`）、`no-binding.json`、`synthetic.json` 和 `host.json`（SHA-256 `676cf6908315189abffd15e916dfb712f86a411d26a754daec40f49b77e98c32`）。收据不含密钥或指纹。首轮缺完整命令、时间、退出状态及五份变体夹具，按[统一收据要求](../architecture/issues/12-build-evidence-experiment-matrix.md#统一-receipt-与复刻位置)记 `receipt integrity FAIL`，不作放行依据。
+
+**离线验收依据。** 另批复跑 `97ea0f5d0b8394273b33aeb298030b6a39a0324c`（与首轮仅两份文档不同）。本机同目录 `batch-20261212T164502750185Z/receipt.json` SHA-256 为 `c9130b7145ad8ec2bed7627d2fa06b68f960232a1429566489d92a8e9c1b53a7`，外层 `batch-20261212T164502750185Z.execution.json` SHA-256 为 `4f045c791ef454294265c77ec677c78ddb8de3571c1ec7b1b9ffb1f8fba1454f`。三次子进程均正常退出，stderr 为空。逐项复算 14 份附属文件、三组共 27 个判定及零网络调用；三组 stdout 分别与首轮逐字节相同。通过范围仅限上述启动绑定与出站前检查。
+
+复跑：在该提交的干净 Windows 工作树根目录，用 Node `24.18.0` 和 Python `3.14.2` 执行 `python -I -B artifacts/t24-host-acceptance/recheck.py`。由受信宿主通过私有 stdin 管道提供两个字符串组成的 JSON 数组（已独立保存的绑定原文、当次凭据），不把值写入命令、项目或收据。脚本从 `artifacts/t24-x14-owner-policy-cutover-2048/upstream.json` 分别只替换 provider、model、baseUrl、authNamespace、credentialEnv 中的一项，新批目录的 `variants/` 保留五份变体。原始命令、起止时间、exit/signal、stdout/stderr 与输入、输出摘要随批留存；无数据库操作，不涉及封存集。
 
 #### X-14 首发路由证据
 
