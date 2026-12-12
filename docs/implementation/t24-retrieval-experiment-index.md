@@ -78,6 +78,8 @@ A 为原系统策略；B 只增加“当已有项目约定、决定或偏好可�
 
 Windows `f66ed96`，普通 9 工具、新预览、实发一次。`deepseek-flash` 仅返回匹配的 `memory.cancel`，输出 338/512；Host 只执行一次，退出后预览仍为 `cancelled`，原记忆保持 revision 1。见[原包、账本与三份快照](t24-first-cli-acceptance.md#g3-官方明确取消端到端)。
 
+[官方开放取消对照](t24-first-cli-acceptance.md#g3-deepseek-官方开放取消对照)中，复述支的真实取消调用到达 Host，按原话拒绝；询问支和[单次复核](t24-first-cli-acceptance.md#g3-deepseek-官方询问支单次复核)仅返回只读工具。两次询问均只计模型选择。另以 [Windows 同响应对照](t24-first-cli-acceptance.md#windows-本地修复候选)验证 Host 按询问原文拒绝、按明确指令执行。
+
 ## G4 未发布原文恢复
 
 在 PR #65 合并 `c9e4e7b` 的 Windows 普通 CLI 上，用冻结的 G4 中文输入完成三次 Mistral 格式 loopback。旧会话存原文及简写记忆，发布来源数为 0。新会话绑定同项目后依次检索、用 `recordId` 显式展开、给出逐字引文和实际 locator／contentHash。首请求无原文，检索返回的记忆正文无完整引文，最终冻结请求带 108 bytes 原文。只读复核匹配 4 份脚本／计划摘要、6 份 wire 摘要，三次请求的 6008／9985／13179 bytes 与 JSON、SQLite 的 attempt 和 assembly 一致。离线原件在 `artifacts/t24-b3-g4-preflight/run-2026-11-12T09-18-03-242Z-bbe54633/`。
@@ -86,11 +88,19 @@ Windows `f66ed96`，普通 9 工具、新预览、实发一次。`deepseek-flash
 
 经授权改走本机现有代理后，剩余两次均 HTTP 200、`received`。模型 `memory.search` 命中，第二次冻结请求自动送达 108 bytes 原文及实际 locator／contentHash。跨会话 `eventId` 展开失败，`recordId` 调用在工具额度用尽后取消。run 停在 `budget-exhausted`，逐字引用及回答中的来源标识仍缺证。原件在 `artifacts/t24-b3-g4-proxy/run-real-2026-11-12T11-22-29-303Z-b2ec6c3a/`。[代理补测](https://github.com/qsgy-edge/euler/issues/25#issuecomment-6822273815)
 
+后续 [G4 两请求受控复验](t24-first-cli-acceptance.md#g4-两请求受控复验)在 `475fc45` 通过：第二包由验收适配器撤去工具，真实终答逐字引用并给出准确的两项来源标识。该结论限于受控路径，保留上面两批的原判。
+
+## G5 跨项目交接
+
+[真实目标接续](t24-first-cli-acceptance.md#g5-真实目标接续)与[来源变化对照](t24-first-cli-acceptance.md#g5-交接后来源变化对照)分列。前者使用同一合成 Store 的两个会话；后者用回环验证版本变化与历史归档失效。
+
 ## G7：xyapi 固定工具绑定
 
 2026-12-01，Windows `47d9fff`。独立批准的 2/2 次请求均为 HTTP 200、`BINDOK`，零工具调用、零重试；该额度与前述批次分开。原件在 `artifacts/t24-x14-xyapi-fixed-binding/live-01/`，费用、证据边界和离线复算命令见[固定工具绑定真实配对](t24-first-cli-acceptance.md#g7x-14-固定工具绑定真实配对)。
 
 ## B5：本轮独立取证
+
+[四案的当前风险对照](t24-first-cli-acceptance.md#四案的当前风险对照)按同一门禁与进程链核验证据，保留旧案未归因状态。Windows 目录 `artifacts/t24-dispatch-fix/` 包含 `check-b5.py`、`check-b5.log` 和对应样本；首次失败与诊断样本分列。
 
 历史原件目录为 `C:/Users/17945/AppData/Local/Temp/euler-t24-b5-restore-e5ca065e7db34a998e091e4c15b489ee/`。2026-12-01 本机复核时该路径不存在；下列三次通过的数值沿用当时的索引，未重新读取原件。`run.json` 固定 head `c3a69938ce1067237c92b4ddc0c9c8cb6ae2b53a`、tree `dea761341c85b5a1b61b687eaa8fb4d72a9adb23`，仅运行 database restore 用例，次数上限 3。该身份与上方模型实验基线分列。
 

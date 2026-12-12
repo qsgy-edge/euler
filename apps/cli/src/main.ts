@@ -8,7 +8,7 @@ import { requireProject, DEFAULT_BUDGET, OWNER_POLICY_BYTE_LIMIT, ProbeStore, ch
 import type { ProbeBudget } from '@euler/core';
 import { createSandbox, createSessionSandbox, createSandboxSession, openSandbox, bindingOf, resourcesOf } from './sandbox.ts';
 import type { Sandbox } from './sandbox.ts';
-import { openProbe } from './probe.ts';
+import { openProbe, requestWarning } from './probe.ts';
 import { startCli } from './process-driver.ts';
 import { AGENT_BUDGET, runAgentDemo, runInteractiveSession } from './agent-cli.ts';
 import { deliverMemoryInfo, runInfoDelivery, runInfoQuery, runRememberSession } from './owner-memory.ts';
@@ -397,10 +397,7 @@ async function main() {
         const text = probe.archive.read(source).text;
         const receipt = probe.session.dispatch(probe.session.prepare(source.eventId, text));
         emit('request-resumed', { relatedRunId: status.run.runId, receipt });
-      } else emit('request-status', { ...status, warning: status.recovery
-        ? 'Recovered from snapshot with a gap. This old stream is blocked; start a new session.'
-        : status.attempts.some(attempt => attempt.outcome === 'unknown-sent')
-        ? 'Unknown delivery: repeating work may duplicate cost or side effects. Reconcile or explicitly accept this risk for a linked new run.' : null });
+      } else emit('request-status', { ...status, warning: requestWarning(status) });
     } finally { probe.close(); }
     return;
   }

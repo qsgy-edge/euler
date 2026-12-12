@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -17,7 +17,7 @@ import { openSandbox } from '../src/sandbox.ts';
 
 type Cli = ReturnType<typeof startCli>;
 type DurableRun = { runId: string; terminal: AgentStatus['terminal']; attempts: { attemptId: string; outcome: string }[];
-  sealed: boolean; relatedRunId: string | null };
+  sealed: boolean; relatedRunId: string | null; warning: string | null };
 
 function answer(response: ServerResponse, text: string, tool = false) {
   response.setHeader('content-type', 'application/json');
@@ -53,19 +53,21 @@ async function fixture(t: TestContext, respond: (response: ServerResponse, ordin
   const directory = mkdtempSync(join(tmpdir(), 'euler-t54-recovery-'));
   roots.push(root, directory);
   const config = join(directory, 'route.json');
-  writeFileSync(config, JSON.stringify({ provider: 'fixture', model: 'synthetic-recovery',
+  const configure = (budget: ProbeBudget) => writeFileSync(config, JSON.stringify({ provider: 'fixture', model: 'synthetic-recovery',
     baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`,
     authNamespace: 'synthetic-test', credentialEnv: 'EULER_RECOVERY_TEST_KEY', contextWindow: 32000, maxTokens: 1024,
     authorization: 'synthetic-test-only', budget }));
   const prerequisiteFixture = new URL('./support/capture-prerequisite-fixture.mjs', import.meta.url).href;
-  async function launch(environment: NodeJS.ProcessEnv = {}) {
-    const cli = startCli(['session', '--sandbox', root, '--transport-config', config], 150000, undefined,
+  configure(budget);
+  async function launch(environment: NodeJS.ProcessEnv = {}, sessionId?: string) {
+    const cli = startCli(['session', '--sandbox', root, '--transport-config', config, ...(sessionId ? ['--session', sessionId] : [])], 150000, undefined,
       { ...process.env, EULER_RECOVERY_TEST_KEY: 'synthetic-recovery-key', ...environment,
         T13_PREREQUISITE_FIXTURE: 'accept', T13_PREREQUISITE_TARGETS: 'session',
         NODE_OPTIONS: `${environment.NODE_OPTIONS ?? process.env.NODE_OPTIONS ?? ''} --import=${prerequisiteFixture}` });
     clients.push(cli);
     const ready = await cli.waitFor('session-ready');
-    assert.deepEqual(ready.binding, created!.binding);
+    if (sessionId) assert.equal((ready.binding as { sessionId: string }).sessionId, sessionId);
+    else assert.deepEqual(ready.binding, created!.binding);
     assert.ok(ready.route);
     return cli;
   }
@@ -86,7 +88,7 @@ async function fixture(t: TestContext, respond: (response: ServerResponse, ordin
     const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'euler-t54-recovery-project-'))); roots.push(root);
     writeFileSync(join(root, 'AGENTS.md'), 'T54 bound guidance survives an interrupted run.'); return root;
   }
-  return { launch, request, inspect, bodies, budget, projectRoot, root };
+  return { launch, request, inspect, bodies, budget, projectRoot, root, configure };
 }
 
 async function closeCli(cli: Cli) {
@@ -251,6 +253,61 @@ test('session restart reports durable unknown runs without sending and explicit 
     assert.ok(command);
     assert.deepEqual(JSON.parse(probe.archive.read(command).text.slice(8)), { relatedRunId: runId, acceptDuplicateRisk: true, input: newText });
   } finally { probe.close(); }
+});
+
+for (const scenario of ['approved', 'budget'] as const) test(`non-default session warns before sealing an interrupted HTTP run and rechecks ${scenario} recovery`, async t => {
+  const f = await fixture(t, (response, ordinal) => { if (ordinal > 1) answer(response, 'Synthetic recovery.'); });
+  const creator = startCli(['session-create', '--sandbox', f.root]);
+  assert.equal((await creator.exit).code, 0);
+  const { sessionId } = creator.observations.find(item => item.event === 'session-created')!.binding as { sessionId: string };
+  const cli = await f.launch({}, sessionId);
+  const root = f.projectRoot();
+  await sendCommand(cli, '/bind ' + JSON.stringify({ projectId: randomUUID(), root }), 'session-bound');
+  const { runId } = await sendCommand(cli, 'Interrupted synthetic request.', 'session-input');
+  await f.request(1);
+  cli.child.kill('SIGKILL'); await cli.exit;
+
+  if (scenario === 'budget') f.configure({ ...f.budget, maxTotalTokens: 1 });
+  const reopened = await f.launch({}, sessionId);
+  const status = await sendCommand(reopened, '/status', 'session-status');
+  const orphan = (status.runs as DurableRun[]).find(item => item.runId === runId)!;
+  assert.equal(orphan.sealed, false);
+  assert.equal(orphan.attempts[0]!.outcome, 'unknown-sent');
+  assert.ok(orphan.warning);
+  assert.match(orphan.warning, /duplicate cost or side effects/);
+  assert.match(orphan.warning, /HTTP reconciliation is unavailable/);
+  const ready = reopened.observations.find(item => item.event === 'session-ready')!;
+  assert.equal((ready.runs as DurableRun[]).find(item => item.runId === runId)?.warning, orphan.warning);
+  const read = () => sendCommand(reopened, `/request ${runId}`, 'session-request');
+  assert.equal((await read()).warning, orphan.warning);
+  const resume = (acceptDuplicateRisk: boolean) => '/resume ' + JSON.stringify({ relatedRunId: runId, acceptDuplicateRisk, input: 'Fresh synthetic input.' });
+  const denied = async (accept: boolean, reason: string) => {
+    const result = await acknowledged(reopened, resume(accept), 'session-command-rejected');
+    assert.equal(result.reason, reason);
+    assert.equal(f.bodies.length, 1);
+  };
+  await denied(true, 'recovery-run-not-sealed');
+  await acknowledged(reopened, `/seal ${runId}`, 'session-sealed');
+  const sealed = (await read()).ledger as RequestStatus;
+  assert.equal(sealed.sealed, true);
+  assert.deepEqual(sealed.attempts, orphan.attempts);
+  await denied(false, 'duplicate-risk-approval-required');
+  if (scenario === 'approved') {
+    renameSync(root, root + '-moved');
+    try { await denied(true, 'project-root-unavailable'); }
+    finally { renameSync(root + '-moved', root); }
+  }
+  const from = reopened.observations.length;
+  await acknowledged(reopened, resume(true), 'session-input');
+  const result = await reopened.waitFor('session-result', from);
+  const fresh = result.ledger as RequestStatus;
+  assert.equal(fresh.run.relatedRunId, runId);
+  assert.notEqual(fresh.run.runId, runId);
+  assert.equal(result.terminal, scenario === 'budget' ? 'budget-exhausted' : 'completed');
+  assert.deepEqual(fresh.attempts.map(a => a.outcome), scenario === 'budget' ? [] : ['received']);
+  assert.deepEqual((await read()).ledger, sealed);
+  await closeCli(reopened);
+  assert.equal(f.bodies.length, scenario === 'budget' ? 1 : 2);
 });
 
 test('session /window after a completed turn schedules a Core window before the next plain input sends', async t => {

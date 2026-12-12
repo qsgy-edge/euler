@@ -4,15 +4,35 @@ Issue：[#25](https://github.com/qsgy-edge/euler/issues/25)。综合证据核对
 
 ## 结论
 
-**Gate：BLOCKED。B1/B2 已闭合，B4 的 Windows 独立检索项通过。[B3、B5 搁置](https://github.com/qsgy-edge/euler/issues/25#issuecomment-7431203600)，保留未通过判定；[组合候选的三平台 CI](#组合候选的三平台-ci) 已通过，全量测试与制品已按同一候选核对。#25 保持开放，初始 schema 未冻结。**
+**Gate：BLOCKED。B1/B2 已闭合，B4 的 Windows 独立检索项通过。[B3、B5 待验](#放行条件与支持范围)，不主动付费补样；[合并后的三平台 CI](#合并后的三平台-ci) 作业成功，但 [X-06 崩溃原件](#x-06-崩溃原件与日志不符) 132/132 份与日志不符。修复候选的 [Windows 本机复算](#windows-本地修复候选) 44/44 一致，仍缺同版三平台归档。`ac0f574` 的实验库为 schema 39，独立迁移测试副本为 40。#25 保持开放，初始 schema 未冻结。**
 
 普通 CLI 输入、显式项目绑定及待定候选自动续办已由 [#54 / PR #56](https://github.com/qsgy-edge/euler/pull/56)、[#55 / PR #58](https://github.com/qsgy-edge/euler/pull/58) 交付，并在合并基线上通过受影响组合复验。共享 Core 三平台回归、Windows 实际 CLI/文件操作、候选验证、恢复与清理证据符合下述限定场景。真实 provider 与部分独立证据尚未齐备。
 
-已合并的组合复验基线为 [PR #70](https://github.com/qsgy-edge/euler/pull/70) 的 `475fc45`；两条本地修复合在一起的结果见[Windows 本地组合候选](#windows-本地组合候选)。共享上下文清理范围的专门证据绑定 [PR #67](https://github.com/qsgy-edge/euler/pull/67) 合并 `a04b494a8fdff3824f8da83313e7b101843d2c49`。项目级单字入口见 [T10](t10-memory-retrieval.md#explicit-single-han-search)。合并基线的 disposable schema／独立 forward-migration 测试副本为 **31／32**；本地 owner policy 候选 `16e1ce7` 为 **32／33**（[测试副本定义](../../apps/cli/test/support/backup-migration-worker.ts)，三处迁移停点见 `artifacts/t18-owner-policy-20261204-045246/checked-linux.log:4–6`）。原 B1/B2 组合原件继续按 schema 30／副本 31 归档。初始生产迁移未冻结。
+早期组合复验基线为 [PR #70](https://github.com/qsgy-edge/euler/pull/70) 的 `475fc45`；两条本地修复合在一起的结果见[Windows 本地组合候选](#windows-本地组合候选)。共享上下文清理范围的专门证据绑定 [PR #67](https://github.com/qsgy-edge/euler/pull/67) 合并 `a04b494a8fdff3824f8da83313e7b101843d2c49`。项目级单字入口见 [T10](t10-memory-retrieval.md#explicit-single-han-search)。合并基线的 disposable schema／独立 forward-migration 测试副本为 **31／32**；本地 owner policy 候选 `16e1ce7` 为 **32／33**（[测试副本定义](../../apps/cli/test/support/backup-migration-worker.ts)，三处迁移停点见 `artifacts/t18-owner-policy-20261204-045246/checked-linux.log:4–6`）。原 B1/B2 组合原件继续按 schema 30／副本 31 归档。初始生产迁移未冻结。
 
 判定依据是 [I01/I03/I05/I08](../architecture/issues/15-euler-v1-spec.md)、[08 §4a](../architecture/issues/08-automate-memory-evolution.md)、[X-card](../architecture/issues/12-build-evidence-experiment-matrix.md) 和 [D8 / Physical contract](../architecture/issues/13-select-target-v1-migration.md)。#25 是验收票；缺功能与基础验证交回所属实施票。
 
 ## 被测身份与原始证据
+
+### 合并后的三平台 CI
+
+2026-12-12，`main` 合并 PR #76 后的 [push 48941023107](https://github.com/qsgy-edge/euler/actions/runs/48941023107/attempts/1)，commit `ac0f574e36c9bd7b0f5761e4151a8a6bed015877`，tree `c87ac98e7594cd43a6376fc891afd085517a66bc`。首次运行 14/14 作业成功。逐平台复算最终 ZIP 的 GitHub SHA-256，核对 57 份顶层收据的实现身份、原件引用及其列出的 23,654 条文件摘要。该集合不含 `verification.log` 单独引用的 `t06-crash-*` 原件。各平台测试均为 1,265 项，失败、取消、todo 均为 0；跳过不计通过。
+
+| 平台 / check job | 制品 ID | 通过 / 跳过 | 文件摘要 | 收据 pass / evidence-gap |
+|---|---:|---:|---:|---:|
+| [Windows](https://github.com/qsgy-edge/euler/actions/runs/48941023107/job/150529732414) | 16603197038 | 1,261 / 4 | 7,982 | 9 / 10 |
+| [Ubuntu](https://github.com/qsgy-edge/euler/actions/runs/48941023107/job/150529732425) | 16603067374 | 1,169 / 96 | 7,836 | 5 / 14 |
+| [macOS](https://github.com/qsgy-edge/euler/actions/runs/48941023107/job/150529732428) | 16602917848 | 1,169 / 96 | 7,836 | 5 / 14 |
+
+Windows 的 `verification-windows-system-temp.log` 另计 40 通过、1 跳过。三平台的 provider 与 T11–T19 仍为 `evidence-gap`；Ubuntu、macOS 另有 T20、T21、T22a、T22b 的原生项目文件 Host 缺口。合成回归不替代 Windows 真实模型、用户环境或 [B4](#b4--windows-独立检索项通过) 的独立首测。
+
+**交接与授权。** 各平台 T18 的 17 个 `received` attempt 均关联到账本中的 assembly，并按 attempt、run、摘要及字节数匹配接收器；旧 grant 已撤销，库内有两个报告区段、一个交接单元和一个提案。三份测试日志均确认任务结束与撤销后重启、目标环境、部分覆盖、独立新会话接续、普通 Markdown 和快照恢复用例通过。另按原版本 `a39d703` 复算 [G5 真实交接](#g5-真实目标接续)两批 35 + 33 个文件摘要、六次请求及目标会话三项展开正文的哈希与终答引用。发起批 `incomplete`、接续批 `real-target-pass` 分列，不外推为 `ac0f574` 的真实模型实测。
+
+**恢复与清除。** T20 的 61 个场景在 Windows 全部通过；Ubuntu、macOS 各 59 个通过，`project-output-before/after` 不可用。T22b 每平台 14 个清除场景的 `after/` 和 `final/` 共 769 个文件（Windows 275、Ubuntu 和 macOS 各 247），均未检出目标正文、正文摘要、来源 locator、来源哈希或预览摘要。逐库核对逻辑回执不变、完成事件唯一、continuation 已清空、fence 开放及空闲页为零；非空 WAL 与主库在临时副本中一起只读核对。Windows 的第 15 项 `project-output` 为**预览前拒绝**：`purge-file-write-ownership-unresolved`，无预览、无清除事件，目标记录及接收摘要仍在，不计入已清除场景。其余两平台该项不可用。
+
+**冻结边界。** 上述 T18 和 T22b 库的 `user_version` 与 `schema_meta.schema_version` 均为 39，`ddl_hash` 与实现的 `probeSchemaDigest` 一致（`9993318b67ff9156bdfb0e4f05d7af8a1cf01fc25470a18f69464282c03582cf`）。三平台均通过未知版本拒绝、[39 → 40 测试副本](../../apps/cli/test/support/backup-migration-worker.ts)的正常提交及提交前后中断恢复点检查。该摘要仅标识实验 DDL，B3/B5 未放行，不能据此生成生产初始迁移。
+
+本机证据目录 `artifacts/t24-main-48941023107/` 保留 GitHub 元数据、三个 `synthetic-*-latest.download` ZIP 和 `verified.json`。在该目录用 `python verify.py` 核对收据，`python chain.py windows ubuntu macos` 核对组合路径，`python g5.py` 核对历史 G5（需同机原件）。
 
 ### 组合候选的三平台 CI
 
@@ -181,11 +201,33 @@ T18 counting 归档只有 payload hash/长度，不据此宣称完整 wire bytes
 | G6 Historian | 真实后台摘要、精确锚点及 compartment 发布通过。重放后真实无工具 JSON Schema 前台答复忠实保留数值、来源、Windows 限定及未核验事项，普通有工具前台历史停点保留。[组合收据](https://github.com/qsgy-edge/euler/issues/25#issuecomment-6850872889) |
 | G7 X-14 | 固定 workload 四条件 12/12 次 HTTP 200，已核对相同首包、P3 变体与 P1 变化的换窗，10/12 次供应商报告缓存读取。另一个配对批次以 4/4 次 HTTP 200 验证同一窗口内 AGENTS 更新使旧 epoch 在下一包启动前失效。显式重试使用本机注入的 503，同一 assembly 的两次真实请求逐字节一致。同 P0/P1、同 namespace 的两包换窗保持稳定前缀，并在第二包启动前开启新 window 和新 epoch。三包工具 schema/order 配对确认 Host 实发报文和 assembly 随单变量改变。非流式 TTFT 为 `unsupported`。[四条件测量](https://github.com/qsgy-edge/euler/issues/25#issuecomment-6853405204) · [AGENTS 更新配对](#g7x-14-同窗口-agents-更新) · [同 payload 显式重试](#g7x-14-同-payload-显式重试) · [同前缀换窗](#g7x-14-同-p0p1-与-namespace-换窗) · [工具 schema/order](#g7x-14-工具-schemaorder-序列化) · [固定工具绑定](#g7x-14-固定工具绑定真实配对) |
 
-**B3 待验。** G3 的四案独立真实模型批次已结算，三案通过 `memory.inspect` 到达 Host。英文开放复述返回 `explicit-correction-command-required`，中英文相反方向均返回冲突和重述提示。中文开放复述停在 `memory.search`。独立开放复述／相反方向四案中，仍未观察到真实模型提出变更或取消，并由 Host 重验当轮输入。T15 修复位于本地分支。[G3 独立批次](#g3-独立四案真实补验)。[公开取消配对](#g3-公开取消真实首轮)因首轮回报输出超过请求上限而封账。[xyapi 独立明确取消请求](#g3-独立明确取消实测)选对工具与 token，但在 Host 执行前被拦截。[DeepSeek 官方独立请求](#g3-官方明确取消端到端)补齐了明确指令的真实执行正例；[官方开放取消对照](#g3-deepseek-官方开放取消对照)另取到一次真实取消工具经 Host 按当轮原话拒绝；独立四案原判及询问支的 Host 缺证保留。X-14 剩余真实配对仍待验。X-06 已核实真实路由的客户端超时与 `unknown-sent`；供应商侧断点及对账后正常续办仍待验。后续真实请求默认使用 [xyapi 项目配置](t24-retrieval-acceptance-plan.md#后续真实模型路由)；[owner policy 官方配对](t24-retrieval-acceptance-plan.md#deepseek-官方-owner-policy-首包配对)单列，实发预算按批批准。归属 #7、#13–#19、#24。
+**B3 待验。** G3 的四案独立真实模型批次已结算，三案通过 `memory.inspect` 到达 Host。英文开放复述返回 `explicit-correction-command-required`，中英文相反方向均返回冲突和重述提示。中文开放复述停在 `memory.search`。独立开放复述／相反方向四案中，仍未观察到真实模型提出变更或取消，并由 Host 重验当轮输入。T15 修复已由 [PR #73](https://github.com/qsgy-edge/euler/pull/73) 合并为 `b1aeaae`；`ac0f574` 的 Core 与 CLI `memory-correction.ts` 均与 `7376502` 相同。[G3 独立批次](#g3-独立四案真实补验)。[公开取消配对](#g3-公开取消真实首轮)因首轮回报输出超过请求上限而封账。[xyapi 独立明确取消请求](#g3-独立明确取消实测)选对工具与 token，但在 Host 执行前被拦截。[DeepSeek 官方独立请求](#g3-官方明确取消端到端)补齐了明确指令的真实执行正例；[官方开放取消对照](#g3-deepseek-官方开放取消对照)另取到一次真实取消工具经 Host 按当轮原话拒绝；独立四案原判保留。询问只读不计 Host 拒绝，真实正反例与当前同响应对照分验。X-14 仍缺首发路由及可信单域绑定。X-06 已核实真实路由的客户端超时与 `unknown-sent`；目标路由能否查询收讫仍待核实，不能从客户端超时推断未收。后续真实请求默认使用 [xyapi 项目配置](t24-retrieval-acceptance-plan.md#后续真实模型路由)；[owner policy 官方配对](t24-retrieval-acceptance-plan.md#deepseek-官方-owner-policy-首包配对)单列，实发预算按批批准。归属 #7、#13–#19、#24。
+
+2026-12-12 复核 [DeepSeek 缓存](https://api-docs.deepseek.com/guides/kv_cache)、[Responses 参数](https://api-docs.deepseek.com/guides/responses_api)和 [Mistral 缓存](https://docs.mistral.ai/inference/conversations/advanced/prompt-caching.md)：DeepSeek 自动管理且不支持手动缓存键或保留期，Mistral 的键只提高命中机会。上述公开接口均未给出按请求禁用缓存或强制冷重置的控制，不据此推断 xyapi 的上游域或实际缓存状态。
 
 X-14 的公开接口核对和 Windows 回环补验已归档。已实测的 Mistral 路由使用供应商管理的缓存。公开契约仅说明 `prompt_cache_key` 可帮助命中兼容前缀，未确认 Euler 跨窗复用 epoch 所需的路由契约。缓存关闭和强制冷重置缺少可调用的控制。Historian 三包真实配对已确认，后台发布且未选入时前台保持同一 window 和 epoch。显式选入后的新 window 和 epoch 由本机 CountingTransport 核对。Skill 释放的三包真实配对已确认，同一任务续接时保留完整 Skill，显式结束后从新任务的 P0 移除。紧急 guidance 变更的两包真实配对确认旧包停发、旧 epoch 失效落盘和新版显式续办。xyapi 的两种[固定工具绑定](#g7x-14-固定工具绑定真实配对)已实发并收讫。DeepSeek 官方已收讫[仅 owner policy 不同的两份首包](#g7x-14-deepseek-官方-owner-policy-双首包)。[同一 CLI 的官方在途换版](#g7x-14-deepseek-官方在途换版)在 2,048 输出上限复验通过：旧 epoch 失效、旧工具未启动、新 epoch 先于 v2 实发，且新版在同一会话给出完整终答。512 上限批次的截断判定保留。namespace 的真实凭据域对照仍缺。普通 CLI 的[工具绑定边界](#g7x-14-在途绑定拒绝与新-run-工具变更)已在回环验证：在途 run 不接受项目绑定；空闲绑定后，新 run 才使用更新的工具表。[Historian 配对](#g7x-14-historian-已发布但未选入) · [Skill 释放配对](#g7x-14-任务结束释放-skill) · [紧急失效配对](#g7x-14-紧急失效与显式续办) · [接口与后续配对](t24-retrieval-acceptance-plan.md#x-14-缓存契约与剩余配对) · [X-14 验收矩阵](../architecture/issues/12-build-evidence-experiment-matrix.md#x-14--provider-cache延迟与成本的真实边界)
 
-[B3 剩余项和停点](t24-retrieval-acceptance-plan.md#b3零外发复算与剩余实验前置)分列询问支的 Host 重验、真实凭据域与缓存控制、权威收讫。已复算官方开放取消两支、回环取消配对、工具绑定、凭据域和 X-06 原件；本轮无新增外部模型请求，不重新测已通过的 owner policy 在途换版。
+[B3 剩余项和停点](t24-retrieval-acceptance-plan.md#b3零外发复算与剩余实验前置)按路由区分凭据域、缓存可控性和收讫查询。以下 Windows 合成验证不产生外部模型请求。
+
+#### Windows 本地修复候选
+
+本机 `artifacts/t24-dispatch-fix/evidence.sha256` 索引本节和 [B5 四案对照](#四案的当前风险对照)的 348 个文件，含诊断失败样本。清单 SHA-256 为 `f86d0bba28f10836c05b12496e321b740d0c31dac8ddb6523a6de7d95618b646`；在仓库根目录用 `sha256sum -c artifacts/t24-dispatch-fix/evidence.sha256` 核对。摘要只证明字节一致，结果按案例及其版本分别判定。
+
+**X-06 原件。** `5584cc1e790bf4059307deb9742be3270260ff43` 干净工作树的 [request-crash.test.ts](../../apps/cli/test/request-crash.test.ts) 46/46 通过。其中 44 个进程样本按原件复算案例、提交、断言、事件序列、attempt、接收器和 SHA-256：16 个未知结果均保留原判，4 个经计数器证实未收的样本各有一个关联新 run、一次送达及最终封存。开发时另注入断言错误、畸形输出、持续读取失败，均观察到非零退出、失败阶段和与磁盘相符的诊断摘要。失败探针不计入 44 个成功样本。本机 `artifacts/t24-dispatch-fix/` 的 `candidate.log` SHA-256 为 `0a086257b8f58ef2e8af905ba3c20f3461697840cffaae959afc3d0575e4b441`；`candidate.audit.json` 列出原件及摘要。仍须复算同一候选的 Windows、Ubuntu 和 macOS CI 制品。
+
+**X-06 交互。** [非默认会话](../../apps/cli/test/interactive-recovery.test.ts)在回环 HTTP 已收到请求、响应未返回时强杀 CLI。重开后 `session-ready`、`/status` 和 `/request` 提示 HTTP 不可对账及重复费用和副作用风险。未封存、未同意、项目根不可用或新预算不足均无新增外发；合法续办只发一次，关联新 run 不改写已封存的旧账本。回环只能证明产品行为，不能判定哪个真实路由没有独立查询能力，也不改变下述 Mistral 未知结果。
+
+**X-09 取消。** 普通工具表的真实非指令拒绝和明确执行分别见 [`6865f64`](#g3-deepseek-官方开放取消对照) 与 [`f66ed96`](#g3-官方明确取消端到端)。两次官方询问只计模型选择。对照 #73 后的 [Host 入口](../../apps/cli/src/memory-correction.ts) 与 [意图解析](../../packages/core/src/context/memory-correction.ts)：`model` 入口、显式取消语法及执行分支不变；冲突方向和不可逆删除的判定不匹配这两条输入。`05f0dd8` 的 `artifacts/t24-g3-cancel-pair/loopback-F60nd9/` 保留同预览、同 token、相同 `memory_cancel` 响应的当轮询问和明确取消。响应 SHA-256 均为 `563bf07707c93457161edadd013e5c32098afc7256f9691f3bde1db0cbc8a35d`；三份库依次为 pending、pending、cancelled，原记忆 head 不变，零变更收据。详见 `artifacts/t24-dispatch-fix/pair-audit.json`。后续 CLI 告警和测试改动不改变此路径。该对照满足询问控制项，不改写开放语料和真实模型的历史判定。
+
+**X-14 计量。** 本机 `artifacts/t24-dispatch-fix/meter.ts` 复用 [provider 测试](../../apps/cli/test/provider-measurement.test.ts)的合成场景，`meter/` 保存五对请求及样本（样本自身不含提交号）。逐包比较，两臂各 7 包，内容一一相同；越域、未授权工具、预算三对实际回报 cacheRead 0/80，判定、工具结果和发送次数一致。503 与断流两对未取得用量，只证明错误和未知状态一致。此项不证明真实缓存开关、冷启动或跨域隔离。首发路由及其独立可信绑定尚未确定；[配置工厂](../../apps/cli/src/model-transport.ts)读取的声明和环境变量名不能独立证明所属域，前台、capture、Historian 和续办均须受约束。
+
+#### X-06 崩溃原件与日志不符
+
+**`ac0f574` 的 X-06 独立复算阻塞，归 [T06 / #6](https://github.com/qsgy-edge/euler/issues/6)。** [CI 48941023107](#合并后的三平台-ci) 的每个最终 ZIP 中，按 `verification.log` 里 `dispatch-barriers@v1` 的 `artifact` 末两级路径逐个核对原始字节。Windows、Ubuntu、macOS 各有 4 类 owner × 11 个位置（含正常对照），路径、`kind` 和 `point` 均逐项对应。三个平台各 44 条日志均为 `pass`，各 44 份 JSON 均为 `status: fail`、`assertions: []`，缺 `runId`、`events`、`attempts` 和 `recoveryStatus`；全部 SHA-256 与 `artifactHash` 不符。
+
+例如 Windows `verification.log:886` 的 `t06-crash-win32-1797057095901/session-started-after.json` 声明 `004d55878514cfd948e8d7c70e50f664b2ee8f8aafb11cda141da72ec28aeb7a`，ZIP 内原件实为 `d1e9ed821024acd8995612f052a99c1070b73cd92273aada966edd082055f0af`。Ubuntu 和 macOS 同案均在各自日志第 1237 行。
+
+[候选测试源码](https://github.com/qsgy-edge/euler/blob/ac0f574e36c9bd7b0f5761e4151a8a6bed015877/apps/cli/test/request-crash.test.ts#L118-L141)在成功路径构造 `rawEvidence`，写到新路径的却是另一份失败记录；之后才追加成功断言，并以未落盘的 `rawEvidence` 计算诊断摘要。该差异证实原件不可复算，不能推断 132 次产品账本行为均失败。[本地修复候选](#windows-本地修复候选)与原 CI 分列，历史结果不回填。供应商对账另判。
 
 #### X-06 真实路由超时与收讫判定
 
@@ -942,12 +984,23 @@ PR #61 最终 head `c3a6993`（tree `dea7613`）的 database restore 单用例�
 
 另用合成会话在真实前置检查尚活时执行 `maintain`，首次门禁拒绝。三条 `alive` 活动中两条属于同一会话 CLI，另一条只有 `launch_pid`；其 PID 22208 与父会话 PID 56768、活动登记、`session-prerequisites-started` 及 Windows 进程创建／退出时间全部对齐，门禁观察后约 7.901 秒才退出；7 个残留均为 `expected`。拒绝时保全的 SQLite/WAL 复读确认该活动仍为 `alive` 且 fence 为 `closing`。随后取消维护，fence 打开。`overlap/session.jsonl` 和 `overlap/cli-56768.jsonl` 记录前置检查正常退出后，旧会话返回 `admission-closed` 并以 1 退出；对照脚本将未到达 `session-ready` 记为失败。两组均无外部模型请求、无残留子进程。原件和 `python -I -B artifacts/t24-b5-purge-process-e119d0a/verify.py` 只读核对入口在 `artifacts/t24-b5-purge-process-e119d0a/`。人为重叠只验证取证链能认领当前进程，未重现 12-04 原用例的单条 `alive`，不用于给原案或 PR #61 restore 归因。
 
-**B5 原件复核与停点。** 已按保留清单复算 22 份历史证据副本（T02 3、T20 17、T57 2），另复核 T16 同作业成功对照、两起维护拒绝的原日志及 restore/purge 两套进程取证收据。T16 仍缺超时实例的阶段时标；T20 仍缺原证据进程和嵌套测试是否启动的同期记录；PR #61 restore 缺拒绝时参与者与残留判定；12-04 purge 缺活动 ID 与进程身份的同期绑定。没有新增可归因原件，不加跑。将来若同路径自然失败，按确切 HEAD、调用路径、第一次拒绝和同一时间窗保全；新失败单列，归因仅对可绑定的实例有效。
+**B5 原件复核与停点。** 已按保留清单复算 22 份历史证据副本（T02 3、T20 17、T57 2），另复核 T16 同作业成功对照、两起维护拒绝的原日志及 restore/purge 两套进程取证收据。T16 仍缺超时实例的阶段时标；T20 仍缺原证据进程和嵌套测试是否启动的同期记录；PR #61 restore 缺拒绝时参与者与残留判定；12-04 purge 缺活动 ID 与进程身份的同期绑定。没有新增可归因原件，不复跑旧案取代归因。将来若同路径自然失败，按确切 HEAD、调用路径、第一次拒绝和同一时间窗保全；新失败单列，归因仅对可绑定的实例有效。
 
 #25 登记的 GitHub 前置均已关闭。B5 仍留 #2/T02、#12/owner-evidence 两次历史超时内部原因，以及 #20/T20 备份恢复维护门禁拒绝。12-04 的 `purge-preview` 超时另列。Linux 的退出顺序单列，不计为 Windows 失败。规则擦除中断恢复 P1 和 #38 的 T15 轮询竞态已有独立修复证据，不重新打开，也不用于关闭其他未解释失败。
 
+#### 四案的当前风险对照
+
+以下均为 Windows `8cf9765decbddfbe960eb2c87f1470617aa2b534` 合成实测。至 `5584cc1` 的差异限于未知送达告警和两处测试，不改变下列路径。原件相对本机 `artifacts/t24-dispatch-fix/`，`check-b5.py` 在临时副本复核数据库与 WAL。独立复核直接读取 14 份主快照及对应 WAL，完整性检查通过，外键检查均为零行。未发现重复提交、未获准删除或中断后无法续办的证据。各案只就下列时序、可用性余险交 owner 分别决定，历史根因仍未知。
+
+| 历史案 | 当前对照及原件 | 仍未知 |
+|---|---|---|
+| T16 | `t16.log` 指向 `artifacts/t02-2026-12-12T09-09-29-001Z/`，73 份文件摘要匹配。`47d5002` 与 `8cf9765` 的 [两文件 runner](../../scripts/evidence-memory.ts#L238-L243) 与 [恢复测试](../../apps/cli/test/memory-recovery.test.ts#L9-L46) 均未改动。外层限时 30 秒，单例 15 秒；`tests.stdout.txt:1–2` 分别为 1,317.7952 和 1,239.3119 ms。另跑的两份快照不沿用这些用时：事务内强杀后查询为空，提交后确认前强杀只查到一次更正；分别有 3/4 个事件、1/2 个修订、4/5 个投影任务，两臂均只有一个 Host Info 任务。 | 原超时所处阶段，未外推为断电安全。 |
+| T20 | `full-stdout/`、`full-receipt/` 的故障外层在 18.795/20.749 秒退出 1，均保留原 180 秒限制，每臂均真实运行两个嵌套测试文件，合计各 33/33。故障 CLI 的原始库无记忆、投影或请求写入；含正文的拒收对象只在受控原件中，公开摘要不含正文。该对象引用的是拒收前的控制台摘要，按 [runner](../../scripts/evidence-owner-memory.ts) 的原序列化规则可复算；实际控制台已替换为安全失败信息，不把被拒对象当作通过收据。 | 原停顿原因、真正撞限时的进程回收。 |
+| PR #61 | `restore-gate-d2119acd/` 同库依次因会话存活、未登记文件而拒绝，均无恢复记录或事件。解除后 `backup-worker.ts` 在 database 点中断，`phase-3` 为 prepared 且 fence 未开放；PID 5508 接替 9208，在 `phase-4` 完成同一 `fe7ae5c3-ec08-4d94-8153-8445c859ad46`，唯一恢复回执未变，fence 开放，新会话成功。 | 原拒绝时具体参与者与残留。 |
+| 12-04 | `purge-real/` 的写、读会话均执行真实的十文件前置，PID 41192/2468 在首次维护判定均为 absent。额外活动会话 35320 使首次获取被拒；解除后同一维护进程预览、提交并完成。拒绝与预览阶段记忆、请求、归档和项目文件未删。预览清单 `6063ceaa…` 的 23 表 133 行原像和变更范围相符；项目文件仅清空批准区间 `[46,97)`，原 BOM 与无关规则不变。独立请求及检索词保留，不代表全局关键词擦除。 | 额外会话改变等待窗口；未重现历史 PID 时序，不推断当时的阻塞者。 |
+
 ## 放行条件与支持范围
 
-B1/B2 的实施及受影响组合证据已闭合，B4 的 Windows 独立批通过。B3、B5 暂停主动补测，仍是冻结前置。B3 按缺项恢复：有能检验询问进入 Host 的新取证条件、可区分的上游凭据域／缓存控制，或能按请求身份对账的供应商收据时，只补对应项；不重复付费抽样。B5 只在取得历史实例的同期记录时重开该案归因；自然复发另案保全，不回填旧判。同树候选的三平台 portable CI 已核验通过；B3、B5 未放行。历史判定保留。初始 `migrations/001-initial.sql`、schema version、DDL SHA-256 和实现 commit 在通过后冻结，此后只做 forward migration。
+B1/B2 的实施及受影响组合证据已闭合，B4 的 Windows 独立批通过。[B3](t24-retrieval-acceptance-plan.md#b3零外发复算与剩余实验前置) 分验真实模型选择与 Host 控制，首发限定经核验的固定路由和单域，缓存与收讫依已核实能力分别验收。未启用能力不得冒充通过，不主动付费补样。[B5 四案](../architecture/issues/12-build-evidence-experiment-matrix.md#首次-cli-历史失败处置)原判保留；[当前正反例与进程链](#四案的当前风险对照)已独立核验，owner 尚未逐案接受剩余风险。三平台作业成功不替代原件复算；[X-06 修复候选](#windows-本地修复候选)未取得三平台归档前仍阻断，B3、B5 未放行。历史判定保留。初始 `migrations/001-initial.sql`、schema version、DDL SHA-256 和实现 commit 在通过后冻结，此后只做 forward migration。
 
 有效结论为共享 Core 三平台 CI、Windows 合成普通 CLI、候选续办与本文列出的组合路径通过；首次完整 capability 仍 blocked。该结论不授权 MC 重建、真实数据迁移、owner 切换或 T27 canary。

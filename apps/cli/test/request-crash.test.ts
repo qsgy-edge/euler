@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { release, arch } from 'node:os';
 import { randomUUID } from 'node:crypto';
-import { readFileSync, rmSync, mkdirSync, writeFileSync, existsSync } from 'node:fs';
+import { readFileSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
@@ -23,44 +23,57 @@ for (const kind of ['session', 'job', 'maintenance', 'migration'] as const) for 
   test(`real ${kind} process crash at ${point} has independently recomputable ledger`, { timeout: 15000 }, async t => {
     const sandbox = createSandbox();
     const ownerId = randomUUID();
+    const startedAt = new Date().toISOString();
     const child = spawn(process.execPath, [worker, sandbox.root, kind, ownerId, point], { stdio: 'pipe', windowsHide: true });
     let stderr = '';
     child.stderr.on('data', value => { stderr += value; });
     const output: Record<string, unknown>[] = [];
-    const exited = new Promise<number | null>((resolve, reject) => {
-      child.once('error', reject); child.once('close', resolve);
-    });
-    void exited.catch(() => {});
+    let workerError: unknown;
+    child.once('error', error => { workerError = error; });
+    const exited = new Promise<number | null>(resolve => child.once('close', resolve));
     const lines = createInterface({ input: child.stdout });
-    const startedAt = new Date().toISOString();
     let killed = false;
     const assertions: { name: string; passed: boolean; error?: string }[] = [];
-    const recordAssertion = (name: string, check: () => void) => {
-      try { check(); assertions.push({ name, passed: true }); }
-      catch (error) { assertions.push({ name, passed: false, error: String(error) }); throw error; }
-    };
+    let stage = 'worker-checkpoint';
+    const receiverPath = join(sandbox.root, 'counting-receiver.jsonl');
+    let database: object | undefined;
+    let assemblies: Record<string, unknown>[] | undefined;
+    let receiverBytes: string | undefined;
+    let receiver: Record<string, unknown>[] | undefined;
+    let attempts: Record<string, unknown>[] | undefined;
+    let events: Record<string, unknown>[] | undefined;
+    let recoveryReceiverBytes: string | undefined;
+    let recoveryStatus: unknown = null;
+    let successorStatus: unknown = null;
     lines.on('line', line => {
-      const value = JSON.parse(line) as Record<string, unknown>;
-      output.push(value);
-      if (value.event === 'checkpoint') { killed = true; child.kill('SIGKILL'); }
+      try {
+        const value = JSON.parse(line) as Record<string, unknown>;
+        output.push(value);
+        if (value.event === 'checkpoint') { killed = true; child.kill('SIGKILL'); }
+      } catch (error) {
+        output.push({ malformedLine: line });
+        workerError = error;
+        child.kill('SIGKILL');
+      }
     });
     const guard = setTimeout(() => child.kill('SIGKILL'), 10000);
     try {
       const code = await exited;
       clearTimeout(guard);
-      assert.ok(output.some(item => item.event === 'ready'), stderr);
+      if (workerError) throw workerError;
+      const ready = output.find(item => item?.event === 'ready');
+      assert.ok(ready && typeof ready.runId === 'string', stderr);
+      const runId = ready.runId;
       assert.equal(killed, point !== 'normal', stderr);
       if (point === 'normal') assert.equal(code, 0, stderr);
-      const runId = String(output.find(item => item.event === 'ready')!.runId);
+      else assert.equal(output.find(item => item.event === 'checkpoint')?.point, point);
+      assertions.push({ name: stage, passed: true });
+      stage = 'ledger-integrity';
       const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'), { readOnly: true });
-      let assemblies: Record<string, unknown>[];
-      let attempts: Record<string, unknown>[];
-      let events: Record<string, unknown>[];
-      let databaseMetadata: object;
       try {
         assert.deepEqual(db.prepare('PRAGMA quick_check').all().map(row => row.quick_check), ['ok']);
         assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
-        databaseMetadata = { sqliteVersion: db.prepare('SELECT sqlite_version() AS version').get()!.version,
+        database = { sqliteVersion: db.prepare('SELECT sqlite_version() AS version').get()!.version,
           schemaVersion: db.prepare('PRAGMA user_version').get()!.user_version,
           journalMode: db.prepare('PRAGMA journal_mode').get()!.journal_mode,
           synchronous: db.prepare('PRAGMA synchronous').get()!.synchronous,
@@ -75,11 +88,8 @@ for (const kind of ['session', 'job', 'maintenance', 'migration'] as const) for 
         }
         assert.equal(db.prepare('SELECT owner_kind FROM request_runs WHERE run_id=?').get(runId)!.owner_kind, kind);
       } finally { db.close(); }
-      const receiverPath = join(sandbox.root, 'counting-receiver.jsonl');
-      const receiverBytes = readFileSync(receiverPath, 'utf8');
-      const receiver = receiverBytes.trim().split('\n').slice(1).map(line => JSON.parse(line).record);
-      let recoveryStatus: unknown = null;
-      let recoveryReceiverBytes = receiverBytes;
+      receiverBytes = readFileSync(receiverPath, 'utf8');
+      receiver = receiverBytes.trim().split('\n').slice(1).map(line => JSON.parse(line).record);
       const sent = ['received', 'finished-before', 'finished-appended', 'finished-after', 'normal'].includes(point);
       const started = !['assembly-before', 'assembly-appended', 'assembly-after', 'started-before', 'started-appended'].includes(point);
       const finished = ['finished-after', 'normal'].includes(point);
@@ -88,8 +98,14 @@ for (const kind of ['session', 'job', 'maintenance', 'migration'] as const) for 
       assert.equal(attempts.length, started ? 1 : 0);
       assert.equal(events.filter(e => e.kind === 'model/request-attempt-started@v1').length, started ? 1 : 0);
       assert.equal(events.filter(e => e.kind === 'model/request-attempt-finished@v1').length, finished ? 1 : 0);
-      if (sent) assert.equal(receiver[0].payloadHash, attempts[0]!.payload_hash);
+      if (sent) {
+        assert.equal(receiver[0]!.payloadHash, attempts[0]!.payload_hash);
+        assert.equal(receiver[0]!.attemptId, attempts[0]!.attempt_id);
+        assert.equal(receiver[0]!.runId, runId);
+      }
       if (started) assert.equal(attempts[0]!.outcome, finished ? 'received' : 'unknown-sent');
+      assertions.push({ name: stage, passed: true });
+      stage = 'recovery';
       const probe = openProbe(sandbox, undefined, kind === 'session' ? undefined : { kind, id: ownerId, authorizationId: ownerId }, undefined, undefined, true);
       try {
         const recovered = probe.store.requestStatus(probe.activity, runId);
@@ -98,12 +114,14 @@ for (const kind of ['session', 'job', 'maintenance', 'migration'] as const) for 
           assert.equal(recovered.assemblies[0]!.state, 'unknown-sent');
           assert.throws(() => probe.session, /request-recovery-required/);
           const reconciled = probe.store.reconcileRequestAttempt(probe.activity, recovered.attempts[0]!.attemptId);
-          recoveryStatus = reconciled;
           recoveryReceiverBytes = readFileSync(receiverPath, 'utf8');
+          assert.equal(recoveryReceiverBytes, receiverBytes);
           const observation = JSON.parse(reconciled.events.at(-1)!.payload).evidence;
+          assert.equal(observation.receiptHash, sha256(recoveryReceiverBytes));
           assert.equal(observation.outcome, sent ? 'received' : 'not-received');
           assert.equal(reconciled.attempts[0]!.outcome, 'unknown-sent');
           probe.store.sealRequestRun(probe.activity, runId);
+          recoveryStatus = probe.store.requestStatus(probe.activity, runId);
           const host = { version: API_VERSION, binding: bindingOf(sandbox), source: probe.archive, transport: probe.transport } as const;
           if (sent) assert.throws(() => new ProbeSession(probe.store, probe.activity, host, undefined,
             { relatedRunId: runId, acceptDuplicateRisk: false }), /duplicate-risk-approval-required/);
@@ -112,32 +130,51 @@ for (const kind of ['session', 'job', 'maintenance', 'migration'] as const) for 
               { relatedRunId: runId, acceptDuplicateRisk: false });
             assert.equal(resumed.dispatch(resumed.prepare(sandbox.fixture.eventId, sandbox.fixture.text)).outcome, 'received');
             resumed.close();
+            const successor = probe.store.requestStatus(probe.activity, resumed.runId);
+            successorStatus = successor;
+            assert.equal(successor.sealed, true);
           }
         }
+        assert.equal(probe.transport.count, successorStatus ? 1 : 0);
       } finally { probe.close(); }
-      const rawEvidence = JSON.stringify({ schema: 'dispatch-barriers@v1', kind, point, runId,
-        execution: { command: [process.execPath, worker, sandbox.root, kind, ownerId, point], startedAt, finishedAt: new Date().toISOString(),
-          exitCode: child.exitCode, signal: child.signalCode, stderr },
-        assertions,
-        runner: process.env.GITHUB_ACTIONS ? { kind: 'github-actions', runId: process.env.GITHUB_RUN_ID } : { kind: 'local' },
-        database: databaseMetadata, sandbox, sourceSnapshot: readFileSync(join(sandbox.root, 'session.jsonl'), 'utf8'),
-        receiverBytes, assemblies, attempts, events, receiver, recoveryStatus, recoveryReceiverBytes,
-        processObservations: output }, null, 2);
-      const artifact = join(evidenceDirectory, `${kind}-${point}.json`);
-      if (!existsSync(artifact)) writeFileSync(artifact, JSON.stringify({ schema: 'dispatch-barriers@v1', kind, point,
-        execution: { command: [process.execPath, worker, sandbox.root, kind, ownerId, point], startedAt, finishedAt: new Date().toISOString(),
-          exitCode: child.exitCode, signal: child.signalCode, stderr }, assertions, status: 'fail',
-        sandboxRoot: sandbox.root, receiver: existsSync(join(sandbox.root, 'counting-receiver.jsonl')) ? readFileSync(join(sandbox.root, 'counting-receiver.jsonl'), 'utf8') : null }, null, 2) + '\n');
-      assertions.push({ name: 'ledger-integrity', passed: true });
-      t.diagnostic(JSON.stringify({ schema: 'dispatch-barriers@v1', kind, point, runId, fixtureDigest: sandbox.fixtureDigest,
-        platform: process.platform, node: process.version, artifact, artifactHash: sha256(rawEvidence + '\n'), sends: receiver.length, attempts: attempts.length,
-        events: events.map(e => ({ kind: e.kind, hash: e.hash })), status: 'pass' }));
+      assertions.push({ name: stage, passed: true });
+    } catch (error) {
+      assertions.push({ name: stage, passed: false, error: String(error) });
+      throw error;
     } finally {
       clearTimeout(guard);
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
       await exited;
       lines.close();
-      rmSync(sandbox.root, { recursive: true, force: true });
+      const checksPassed = assertions.every(a => a.passed);
+      const snapshot = (name: string, path: string) => {
+        try { return readFileSync(path, 'utf8'); }
+        catch (error) {
+          assertions.push({ name, passed: false, error: String(error) });
+          return null;
+        }
+      };
+      const sourceSnapshot = snapshot('source-snapshot', join(sandbox.root, 'session.jsonl'));
+      const finalReceiverBytes = snapshot('receiver-snapshot', receiverPath);
+      const status = checksPassed && sourceSnapshot !== null && finalReceiverBytes !== null ? 'pass' : 'fail';
+      const identity = { schema: 'dispatch-barriers@v1', kind, point, runId: output.find(item => item?.event === 'ready')?.runId, status,
+        fixtureDigest: sandbox.fixtureDigest, platform: process.platform, node: process.version };
+      const artifact = join(evidenceDirectory, `${kind}-${point}.json`);
+      const bytes = Buffer.from(JSON.stringify({ ...identity, assertions,
+        implementationCommit, implementationStatus, implementationDiffHash, osRelease: release(), architecture: arch(),
+        runner: process.env.GITHUB_ACTIONS ? { kind: 'github-actions', runId: process.env.GITHUB_RUN_ID } : { kind: 'local' },
+        execution: { command: [process.execPath, worker, sandbox.root, kind, ownerId, point], startedAt, finishedAt: new Date().toISOString(),
+          exitCode: child.exitCode, signal: child.signalCode, stderr },
+        processObservations: output, sandbox, sourceSnapshot,
+        database, assemblies, attempts, events, receiverBytes, receiver, recoveryReceiverBytes, recoveryStatus, successorStatus,
+        finalReceiverBytes }, null, 2) + '\n');
+      writeFileSync(artifact, bytes, { flag: 'wx' });
+      const stored = readFileSync(artifact);
+      assert.ok(stored.equals(bytes), `crash evidence mismatch: ${artifact}`);
+      t.diagnostic(JSON.stringify({ ...identity, artifact, artifactHash: sha256(stored), sends: receiver?.length,
+        attempts: attempts?.length, events: events?.map(e => ({ kind: e.kind, hash: e.hash })) }));
+      if (checksPassed) assert.equal(status, 'pass', assertions.at(-1)?.error);
+      if (status === 'pass') rmSync(sandbox.root, { recursive: true, force: true });
     }
   });
 }

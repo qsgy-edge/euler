@@ -10,7 +10,7 @@ import filesFixture from '../../../fixtures/controlled-files.json' with { type: 
 import type { ModelReply, ProbeBudget, RequestRecovery } from '@euler/core';
 import { bindingOf } from './sandbox.ts';
 import type { Sandbox } from './sandbox.ts';
-import { openProbe } from './probe.ts';
+import { openProbe, requestWarning } from './probe.ts';
 import { pumpAgent } from './agent-pump.ts';
 import type { AgentPump } from './agent-pump.ts';
 import { configuredTransport, verifyTransportPrerequisites } from './model-transport.ts';
@@ -77,7 +77,8 @@ export async function runInteractiveSession(sandbox: Sandbox, options: { binding
     files: fileCapability() ? 'windows-handles' : 'unavailable', projectRootError: projectRootError(),
     runId: (ruleRun ?? run)?.runId ?? null, status: (ruleRun ?? run)?.status() ?? null, networkCount: configured?.transport.count ?? 0,
     runs: probe.store.sessionAgentRuns(probe.activity).map(ledger => ({ runId: ledger.run.runId, sealed: ledger.sealed,
-      relatedRunId: ledger.run.relatedRunId, terminal: probe.store.agentStatus(probe.activity, ledger.run.runId).terminal, attempts: ledger.attempts })) });
+      relatedRunId: ledger.run.relatedRunId, warning: requestWarning(ledger),
+      terminal: probe.store.agentStatus(probe.activity, ledger.run.runId).terminal, attempts: ledger.attempts })) });
   const rejected = (error: unknown): void => { emit('session-command-rejected', { reason: (error as Error).message, sends: configured?.transport.count ?? 0 }); };
   const host: AgentPump = {
     ...createFileToolHost(async (presentation, signal) => {
@@ -181,7 +182,8 @@ export async function runInteractiveSession(sandbox: Sandbox, options: { binding
         }
         if (line.startsWith('/request ')) {
           const runId = line.slice(9);
-          emit('session-request', { ledger: probe.store.requestStatus(probe.activity, runId), status: probe.store.agentStatus(probe.activity, runId) }); continue;
+          const ledger = probe.store.requestStatus(probe.activity, runId);
+          emit('session-request', { ledger, warning: requestWarning(ledger), status: probe.store.agentStatus(probe.activity, runId) }); continue;
         }
         if (line.startsWith('/seal ')) {
           check(!pumping, 'run-not-admissible'); probe.store.sealRequestRun(probe.activity, line.slice(6));
