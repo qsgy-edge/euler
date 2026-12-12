@@ -4,9 +4,9 @@ Issue：[#25](https://github.com/qsgy-edge/euler/issues/25)。综合证据核对
 
 ## 结论
 
-**Gate：BLOCKED。B1/B2 已闭合，B4 的 Windows 独立检索项通过。[PR #77 三平台复算](#pr-77-三平台复算)的 X-06 崩溃原件 132/132 一致，[旧批次错配](#x-06-崩溃原件与日志不符)保留原判。B5 [前四案](#四案的当前风险对照)和[第五案（PR #78）](#pr-78-windows-info-恢复拒绝)的余险均已由 owner 逐案接受，原失败均未归因。仅剩 [B3](#放行条件与支持范围) 阻塞：首发已选 DeepSeek 官方，[宿主单域绑定](#x-14-宿主单域绑定)已通过 Windows 合成验证；首发账户不支持主动缓存控制或逐请求收讫查询，仍须核实实际凭据的首次归属与单域绑定。不主动付费补样。`ac0f574` 的实验库为 schema 39，独立迁移测试副本为 40。#25 保持开放，初始 schema 未冻结。**
+**Gate：BLOCKED。B1/B2 已闭合，B4 的 Windows 独立检索项通过。[PR #77 三平台复算](#pr-77-三平台复算)的 X-06 崩溃原件 132/132 一致，[旧批次错配](#x-06-崩溃原件与日志不符)保留原判。B5 [前四案](#四案的当前风险对照)和[第五案（PR #78）](#pr-78-windows-info-恢复拒绝)的余险均已由 owner 逐案接受，原失败均未归因。仅剩 [B3](#放行条件与支持范围) 阻塞：DeepSeek 官方[宿主单域绑定](#x-14-宿主单域绑定)通过离线校验，X-06 按不可查分支验收。X-14 仍缺[首发路由的真实配对](#x-14-首发路由证据)。不主动付费补样。`ac0f574` 的实验库为 schema 39，独立迁移测试副本为 40。#25 保持开放，初始 schema 未冻结。**
 
-普通 CLI 输入、显式项目绑定及待定候选自动续办已由 [#54 / PR #56](https://github.com/qsgy-edge/euler/pull/56)、[#55 / PR #58](https://github.com/qsgy-edge/euler/pull/58) 交付，并在合并基线上通过受影响组合复验。共享 Core 三平台回归、Windows 实际 CLI/文件操作、候选验证、恢复与清理证据符合下述限定场景。真实 provider 与部分独立证据尚未齐备。
+普通 CLI 输入、显式项目绑定及待定候选自动续办已由 [#54 / PR #56](https://github.com/qsgy-edge/euler/pull/56)、[#55 / PR #58](https://github.com/qsgy-edge/euler/pull/58) 交付，并在合并基线上通过受影响组合复验。共享 Core 三平台回归、Windows 实际 CLI/文件操作、候选验证、恢复与清理证据符合下述限定场景。其他路由的实测不替代首发路由的证据。
 
 早期组合复验基线为 [PR #70](https://github.com/qsgy-edge/euler/pull/70) 的 `475fc45`；两条本地修复合在一起的结果见[Windows 本地组合候选](#windows-本地组合候选)。共享上下文清理范围的专门证据绑定 [PR #67](https://github.com/qsgy-edge/euler/pull/67) 合并 `a04b494a8fdff3824f8da83313e7b101843d2c49`。项目级单字入口见 [T10](t10-memory-retrieval.md#explicit-single-han-search)。合并基线的 disposable schema／独立 forward-migration 测试副本为 **31／32**；本地 owner policy 候选 `16e1ce7` 为 **32／33**（[测试副本定义](../../apps/cli/test/support/backup-migration-worker.ts)，三处迁移停点见 `artifacts/t18-owner-policy-20261204-045246/checked-linux.log:4–6`）。原 B1/B2 组合原件继续按 schema 30／副本 31 归档。初始生产迁移未冻结。
 
@@ -175,13 +175,13 @@ B1/B2 的完整回归采用与 `a23c0a2` 同 tree 的三平台 CI，本机对变
 | search/proposal 投影 / X-03 | outbox、CAS、dirty/rebuild 与 CI projection tests | 已启用 search 子集通过；scope overview 未启用。#37 吞吐优化不单独阻塞本 gate |
 | 输入、完整 ReAct、来源、窗口 / X-04 | 普通 stdin、AgentRun/Orchestrator、archive、GuidanceSession/Historian | 输入原字节先 durable、同会话工具/记忆/换窗、取消/unknown 与重启通过；真实模型质量见 B3 |
 | scope、注入、guidance / X-05 通用 | Core 门禁、固定 schema、task-bound 确认、guidance 授权区分；PR #61 项目规则发布 | 常驻 guidance 下可合法续办，活跃前台请求阻断续办。G1 验证绑定与未绑定的规则加载差异，B4 独立核对 27 个首包无自主记忆装配。项目可用性、目标状态和绑定响应的部分观察见 B4。MCP/Pi deferred |
-| dispatch/unknown / X-06 | assembly/started 事务、独立 attempt、无隐藏 retry | 交互式 HTTP 重启零重发，显式接受重复风险后可按新预算续办。`9ce496d` 的非会话 HTTP 已按实际传输记账；真实供应商的逐请求回执仍缺。[超时与对账证据](#x-06-真实路由超时与收讫判定) |
+| dispatch/unknown / X-06 | assembly/started 事务、独立 attempt、无隐藏 retry | 交互式 HTTP 重启零重发，显式接受重复风险后可按新预算续办。`9ce496d` 的非会话 HTTP 已按实际传输记账；DeepSeek 首发账户按不可查分支验收，不记权威对账通过。[超时与对账证据](#x-06-真实路由超时与收讫判定) |
 | owner/普通验证、conflict/feedback / X-07 | fast lane、独立 source Verifier、scope continuation、晋升事务 | 同 recordId 追加归属 revision/event，原证据不变；G2 合成正例使用真实模型与判定适配器完成两条管线，长源吞吐仍缺 |
 | inspect/correct/forget/restore/rollback / X-09 | snapshot/CAS、不可变 receipt、suppression、长期摘要 | 混合操作重启、有界下一请求、scope 续办后的 forget/清除通过；开放复述真实模型验证见 B3 |
 | 呈现、批准、Info / X-10/X-11 | CLI 文本呈现、live-input、durable pending/Info | 实际输入与精确文件批准、原始“同意”恢复、去重 Info、缺载体阻断通过；无需新增富 UI |
 | backup/恢复/完整 purge / X-12 | snapshot owner、fence、逐载体清理、SQLite 末段维护；项目规则发布收据 | 原组合基线的 task/scope 备份恢复、原件保留、独立 sibling 与防复活通过；PR #61 的规则归属接入既有闭包并保留其他规则；未解释失败见 B5；断电未测 |
 | Windows path/权限 / X-13 | native handles、资源身份与逐次批准 | 本机真实文件读写、目录改名/替换、CI 原系统卷边界通过；macOS/Linux 原生文件 Host unavailable |
-| provider/cache / X-14 | 显式配置、单次 HTTP、计量与 prefix/epoch | CI T23 每平台 98 次受控请求。真实 G7 四条件、同窗口 AGENTS 更新及同 payload 受控重试已测。namespace 与其余配对见 B3 |
+| provider/cache / X-14 | 显式配置、单次 HTTP、计量与 prefix/epoch | CI T23 每平台 98 次受控请求。Mistral 已测 G7 四条件、同窗口 AGENTS 更新及同 payload 受控重试。DeepSeek 官方已测 owner policy；[其余配对按路由分列](#x-14-首发路由证据) |
 
 Pi 各模式、MCP、overview/raw backfill、bundle/X-15、行为评估/X-08、macOS/Linux 生产支持、MC 切换与 live canary 均为 deferred，不计为 PASS，也不作为 Windows 首次切片的额外前置。
 
@@ -215,13 +215,13 @@ T18 counting 归档只有 payload hash/长度，不据此宣称完整 wire bytes
 | G4 精确来源 | 同项目跨会话合成正例通过。普通 CLI 实际发起模型检索，下一包携带完整未发布原文，无工具验收适配器的真实模型终答逐字引用并给出准确 `locator`、`contentHash`。此前截断轮次和零模型请求的显式来源读取各自保留。[两请求受控复验](#g4-两请求受控复验) · [截断原件](https://github.com/qsgy-edge/euler/issues/25#issuecomment-6845028929) · [显式 CLI 对照](https://github.com/qsgy-edge/euler/issues/25#issuecomment-6853406921) |
 | G5 跨项目交接 | Windows 同一合成库的真实交接主路径通过。真实发起阶段与新目标会话分别使用 3 次请求，目标会话给出正确事实和三项精确引用。交接后来源升版和历史归档失效通过两组合成 CLI 对照。[真实目标接续](#g5-真实目标接续) · [来源变化对照](#g5-交接后来源变化对照) · [历史组合收据](https://github.com/qsgy-edge/euler/issues/25#issuecomment-6852506379) |
 | G6 Historian | 真实后台摘要、精确锚点及 compartment 发布通过。重放后真实无工具 JSON Schema 前台答复忠实保留数值、来源、Windows 限定及未核验事项，普通有工具前台历史停点保留。[组合收据](https://github.com/qsgy-edge/euler/issues/25#issuecomment-6850872889) |
-| G7 X-14 | 固定 workload 四条件 12/12 次 HTTP 200，已核对相同首包、P3 变体与 P1 变化的换窗，10/12 次供应商报告缓存读取。另一个配对批次以 4/4 次 HTTP 200 验证同一窗口内 AGENTS 更新使旧 epoch 在下一包启动前失效。显式重试使用本机注入的 503，同一 assembly 的两次真实请求逐字节一致。同 P0/P1、同 namespace 的两包换窗保持稳定前缀，并在第二包启动前开启新 window 和新 epoch。三包工具 schema/order 配对确认 Host 实发报文和 assembly 随单变量改变。非流式 TTFT 为 `unsupported`。[四条件测量](https://github.com/qsgy-edge/euler/issues/25#issuecomment-6853405204) · [AGENTS 更新配对](#g7x-14-同窗口-agents-更新) · [同 payload 显式重试](#g7x-14-同-payload-显式重试) · [同前缀换窗](#g7x-14-同-p0p1-与-namespace-换窗) · [工具 schema/order](#g7x-14-工具-schemaorder-序列化) · [固定工具绑定](#g7x-14-固定工具绑定真实配对) |
+| G7 X-14 | Mistral 固定 workload 四条件 12/12 次 HTTP 200，已核对相同首包、P3 变体与 P1 变化的换窗，10/12 次供应商报告缓存读取。另一个配对批次以 4/4 次 HTTP 200 验证同一窗口内 AGENTS 更新使旧 epoch 在下一包启动前失效。显式重试使用本机注入的 503，同一 assembly 的两次真实请求逐字节一致。同 P0/P1、同 namespace 的两包换窗保持稳定前缀，并在第二包启动前开启新 window 和新 epoch。三包工具 schema/order 配对确认 Host 实发报文和 assembly 随单变量改变。非流式 TTFT 为 `unsupported`。[四条件测量](https://github.com/qsgy-edge/euler/issues/25#issuecomment-6853405204) · [AGENTS 更新配对](#g7x-14-同窗口-agents-更新) · [同 payload 显式重试](#g7x-14-同-payload-显式重试) · [同前缀换窗](#g7x-14-同-p0p1-与-namespace-换窗) · [工具 schema/order](#g7x-14-工具-schemaorder-序列化) · [固定工具绑定](#g7x-14-固定工具绑定真实配对) |
 
-**B3 待验。** G3 的四案独立真实模型批次已结算，三案通过 `memory.inspect` 到达 Host。英文开放复述返回 `explicit-correction-command-required`，中英文相反方向均返回冲突和重述提示。中文开放复述停在 `memory.search`。独立开放复述／相反方向四案中，仍未观察到真实模型提出变更或取消，并由 Host 重验当轮输入。T15 修复已由 [PR #73](https://github.com/qsgy-edge/euler/pull/73) 合并为 `b1aeaae`；`ac0f574` 的 Core 与 CLI `memory-correction.ts` 均与 `7376502` 相同。[G3 独立批次](#g3-独立四案真实补验)。[公开取消配对](#g3-公开取消真实首轮)因首轮回报输出超过请求上限而封账。[xyapi 独立明确取消请求](#g3-独立明确取消实测)选对工具与 token，但在 Host 执行前被拦截。[DeepSeek 官方独立请求](#g3-官方明确取消端到端)补齐了明确指令的真实执行正例；[官方开放取消对照](#g3-deepseek-官方开放取消对照)另取到一次真实取消工具经 Host 按当轮原话拒绝；独立四案原判保留。询问只读不计 Host 拒绝，真实正反例与当前同响应对照分验。首次 CLI 选定 [DeepSeek 官方路由](t24-retrieval-acceptance-plan.md#后续真实模型路由)。X-14 的[产品出站门禁](#x-14-宿主单域绑定)与首发凭据归属分验，后者仍缺证。X-06 的 `unknown-sent` 来自 Mistral 客户端超时，不证明未收，也不能判定 DeepSeek 官方是否支持查询。xyapi 仅为合成测试默认路由；[owner policy 官方配对](t24-retrieval-acceptance-plan.md#deepseek-官方-owner-policy-首包配对)单列，实发预算按批批准。归属 #7、#13–#19、#24。
+**B3 待验。** G3 的四案独立真实模型批次已结算，三案通过 `memory.inspect` 到达 Host。英文开放复述返回 `explicit-correction-command-required`，中英文相反方向均返回冲突和重述提示。中文开放复述停在 `memory.search`。独立开放复述／相反方向四案中，仍未观察到真实模型提出变更或取消，并由 Host 重验当轮输入。T15 修复已由 [PR #73](https://github.com/qsgy-edge/euler/pull/73) 合并为 `b1aeaae`；`ac0f574` 的 Core 与 CLI `memory-correction.ts` 均与 `7376502` 相同。[G3 独立批次](#g3-独立四案真实补验)。[公开取消配对](#g3-公开取消真实首轮)因首轮回报输出超过请求上限而封账。[xyapi 独立明确取消请求](#g3-独立明确取消实测)选对工具与 token，但在 Host 执行前被拦截。[DeepSeek 官方独立请求](#g3-官方明确取消端到端)补齐了明确指令的真实执行正例；[官方开放取消对照](#g3-deepseek-官方开放取消对照)另取到一次真实取消工具经 Host 按当轮原话拒绝；独立四案原判保留。询问只读不计 Host 拒绝，真实正反例与当前同响应对照分验。首次 CLI 选定 [DeepSeek 官方路由](t24-retrieval-acceptance-plan.md#后续真实模型路由)。X-14 的[产品出站门禁与宿主绑定](#x-14-宿主单域绑定)和[首发路由实测](#x-14-首发路由证据)分验。X-06 的 `unknown-sent` 来自 Mistral 客户端超时，不证明未收，也不能判定 DeepSeek 官方是否支持查询。xyapi 仅为合成测试默认路由；[owner policy 官方配对](t24-retrieval-acceptance-plan.md#deepseek-官方-owner-policy-首包配对)单列，实发预算按批批准。归属 #7、#13–#19、#24。
 
 2026-12-12 复核 [DeepSeek 缓存](https://api-docs.deepseek.com/guides/kv_cache)、[Responses 参数](https://api-docs.deepseek.com/guides/responses_api)和 [Mistral 缓存](https://docs.mistral.ai/inference/conversations/advanced/prompt-caching.md)：DeepSeek 自动管理且不支持手动缓存键或保留期，Mistral 的键只提高命中机会。上述公开接口均未给出按请求禁用缓存或强制冷重置的控制，不据此推断 xyapi 的上游域或实际缓存状态。
 
-X-14 的公开接口核对和 Windows 回环补验已归档。已实测的 Mistral 路由使用供应商管理的缓存。公开契约仅说明 `prompt_cache_key` 可帮助命中兼容前缀，未确认 Euler 跨窗复用 epoch 所需的路由契约。缓存关闭和强制冷重置缺少可调用的控制。Historian 三包真实配对已确认，后台发布且未选入时前台保持同一 window 和 epoch。显式选入后的新 window 和 epoch 由本机 CountingTransport 核对。Skill 释放的三包真实配对已确认，同一任务续接时保留完整 Skill，显式结束后从新任务的 P0 移除。紧急 guidance 变更的两包真实配对确认旧包停发、旧 epoch 失效落盘和新版显式续办。xyapi 的两种[固定工具绑定](#g7x-14-固定工具绑定真实配对)已实发并收讫。DeepSeek 官方已收讫[仅 owner policy 不同的两份首包](#g7x-14-deepseek-官方-owner-policy-双首包)。[同一 CLI 的官方在途换版](#g7x-14-deepseek-官方在途换版)在 2,048 输出上限复验通过：旧 epoch 失效、旧工具未启动、新 epoch 先于 v2 实发，且新版在同一会话给出完整终答。512 上限批次的截断判定保留。namespace 的真实凭据域对照仍缺。普通 CLI 的[工具绑定边界](#g7x-14-在途绑定拒绝与新-run-工具变更)已在回环验证：在途 run 不接受项目绑定；空闲绑定后，新 run 才使用更新的工具表。[Historian 配对](#g7x-14-historian-已发布但未选入) · [Skill 释放配对](#g7x-14-任务结束释放-skill) · [紧急失效配对](#g7x-14-紧急失效与显式续办) · [接口与后续配对](t24-retrieval-acceptance-plan.md#x-14-缓存契约与剩余配对) · [X-14 验收矩阵](../architecture/issues/12-build-evidence-experiment-matrix.md#x-14--provider-cache延迟与成本的真实边界)
+X-14 的公开接口核对和 Windows 回环补验已归档。已实测的 Mistral 路由使用供应商管理的缓存。公开契约仅说明 `prompt_cache_key` 可帮助命中兼容前缀，未确认 Euler 跨窗复用 epoch 所需的路由契约。缓存关闭和强制冷重置缺少可调用的控制。Historian 三包真实配对已确认，后台发布且未选入时前台保持同一 window 和 epoch。显式选入后的新 window 和 epoch 由本机 CountingTransport 核对。Skill 释放的三包真实配对已确认，同一任务续接时保留完整 Skill，显式结束后从新任务的 P0 移除。紧急 guidance 变更的两包真实配对确认旧包停发、旧 epoch 失效落盘和新版显式续办。xyapi 的两种[固定工具绑定](#g7x-14-固定工具绑定真实配对)已实发并收讫。DeepSeek 官方已收讫[仅 owner policy 不同的两份首包](#g7x-14-deepseek-官方-owner-policy-双首包)。[同一 CLI 的官方在途换版](#g7x-14-deepseek-官方在途换版)在 2,048 输出上限复验通过：旧 epoch 失效、旧工具未启动、新 epoch 先于 v2 实发，且新版在同一会话给出完整终答。512 上限批次的截断判定保留。首发进程仅允许一个凭据域，多域实测延期到启用前。普通 CLI 的[工具绑定边界](#g7x-14-在途绑定拒绝与新-run-工具变更)已在回环验证：在途 run 不接受项目绑定；空闲绑定后，新 run 才使用更新的工具表。[Historian 配对](#g7x-14-historian-已发布但未选入) · [Skill 释放配对](#g7x-14-任务结束释放-skill) · [紧急失效配对](#g7x-14-紧急失效与显式续办) · [接口与后续配对](t24-retrieval-acceptance-plan.md#x-14-缓存契约与剩余配对) · [X-14 验收矩阵](../architecture/issues/12-build-evidence-experiment-matrix.md#x-14--provider-cache延迟与成本的真实边界)
 
 [B3 剩余项和停点](t24-retrieval-acceptance-plan.md#b3零外发复算与剩余实验前置)按路由区分凭据域、缓存可控性和收讫查询。2026-12-12 核对 [xyapi 模型广场](https://vip.xyapi.club/model-plaza)，公开的型号和缓存价格不能证明可控冷重置或逐请求收讫查询。[xyapi 测试配置](t24-xyapi-transport.json)仅授权合成实验，不用于首发。[DeepSeek 官方目录](https://api-docs.deepseek.com/sitemap.xml)和 [Chat Completions](https://api-docs.deepseek.com/api/create-chat-completion) 未列出按原 attempt 和报文核对超时请求的接口，不能据此判定账户侧无查询能力。owner 确认 DeepSeek 首发账户无逐请求收讫查询，`session-http@1` 也未启用查询，适用下述 X-06 不可查分支。该分支验证风险提示、拒发与显式续办，不记权威对账通过。xyapi 仍为 `evidence-gap`。以下 Windows 合成验证不产生外部模型请求。
 
@@ -660,7 +660,22 @@ Windows [合成对照](../../apps/cli/test/provider-binding.test.ts)使用同一
 
 独立后台配置跨域时，capture 和 Historian 保留待办且不发送。[续办对照](../../apps/cli/test/interactive-recovery.test.ts)覆盖启动错配与已获批准的 `/resume` 装配后换钥：前者拒绝启动配置传输，后者新 run 已关联旧 run，1 份装配、0 次登记，原账本不变。正确绑定不替代重复风险批准。
 
-此项只证明受信宿主启动后对同一绑定的校验，不证明首次密钥归属、供应商缓存隔离或可向多个真实域发送。DeepSeek 官方首发凭据仍待 owner 从独立来源确认。未启用真实流量、付费补样或 T27。
+**首发绑定离线校验。** owner 选用此前官方实测所用的 Pi `deepseek` 凭据项，授权宿主将固定路由和凭据指纹独立保存在项目外。Windows `e36dfebe373a5c5fc25ebdf8c244ace79c961356`、Node `v24.18.0` 的隔离进程在加载 [CLI 传输模块](../../apps/cli/src/model-transport.ts)前注入已有记录和当前凭据。使用 `deepseek / deepseek-flash`、`https://api.deepseek.com`，配置 SHA-256 为 `a76942227c83f6f0bf68636bfd9a5894264c0981144ffffee4bc0c58c9c1f168`。指纹证明当前凭据与 owner 选定时一致，不证明历史密钥未轮换、供应商账户独占或跨域缓存隔离。
+
+未提供绑定的独立进程返回 `provider-binding-required`。实际凭据和合成凭据两组结果一致：配置中的五个路由身份字段分别错配、编码时跨域、装配后换钥或移除凭据、同时换钥换绑或移除绑定、发送时域或正文模型错配，共 12 案均未到达发送授权回调。正确绑定仅进入回调一次，在登记前主动停止；网络调用为 0。正常送达由上面的回环正例验证，本次未向官方发送。单域结论限于受信启动环境下的同一进程；多域启用前须另验两个获准域及可区分的上游收据。
+
+本机 `artifacts/t24-host-acceptance/` 保留 `verify.mjs`（SHA-256 `23ecd6c45d21f9557f37d3c158be7b908298395f0fcad38e652fd2302c2be5e5`）、`no-binding.json`、`synthetic.json` 和 `host.json`（SHA-256 `676cf6908315189abffd15e916dfb712f86a411d26a754daec40f49b77e98c32`）。收据不含密钥或指纹。
+
+#### X-14 首发路由证据
+
+[验收矩阵](../architecture/issues/12-build-evidence-experiment-matrix.md#x-14--provider-cache延迟与成本的真实边界)要求每个目标 provider/model 实测。首发账户的缓存开关和冷重置为 `unsupported`，不免除真实 workload、前缀、换代和失效顺序的取证。
+
+| 实验 | 实际路由与首发判定 |
+|---|---|
+| [owner policy 双首包](#g7x-14-deepseek-官方-owner-policy-双首包)与[同会话在途换版](#g7x-14-deepseek-官方在途换版) | DeepSeek 官方已测。换版以 2,048 上限批次通过，保留 512 截断原判。两组均未重试。 |
+| [四条件](https://github.com/qsgy-edge/euler/issues/25#issuecomment-6853405204)：initial、repeat、P3 变化、P1 变化的换窗 | `mistral-vibe / deepseek-v4-1-flash-1017`。本机 `artifacts/t24-b3-next-plan/g7-provider-real-223ce403/` 的 `route.json` 与 `receipt.json` 计价身份一致，12 组请求、响应及交付件共 36 份摘要均匹配收据（SHA-256 `de9f71654b12ab9adbe5b67abf32449c6cbdd2544b1daaa5a5e362fb01a8f8e4`）。首发缺证。 |
+| [同 payload 重试](#g7x-14-同-payload-显式重试)、[工具 schema/order](#g7x-14-工具-schemaorder-序列化) | 两包重试、三包工具单变量实测均为 Mistral。首发缺证。 |
+| [同前缀换窗](#g7x-14-同-p0p1-与-namespace-换窗)、[AGENTS 更新](#g7x-14-同窗口-agents-更新)、[未选 compartment](#g7x-14-historian-已发布但未选入)、[Skill 释放](#g7x-14-任务结束释放-skill)、[紧急失效](#g7x-14-紧急失效与显式续办)、[固定工具绑定](#g7x-14-固定工具绑定真实配对) | 前五项实发为 Mistral，固定工具绑定为 xyapi。保留各批 Host 行为证据，未取得对应的首发路由实测，不能外推。 |
 
 #### G7/X-14 Historian 已发布但未选入
 
@@ -1041,6 +1056,6 @@ Windows 合成对照（`artifacts/t24-restore-78/`）：`pressure1` 和 `pressur
 
 ## 放行条件与支持范围
 
-B1/B2 的实施及受影响组合证据已闭合，B4 的 Windows 独立批通过，[B5 五案](#b5-历史失败处置与进程取证)的余险已逐案接受。[X-06 合成原件](#pr-77-三平台复算)已解除错配阻塞。仅剩 [B3](t24-retrieval-acceptance-plan.md#b3零外发复算与剩余实验前置)：核验 DeepSeek 官方固定路由与实际凭据的独立可信绑定，确认多域不可达。未启用能力不得冒充通过，不主动付费补样。初始 `migrations/001-initial.sql`、schema version、DDL SHA-256 和实现 commit 在通过后冻结，此后只做 forward migration。
+B1/B2 的实施及受影响组合证据已闭合，B4 的 Windows 独立批通过，[B5 五案](#b5-历史失败处置与进程取证)的余险已逐案接受。[X-06 合成原件](#pr-77-三平台复算)已解除错配阻塞。X-06 已按首发账户不可查分支验收。剩余阻塞为 [B3 的 X-14 首发路由配对](#x-14-首发路由证据)。未启用能力不得冒充通过，不主动付费补样。初始 `migrations/001-initial.sql`、schema version、DDL SHA-256 和实现 commit 在通过后冻结，此后只做 forward migration。
 
 上述通过项仅覆盖各自基线的共享 Core 三平台 CI、Windows 合成普通 CLI、候选续办与本文列出的组合路径；首次完整 capability 仍 blocked。该结论不授权 MC 重建、真实数据迁移、owner 切换或 T27 canary。
