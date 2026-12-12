@@ -49,7 +49,8 @@ export interface NeutralRequest extends ModelRoute {
 }
 export type MemorySourceRecovery = { recordId: string; status: 'ready'; excerpt: SourceExcerpt }
   | { recordId: string; status: 'unavailable'; reason: string };
-export interface ModelRequest { assemblyId: string; payload: string; payloadHash: string }
+// The wire payload alone does not identify the route or credential namespace.
+export interface ModelRequest { assemblyId: string; payload: string; payloadHash: string; readonly target: Readonly<ModelRoute> }
 
 
 // Core owns transitions and durable authority. The Host drives asynchronous I/O
@@ -517,7 +518,8 @@ export class AgentRun {
         p1: Buffer.byteLength(JSON.stringify(neutral.p1)), p2: Buffer.byteLength(JSON.stringify(neutral.p2)), p3: Buffer.byteLength(JSON.stringify(p3)) },
       selection: this.#store.agentSourceSelections(this.#activity, this.runId, selectedSources), degradation });
     this.#event({ kind: 'bound', assemblyId: assembly.assemblyId, eventIds: bindingInputs.map(input => input.source.eventId) });
-    const request = { assemblyId: assembly.assemblyId, payload, payloadHash: sha256(payload) };
+    const request = Object.freeze({ assemblyId: assembly.assemblyId, payload, payloadHash: sha256(payload),
+      target: Object.freeze({ ...this.#route }) });
     this.#prepared.set(request, { digest: sha256(JSON.stringify(request)), summaryHash: sha256(JSON.stringify(operationSummaries)),
       guidanceHash: guidance?.snapshotHash ?? null });
     this.#ready = request;

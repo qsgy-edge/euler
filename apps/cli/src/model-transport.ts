@@ -5,7 +5,7 @@ import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import type { Model } from '@earendil-works/pi-ai';
 import { check, CORE_TOOLS, sha256, validateBudget } from '@euler/core';
-import type { CaptureFailure, CaptureRoute, ModelReply, ModelRequest, NeutralRequest, ProbeBudget } from '@euler/core';
+import type { CaptureFailure, CaptureRoute, ModelReply, ModelRequest, ModelRoute, NeutralRequest, ProbeBudget } from '@euler/core';
 import type { AuthorizeSend } from './agent-pump.ts';
 
 export type ObservedMetric = number | 'unsupported' | 'unknown';
@@ -20,23 +20,49 @@ type ResponseObservation = Pick<TransportObservation, 'httpStatus' | 'responseHa
 const observedToken = (value: unknown): ObservedMetric => value === undefined ? 'unsupported'
   : Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= 1_000_000 ? Number(value) : 'unknown';
 
+// The Host supplies one independently confirmed record at process launch. No
+// transport file, background worker or resumed run may select a different pin.
+const launchBinding = process.env.EULER_PROVIDER_BINDING;
+type CredentialRef = { authNamespace: string; credentialEnv: string };
+
+function boundCredential(model: Model<'openai-completions'>, ref: CredentialRef): () => string {
+  check(launchBinding && launchBinding.length <= 4096, 'provider-binding-required');
+  let pin: Record<string, unknown>;
+  try { pin = JSON.parse(launchBinding); }
+  catch { throw new Error('invalid-provider-binding'); } // Never echo the Host record in a parser error.
+  check(pin && typeof pin === 'object' && Object.keys(pin).sort().join(',') ===
+    'authNamespace,baseUrl,credentialEnv,credentialSha256,model,provider'
+    && Object.values(pin).every(value => typeof value === 'string' && value.trim().length > 0)
+    && typeof pin.credentialSha256 === 'string' && /^[a-f0-9]{64}$/.test(pin.credentialSha256), 'invalid-provider-binding');
+  const { credentialEnv, authNamespace } = ref;
+  check(pin.provider === model.provider && pin.model === model.id && pin.baseUrl === model.baseUrl
+    && pin.authNamespace === authNamespace && pin.credentialEnv === credentialEnv
+    && credentialEnv !== 'EULER_PROVIDER_BINDING', 'provider-binding-mismatch');
+  return () => {
+    check(process.env.EULER_PROVIDER_BINDING === launchBinding, 'provider-binding-changed');
+    const credential = process.env[credentialEnv];
+    check(credential && /^[\x21-\x7e]{1,8192}$/.test(credential), 'credential-unavailable');
+    check(sha256(credential) === pin.credentialSha256, 'provider-binding-mismatch');
+    return credential;
+  };
+}
+
 export function configuredTransport(path: string) {
   const raw = readFileSync(path, 'utf8');
   check(Buffer.byteLength(raw) <= 8192, 'config-too-large');
   const config = JSON.parse(raw) as { provider: string; model: string; baseUrl: string; authNamespace: string; credentialEnv: string;
     contextWindow: number; maxTokens: number; budget: ProbeBudget; authorization: string; captureCapability?: CaptureRoute['capability'] };
   check(Object.keys(config).filter(key => key !== 'captureCapability').sort().join(',') === ['provider', 'model', 'baseUrl', 'authNamespace', 'credentialEnv', 'contextWindow', 'maxTokens', 'budget', 'authorization'].sort().join(','), 'invalid-transport-config');
-  check(config.authorization === 'synthetic-test-only' && /^[A-Z][A-Z0-9_]{1,100}$/.test(config.credentialEnv), 'test-authorization-required');
+  check(config.authorization === 'synthetic-test-only' && typeof config.credentialEnv === 'string'
+    && /^[A-Z][A-Z0-9_]{1,100}$/.test(config.credentialEnv), 'test-authorization-required');
   check(config.captureCapability === undefined || ['basic','standard','high'].includes(config.captureCapability), 'invalid-capture-capability');
   validateBudget(config.budget);
   check(Number.isSafeInteger(config.contextWindow) && Number.isSafeInteger(config.maxTokens), 'invalid-model-limits');
   const model: Model<'openai-completions'> = { api: 'openai-completions', provider: config.provider, id: config.model, name: config.model,
     baseUrl: config.baseUrl, reasoning: false, input: ['text'], contextWindow: config.contextWindow, maxTokens: config.maxTokens,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
-  // Credentials are resolved only from the operator's explicitly selected test environment variable.
-  check(Boolean(process.env[config.credentialEnv]), 'credential-unavailable');
   return { model, budget: config.budget, authNamespace: config.authNamespace, captureCapability: config.captureCapability ?? null,
-    transport: new HttpModelTransport(model, config.budget, () => process.env[config.credentialEnv] ?? '') };
+    transport: new HttpModelTransport(model, config.budget, { authNamespace: config.authNamespace, credentialEnv: config.credentialEnv }) };
 }
 
 export interface TransportPrerequisites {
@@ -49,7 +75,7 @@ export async function verifyTransportPrerequisites(extraTests: string[] = [], ev
     .map(name => `apps/cli/test/${name}.test.ts`);
   // Bound the nested file pool while allowing independent durable I/O to overlap.
   const command = ['--test', '--test-concurrency=4', ...tests];
-  const env = { ...process.env }; delete env.NODE_TEST_CONTEXT;
+  const env = { ...process.env }; delete env.NODE_TEST_CONTEXT; delete env.EULER_PROVIDER_BINDING;
   const started = Date.now();
   const result = await new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
     let timer: ReturnType<typeof setInterval> | undefined;
@@ -93,20 +119,35 @@ export class HttpModelTransport {
   readonly #model: Model<'openai-completions'>;
   readonly #budget: ProbeBudget;
   readonly #credential: () => string;
+  readonly #authNamespace: string | undefined;
   readonly #url: URL;
   #count = 0;
   get count(): number { return this.#count; }
-  constructor(model: Model<'openai-completions'>, budget: ProbeBudget, credential: () => string) {
-    this.#model = structuredClone(model); this.#budget = { ...budget }; this.#credential = credential;
+  constructor(model: Model<'openai-completions'>, budget: ProbeBudget, credential: CredentialRef | (() => string)) {
+    this.#model = structuredClone(model); this.#budget = { ...budget };
     check(model.api === 'openai-completions' && !model.reasoning && !model.headers, 'unsupported-model-contract');
-    const base = new URL(model.baseUrl);
+    const base = new URL(this.#model.baseUrl);
     check(!base.username && !base.password && !base.search && !base.hash, 'unsafe-endpoint');
-    check(base.protocol === 'https:' || (base.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(base.hostname)), 'https-required');
+    const loopback = ['127.0.0.1', '[::1]'].includes(base.hostname);
+    check(base.protocol === 'https:' || (base.protocol === 'http:' && loopback), 'https-required');
+    if (typeof credential === 'function') {
+      check(loopback, 'provider-binding-required'); // Only directly constructed local test receivers.
+      this.#credential = credential;
+    } else {
+      this.#authNamespace = credential.authNamespace;
+      this.#credential = boundCredential(this.#model, credential);
+      this.#credential();
+    }
     check(budget.contextLimit <= model.contextWindow && budget.outputReserve <= model.maxTokens, 'model-budget-mismatch');
     this.#url = new URL(base.href.replace(/\/$/, '') + '/chat/completions');
   }
+  #checkRoute(request: ModelRoute) {
+    check(request.provider === this.#model.provider && request.model === this.#model.id && request.route === this.#model.baseUrl
+      && (this.#authNamespace === undefined || request.authNamespace === this.#authNamespace), 'route-mismatch');
+  }
   encode(request: NeutralRequest): string {
-    check(request.provider === this.#model.provider && request.model === this.#model.id && request.route === this.#model.baseUrl, 'route-mismatch');
+    this.#checkRoute(request);
+    if (this.#authNamespace !== undefined) this.#credential();
     const messages: Record<string, unknown>[] = [{ role: 'system', content: request.p0.policy }];
     if (request.p0.guidance?.length || request.p0.guidanceRules) messages.push({ role: 'system',
       content: JSON.stringify({ kind: 'local-guidance', blocks: request.p0.guidance ?? [], rules: request.p0.guidanceRules }) });
@@ -138,8 +179,8 @@ export class HttpModelTransport {
         ...structuredClone(response), outcome, failure });
     };
     try {
-      for await (const event of this.#receive(request, signal, payload => {
-        attempt = authorizeSend(payload, 'session-http@1'); started = performance.now(); startedAt = new Date().toISOString(); return attempt;
+      for await (const event of this.#receive(request, signal, () => {
+        attempt = authorizeSend(request, 'session-http@1'); started = performance.now(); startedAt = new Date().toISOString();
       }, response, () => performance.now() - started)) {
         record('received', event.failure ?? null);
         yield event;
@@ -149,18 +190,21 @@ export class HttpModelTransport {
       throw error;
     }
   }
-  async *#receive(request: ModelRequest, signal: AbortSignal, authorizeSend: AuthorizeSend,
+  async *#receive(request: ModelRequest, signal: AbortSignal, authorizeSend: () => void,
     observation: ResponseObservation, elapsed: () => number): AsyncIterable<{ kind: 'complete'; reply: ModelReply; failure?: CaptureFailure; responseHash?: string }> {
+    this.#checkRoute(request.target);
+    // Validate the exact value used in the header before registering an attempt.
     const credential = this.#credential();
     check(typeof credential === 'string' && credential.length > 0 && credential.length <= 8192 && !/[\r\n]/.test(credential), 'credential-unavailable');
     const payload = request.payload; // primitive, immutable final bytes
     const wire = JSON.parse(payload);
+    check(wire?.model === this.#model.id, 'route-mismatch');
     check(wire?.schema === undefined && Array.isArray(wire?.messages) && wire.messages[0]?.role === 'system'
       && typeof wire.messages[0].content === 'string', 'http-system-message-required');
     const received = await new Promise<{ body: Buffer; status: number }>((resolve, reject) => {
       try {
         signal.throwIfAborted();
-        authorizeSend(payload); // durable started + final payload/cancellation check
+        authorizeSend(); // durable started + final assembly/payload/cancellation check
         const send = this.#url.protocol === 'https:' ? httpsRequest : httpRequest;
         const outgoing = send(this.#url, { method: 'POST', agent: false, signal,
           headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload), authorization: `Bearer ${credential}` } }, response => {
