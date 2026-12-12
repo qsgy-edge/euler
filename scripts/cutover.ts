@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { check, fileIdentity, sameFile, sha256 } from '@euler/core';
@@ -24,8 +24,8 @@ CREATE TRIGGER no_update BEFORE UPDATE ON lifecycle BEGIN SELECT RAISE(ABORT,'im
 CREATE TRIGGER no_delete BEFORE DELETE ON lifecycle BEGIN SELECT RAISE(ABORT,'immutable'); END;
 CREATE TRIGGER no_replace BEFORE INSERT ON lifecycle WHEN EXISTS(SELECT 1 FROM lifecycle) BEGIN SELECT RAISE(ABORT,'immutable'); END;`;
 
-export async function prepareCutover() {
-  const layout = createShadowLayout();
+export async function prepareCutover(persistent = false) {
+  const layout = createShadowLayout(persistent);
   try {
     createShadowSources(layout.source);
     const snapshot = freezeShadowSources(layout.source);
@@ -44,45 +44,62 @@ export async function prepareCutover() {
     writeFileSync(join(layout.evidence,'receiver.jsonl'),'',{flag:'wx',mode:0o600});
     const path = join(layout.root,'cutover.sqlite');
     writeFileSync(path,'',{flag:'wx',mode:0o600});
+    const fence = join(layout.root,'fence.sqlite');
+    writeFileSync(fence,'',{flag:'wx',mode:0o600});
     const db = new DatabaseSync(path);
     try {
+      db.prepare('ATTACH DATABASE ? AS guard').run(fence);
+      db.exec('CREATE TABLE guard.fence(id INTEGER PRIMARY KEY CHECK(id=1), digest TEXT NOT NULL) STRICT');
+      db.prepare('INSERT INTO guard.fence VALUES(1,?)').run(digest(anchor));
       db.exec(ddl);
       db.prepare("INSERT INTO owner VALUES(1,?,'mc',1,'open')").run(digest(anchor));
     } finally { db.close(); }
-    return {layout,...anchor,identity:fileIdentity(path)};
+    return {layout,...anchor,identity:fileIdentity(path),fenceIdentity:fileIdentity(fence),
+      receiverIdentity:fileIdentity(join(layout.evidence,'receiver.jsonl'))};
   } catch (error) { rmSync(layout.root,{recursive:true,force:true}); throw error; }
 }
 export type Site = Awaited<ReturnType<typeof prepareCutover>>;
+export type Checkpoint = 'quiesce' | 'exit' | 'before' | 'during' | 'after' | 'hook' | 'assembly' | 'started' | 'received' | 'finished';
 type Command = 'inspect' | 'commit' | 'cancel' | 'old-request' | 'send' | 'repair';
 type Startup = {configured:'mc'|'euler'; resident:string[]};
-export function boot(site:Site, command:Command, checkpoint:(point:string)=>void = () => {},
+export function boot(site:Site, command:Command, checkpoint:(point:Checkpoint)=>void = () => {},
   startup:Startup = {configured:'mc',resident:[]}) {
   const {layout,binding,receiptDigest,gateDigest,storeId} = site;
   inspectShadowLayout(layout);
   const path = join(layout.root,'cutover.sqlite');
-  const witness = join(layout.root,'committed');
+  const fence = join(layout.root,'fence.sqlite');
   const receipt = JSON.parse(readFileSync(join(layout.evidence,'receipt.json'),'utf8')) as ReturnType<typeof sealPreparation>;
   check(digest(receipt) === receiptDigest && receipt.storeId === storeId && receipt.scope.id === fixture.projectId
     && binding.projectId === receipt.scope.id && receipt.synthetic,'cutover-binding');
-  const anchor = digest({binding,receiptDigest,gateDigest,storeId});
+  const anchorDigest = digest({binding,receiptDigest,gateDigest,storeId});
   return withSyntheticHost(layout,receipt.snapshotDigest,receipt.mappingPolicyDigest,sandbox => {
     sameFile(path,site.identity);
     check(sandbox.storeId === storeId,'cutover-store');
     sameFile(join(layout.stage,'store.sqlite3'),receipt.database.identity);
     const db = new DatabaseSync(path);
     try {
-      db.exec('PRAGMA synchronous=FULL');
+      // The independent rollback veto participates in SQLite's super-journal, never a post-COMMIT write.
+      sameFile(fence,site.fenceIdentity);
+      db.prepare('ATTACH DATABASE ? AS guard').run(fence);
+      db.exec('PRAGMA main.synchronous=FULL; PRAGMA guard.synchronous=FULL');
+      for (const schema of ['main','guard']) {
+        check(db.prepare(`PRAGMA ${schema}.journal_mode`).get()?.journal_mode === 'delete','cutover-journal');
+      }
       function read() {
         sameFile(path,site.identity);
         sameFile(join(layout.stage,'store.sqlite3'),receipt.database.identity);
+        sameFile(fence,site.fenceIdentity);
+        sameFile(join(layout.evidence,'receiver.jsonl'),site.receiverIdentity);
+        const veto = db.prepare('SELECT digest FROM guard.fence WHERE id=1').get()?.digest;
         const requests = observeStore(site,sandbox.appId);
         const oldDispatches = Number(db.prepare('SELECT count(*) n FROM legacy').get()!.n);
-        const isolated = Number(db.prepare("SELECT count(*) n FROM legacy WHERE status='isolated'").get()!.n);
-        const lifecycle = {synthetic:true,anchor,storeId,...binding,oldOwner:'mc',newOwner:'euler',oldEpoch:1,newEpoch:2,
-          oldHook:'synthetic-mc',newHook:'synthetic-euler',quiesce:'admission-closed/isolated/detached',isolated};
+        const isolatedSet = db.prepare("SELECT attempt FROM legacy WHERE status='isolated' ORDER BY attempt").all();
+        const isolated = isolatedSet.length;
+        const lifecycle = {synthetic:true,anchorDigest,storeId,...binding,oldOwner:'mc',newOwner:'euler',oldEpoch:1,newEpoch:2,
+          oldHook:'synthetic-mc',newHook:'synthetic-euler',quiesce:'admission-closed/isolated/detached',isolated,isolatedDigest:digest(isolatedSet)};
         const row = db.prepare('SELECT * FROM owner WHERE id=1').get();
         const event = db.prepare('SELECT body FROM lifecycle').get();
-        check(row?.binding === anchor,'owner-unknown');
+        check(row?.binding === anchorDigest,'owner-unknown');
         if (row.name === 'euler') {
           const events = db.prepare('SELECT body FROM events ORDER BY seq').all().map(r=>JSON.parse(String(r.body)));
           let epoch = 2;
@@ -90,17 +107,16 @@ export function boot(site:Site, command:Command, checkpoint:(point:string)=>void
             if (e.kind === 'repair') epoch++;
             check(e.receipt === digest(lifecycle) && e.epoch === epoch,'event-gap');
           }
-          check(isolated === oldDispatches && row.epoch === epoch && row.phase === 'active' && event?.body === JSON.stringify(lifecycle),'owner-unknown');
-          if (lstatSync(witness,{throwIfNoEntry:false})) {
-            fileIdentity(witness);
-            check(readFileSync(witness,'utf8') === digest(lifecycle),'owner-unknown');
-          } else {
-            // A committed transaction is authoritative even if the worker died before publishing the rollback veto.
-            writeFileSync(witness,digest(lifecycle),{flag:'wx',mode:0o600,flush:true});
+          for (const e of events.filter(e=>['assembly','started','finished'].includes(e.kind))) {
+            const request = requests.find(r=>r.assembly_id === e.assemblyId && r.run_id === e.runId);
+            check(request && request.payload_hash === e.payloadHash && (e.kind === 'assembly' || request.attempt_id === e.attemptId)
+              && (e.kind !== 'finished' || request.outcome === 'received'),'event-gap');
           }
+          check(isolated === oldDispatches && row.epoch === epoch && row.phase === 'active' && event?.body === JSON.stringify(lifecycle),'owner-unknown');
+          check(veto === digest(lifecycle),'owner-unknown');
           return {configured:startup.configured,owner:'euler',epoch,lifecycle,oldDispatches,phase:row.phase,requests,events};
         }
-        check(!lstatSync(witness,{throwIfNoEntry:false}),'owner-unknown');
+        check(veto === anchorDigest,'owner-unknown');
         check(row.name === 'mc' && row.epoch === 1 && !event && ['open','closed','detached'].includes(String(row.phase)),'owner-unknown');
         check(!requests.length && !db.prepare('SELECT 1 FROM events').get(),'owner-unknown');
         return {configured:startup.configured,owner:'mc',epoch:1,lifecycle:null,oldDispatches,phase:row.phase,pending:lifecycle,requests,events:[]};
@@ -121,7 +137,7 @@ export function boot(site:Site, command:Command, checkpoint:(point:string)=>void
         }
         if (command === 'repair') {
           check(paused,'not-paused');
-          record('pause');
+          if (last.kind !== 'pause') record('pause');
           db.exec('BEGIN IMMEDIATE; UPDATE owner SET epoch=epoch+1');
           epoch++;
           record('repair');
@@ -164,7 +180,12 @@ export function boot(site:Site, command:Command, checkpoint:(point:string)=>void
       checkpoint('quiesce');
       db.exec("UPDATE legacy SET status='isolated' WHERE status='unknown-sent'");
       if (command === 'cancel') {
-        db.exec("UPDATE owner SET phase='open'");
+        qualify();
+        db.exec('BEGIN IMMEDIATE');
+        check(read().pending?.isolated === current.oldDispatches,'legacy-in-flight');
+        check(db.prepare("UPDATE owner SET phase='open' WHERE name='mc' AND epoch=1 AND phase='closed' AND binding=?")
+          .run(anchorDigest).changes === 1,'cancel-cas');
+        db.exec('COMMIT');
         return read();
       }
       db.exec("UPDATE owner SET phase='detached'");
@@ -173,17 +194,18 @@ export function boot(site:Site, command:Command, checkpoint:(point:string)=>void
       checkpoint('exit');
       checkpoint('before');
       qualify();
-      check(!read().lifecycle,'owner-unknown');
       db.exec('BEGIN IMMEDIATE');
+      const final = read();
+      check(final.pending && final.oldDispatches === lifecycle.isolated && digest(final.pending) === digest(lifecycle),'legacy-in-flight');
       const changed = db.prepare(`UPDATE owner SET name='euler',epoch=2,phase='active'
-        WHERE id=1 AND name='mc' AND epoch=1 AND phase='detached' AND binding=?`).run(anchor);
+        WHERE id=1 AND name='mc' AND epoch=1 AND phase='detached' AND binding=?`).run(anchorDigest);
       check(changed.changes === 1,'cutover-cas');
+      check(db.prepare('UPDATE guard.fence SET digest=? WHERE id=1 AND digest=?').run(digest(lifecycle),anchorDigest).changes === 1,'owner-unknown');
       checkpoint('during');
       db.prepare('INSERT INTO lifecycle VALUES(1,?)').run(JSON.stringify(lifecycle));
       db.exec('COMMIT');
-      const committed = read();
       checkpoint('after');
-      return committed;
+      return read();
     } finally { db.close(); }
   });
 }

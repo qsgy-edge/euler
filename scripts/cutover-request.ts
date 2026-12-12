@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { AgentRun, DEFAULT_BUDGET, check, probeSchemaDigest, sha256, sourceEventId } from '@euler/core';
 import { openProbe } from '../apps/cli/src/probe.ts';
 import type { Sandbox } from '../apps/cli/src/sandbox.ts';
-import type { Site } from './cutover.ts';
+import type { Checkpoint, Site } from './cutover.ts';
 
 export function observeStore(site:Site, appId:string) {
   const db = new DatabaseSync(join(site.layout.stage,'store.sqlite3'),{readOnly:true});
@@ -22,7 +22,7 @@ export function observeStore(site:Site, appId:string) {
 }
 
 export function sendCanary(site:Site, sandbox:Sandbox, epoch:number, receipt:string, relatedRunId:string|null,
-  record:(kind:string,data?:object)=>void, checkpoint:(point:string)=>void, requireHook:()=>void) {
+  record:(kind:string,data?:object)=>void, checkpoint:(point:Checkpoint)=>void, requireHook:()=>void) {
   const probe = openProbe(sandbox,DEFAULT_BUDGET,undefined,site.binding,undefined,true);
   try {
     if (relatedRunId) probe.store.sealRequestRun(probe.activity,relatedRunId);
@@ -45,6 +45,8 @@ export function sendCanary(site:Site, sandbox:Sandbox, epoch:number, receipt:str
     appendFileSync(join(site.layout.evidence,'receiver.jsonl'),JSON.stringify({attemptId,payloadHash:sha256(bytes),payload:bytes.toString()})+'\n',{flush:true});
     checkpoint('received');
     run.finishModel(attemptId,{text:'OK',calls:[],stop:'end'});
+    const result = observeStore(site,sandbox.appId).at(-1);
+    check(result?.attempt_id === attemptId && result.outcome === 'received' && result.state === 'finished','completion-gap');
     record('finished',{...assembly,attemptId});
     checkpoint('finished');
   } finally { probe.close(); }

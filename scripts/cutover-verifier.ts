@@ -1,0 +1,111 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
+import { fileIdentity, sha256 } from '@euler/core';
+import { inspectShadowLayout } from '../apps/cli/src/shadow-stage.ts';
+import type { Site, Checkpoint } from './cutover.ts';
+
+const artifacts = ['exit.json','stdout','stderr','receipt.json','gate.json','snapshot.json','before.jsonl','receiver.jsonl',
+  ...['before','after'].flatMap(stage => ['cutover','fence','store'].map(name => `${stage}-${name}.sqlite`))];
+export function inventory(site:Site) {
+  inspectShadowLayout(site.layout);
+  return artifacts.map(name => {
+    const path = join(site.layout.evidence,name);
+    fileIdentity(path);
+    return {name,hash:sha256(readFileSync(path))};
+  });
+}
+const digest = (value:unknown) => sha256(JSON.stringify(value));
+
+/** Rebuild both observations from closed SQLite backups and independent transport bytes, without booting the host. */
+export function verifyCase(input:{site:Site;point:Checkpoint;files:ReturnType<typeof inventory>}) {
+  const {site,point} = input;
+  assert.deepEqual(inventory(site),input.files);
+  const read = (name:string) => readFileSync(join(site.layout.evidence,name),'utf8');
+  const exit = JSON.parse(read('exit.json'));
+  assert.equal(exit.stage,point);
+  assert.equal(exit.signal,'SIGKILL');
+  assert.ok(Number.isSafeInteger(exit.pid) && exit.pid > 0);
+  const {binding,receiptDigest,gateDigest,storeId} = site;
+  const preparation = JSON.parse(read('receipt.json'));
+  assert.equal(digest(preparation),receiptDigest);
+  assert.equal(preparation.storeId,storeId);
+  assert.equal(digest(JSON.parse(read('gate.json'))),gateDigest);
+  const anchor = digest({binding,receiptDigest,gateDigest,storeId});
+  const committed = !['quiesce','exit','before','during'].includes(point);
+  const paused = ['hook','assembly','started','received'].includes(point);
+  const delivered = Number(['received','finished'].includes(point));
+  function observe(stage:'before'|'after') {
+    const after = stage === 'after', euler = after || committed;
+    const db = new DatabaseSync(':memory:');
+    try {
+      for (const name of ['cutover','fence','store']) {
+        const url = pathToFileURL(join(site.layout.evidence,`${stage}-${name}.sqlite`));
+        db.prepare(`ATTACH DATABASE ? AS ${name}`).run(url.href+'?immutable=1');
+      }
+      const owner = db.prepare('SELECT * FROM cutover.owner').get()!;
+      assert.equal(owner.binding,anchor);
+      assert.equal(owner.name,euler ? 'euler':'mc');
+      assert.equal(owner.epoch,after && paused ? 3 : euler ? 2 : 1);
+      assert.equal(owner.phase,euler ? 'active' : point === 'quiesce' ? 'closed':'detached');
+      const legacy = db.prepare('SELECT * FROM cutover.legacy').all();
+      assert.equal(legacy.length,1);
+      assert.equal(legacy[0]?.status,after || point !== 'quiesce' ? 'isolated':'unknown-sent');
+      const event = db.prepare('SELECT body FROM cutover.lifecycle').get();
+      assert.equal(!!event,euler);
+      const lifecycle = event ? JSON.parse(String(event.body)) : null;
+      if (euler) {
+        assert.equal(lifecycle.anchorDigest,anchor);
+        assert.equal(lifecycle.sessionId,binding.sessionId);
+        assert.equal(lifecycle.storeId,storeId);
+        assert.equal(lifecycle.isolatedDigest,digest([{attempt:legacy[0]!.attempt}]));
+      }
+      assert.equal(db.prepare('SELECT digest FROM fence.fence').get()?.digest,euler ? digest(lifecycle):anchor);
+      assert.equal(db.prepare('SELECT store_id FROM store.schema_meta').get()?.store_id,storeId);
+      const requests = db.prepare(`SELECT a.run_id,a.assembly_id,a.payload_hash,a.state,t.attempt_id,t.outcome
+        FROM store.request_assemblies a JOIN store.request_runs r USING(run_id) LEFT JOIN store.request_attempts t USING(assembly_id,run_id)
+        WHERE r.owner_id=? ORDER BY a.rowid`).all(binding.sessionId);
+      const events = db.prepare('SELECT body FROM cutover.events ORDER BY seq').all().map(r=>JSON.parse(String(r.body)));
+      const sequence = ['registering','hook','assembly','started','finished'];
+      const boundary = point === 'hook' ? 1 : point === 'received' ? 4 : sequence.indexOf(point)+1;
+      const prefix = sequence.slice(0,boundary);
+      assert.deepEqual(events.map(e=>e.kind),after ? [...prefix,...(paused?['pause','repair']:[]),...sequence] : prefix);
+      for (const e of events) {
+        assert.equal(e.receipt,digest(lifecycle));
+        if (!['assembly','started','finished'].includes(e.kind)) continue;
+        const row = requests.find(r=>r.assembly_id === e.assemblyId);
+        assert.equal(row?.payload_hash,e.payloadHash);
+        assert.equal(row?.run_id,e.runId);
+        if (e.kind !== 'assembly') assert.equal(row?.attempt_id,e.attemptId);
+      }
+      const packets = read(after?'receiver.jsonl':'before.jsonl').split('\n').filter(Boolean).map(line=>JSON.parse(line));
+      assert.equal(packets.length,delivered+Number(after));
+      assert.equal(new Set(packets.map(p=>p.attemptId)).size,packets.length);
+      for (const packet of packets) {
+        const row = requests.find(r=>r.attempt_id === packet.attemptId)!;
+        assert.equal(row.payload_hash,sha256(packet.payload));
+        assert.equal(packet.payloadHash,row.payload_hash);
+        const meta = JSON.parse(packet.payload).syntheticCutover;
+        assert.equal(meta.receipt,digest(lifecycle));
+        assert.ok(events.some(e=>e.kind === 'started' && e.attemptId === row.attempt_id && e.assemblyId === row.assembly_id && e.epoch === meta.epoch));
+      }
+      return {owner:owner.name,epoch:owner.epoch,lifecycle,requests,events,deliveries:packets.map(p=>p.attemptId)};
+    } finally { db.close(); }
+  }
+  const before = observe('before'), after = observe('after');
+  assert.equal(before.requests.length,Number(['assembly','started','received','finished'].includes(point)));
+  if (before.requests.length) {
+    const row = before.requests[0]!;
+    assert.deepEqual([row.state,row.outcome],point === 'assembly' ? ['not-dispatched',null] :
+      point === 'finished' ? ['finished','received'] : ['unknown-sent','unknown-sent']);
+  }
+  assert.equal(after.requests.length,before.requests.length+1);
+  assert.equal(after.requests.at(-1)?.outcome,'received');
+  assert.equal(after.deliveries.at(-1),after.requests.at(-1)?.attempt_id);
+  if (delivered) assert.equal(before.deliveries[0],before.requests[0]?.attempt_id);
+  assert.deepEqual(after.requests.slice(0,-1),before.requests);
+  assert.deepEqual(after.deliveries.slice(0,-1),before.deliveries);
+  return {before,after,exit};
+}

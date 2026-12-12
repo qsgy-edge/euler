@@ -2,13 +2,18 @@ import assert from 'node:assert/strict';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { boot, prepareCutover } from '../../../scripts/cutover.ts';
 
-test('one synthetic owner survives restart even with stale MC startup settings', async t => {
+async function prepareTestSite(t:TestContext) {
   const site = await prepareCutover();
-  t.after(() => rmSync(site.layout.root,{recursive:true,force:true}));
-  assert.equal(boot(site,'inspect').owner,'mc');
+  t.after(() => rmSync(site.layout.root,{recursive:true,force:true,maxRetries:5}));
+  return site;
+}
+
+test('one synthetic owner survives restart even with stale MC startup settings', async t => {
+  const site = await prepareTestSite(t);
+  assert.equal(boot(site,'inspect',undefined,{configured:'euler',resident:[]}).owner,'mc');
   const committed = boot(site,'commit');
   assert.equal(committed.owner,'euler');
   assert.equal(committed.epoch,2);
@@ -19,8 +24,7 @@ test('one synthetic owner survives restart even with stale MC startup settings',
 });
 
 test('quiesce closes the old transport and excludes a second hook; cancellation drains before restart', async t => {
-  const site = await prepareCutover();
-  t.after(() => rmSync(site.layout.root,{recursive:true,force:true}));
+  const site = await prepareTestSite(t);
   assert.equal(boot(site,'old-request').oldDispatches,1);
   assert.throws(() => boot(site,'commit', point => {
     if (point !== 'quiesce') return;
@@ -35,8 +39,7 @@ test('quiesce closes the old transport and excludes a second hook; cancellation 
 });
 
 test('Euler records real barriers, quarantines unknown delivery and repairs with a fresh epoch', async t => {
-  const site = await prepareCutover();
-  t.after(() => rmSync(site.layout.root,{recursive:true,force:true}));
+  const site = await prepareTestSite(t);
   assert.throws(() => boot(site,'send'),/not-committed/);
   boot(site,'commit');
   assert.throws(() => boot(site,'send', p => { if (p === 'received') throw Error('lost'); }),/lost/);
@@ -46,11 +49,15 @@ test('Euler records real barriers, quarantines unknown delivery and repairs with
   assert.deepEqual(observed.requests.map(r => r.outcome),['unknown-sent','received']);
   assert.equal(new Set(observed.requests.map(r => r.assembly_id)).size,2);
   assert.equal(boot(site,'send').requests.length,3);
+  const resident:string[] = [];
+  assert.throws(() => boot(site,'send',p => {
+    if (p === 'started') resident.push('mc');
+  },{configured:'mc',resident}),/dual-hook/);
+  assert.equal(readFileSync(join(site.layout.evidence,'receiver.jsonl'),'utf8').trim().split('\n').length,3);
 });
 
 test('changed gate, dual hooks, rollback, gap and damaged lifecycle never authorize dispatch', async t => {
-  const site = await prepareCutover();
-  t.after(() => rmSync(site.layout.root,{recursive:true,force:true}));
+  const site = await prepareTestSite(t);
   const gate = join(site.layout.evidence,'gate.json'), bytes = readFileSync(gate);
   assert.throws(() => boot(site,'commit', p => {
     if (p === 'before') writeFileSync(gate,'{}');
@@ -80,4 +87,47 @@ test('actual process death preserves the single commit boundary and receiver cou
   const { runMatrix } = await import('../../../scripts/evidence-cutover.ts');
   const rows = await runMatrix();
   assert.deepEqual(rows.map(r => r.point),['quiesce','exit','before','during','after','hook','assembly','started','received','finished']);
+});
+
+test('commit rechecks the exact isolated set inside CAS', async t => {
+  const site = await prepareTestSite(t);
+  boot(site,'old-request');
+  assert.throws(() => boot(site,'commit',p => {
+    if (p !== 'before') return;
+    const db = new DatabaseSync(join(site.layout.root,'cutover.sqlite'));
+    try { db.exec("UPDATE legacy SET status='unknown-sent'"); } finally { db.close(); }
+  }),/legacy-in-flight/);
+  assert.equal(boot(site,'cancel').owner,'mc');
+});
+
+test('rollback after SQLite COMMIT cannot restore legacy admission without its independent fence', async t => {
+  const site = await prepareTestSite(t);
+  const path = join(site.layout.root,'cutover.sqlite'), before = readFileSync(path);
+  boot(site,'commit');
+  assert.ok(readFileSync(join(site.layout.root,'fence.sqlite')).length);
+  writeFileSync(path,before);
+  assert.throws(() => boot(site,'cancel'),/owner-unknown/);
+});
+
+test('late model completion remains paused until explicit synthetic recovery', async t => {
+  const site = await prepareTestSite(t);
+  boot(site,'commit');
+  const clock = t.mock.method(performance,'now');
+  try {
+    assert.throws(() => boot(site,'send',p => {
+      if (p === 'received') clock.mock.mockImplementation(() => 1e12);
+    }),/completion-gap/);
+  } finally { clock.mock.restore(); }
+  assert.equal(boot(site,'inspect').requests[0]?.outcome,'unknown-sent');
+  assert.equal(boot(site,'repair').requests.at(-1)?.outcome,'received');
+});
+
+test('offline verifier rejects changed receiver bytes and relabelled crash evidence', async t => {
+  const { runCase } = await import('../../../scripts/evidence-cutover.ts');
+  const { verifyCase } = await import('../../../scripts/cutover-verifier.ts');
+  const result = await runCase('received',true);
+  t.after(() => rmSync(result.site.layout.root,{recursive:true,force:true,maxRetries:5}));
+  assert.throws(() => verifyCase({...result,point:'started'}));
+  writeFileSync(join(result.site.layout.evidence,'receiver.jsonl'),'');
+  assert.throws(() => verifyCase(result));
 });
