@@ -59,7 +59,7 @@ export async function prepareCutover(persistent = false) {
   } catch (error) { rmSync(layout.root,{recursive:true,force:true}); throw error; }
 }
 export type Site = Awaited<ReturnType<typeof prepareCutover>>;
-export type Checkpoint = 'quiesce' | 'exit' | 'before' | 'during' | 'after' | 'hook' | 'assembly' | 'started' | 'received' | 'finished';
+export type Checkpoint = 'quiesce' | 'exit' | 'before' | 'during' | 'after' | 'hook' | 'opened' | 'assembly' | 'started' | 'received' | 'finished';
 type Command = 'inspect' | 'commit' | 'cancel' | 'old-request' | 'send' | 'repair';
 type Startup = {configured:'mc'|'euler'; resident:string[]};
 export function boot(site:Site, command:Command, checkpoint:(point:Checkpoint)=>void = () => {},

@@ -16,8 +16,8 @@ export function observeStore(site:Site, appId:string) {
       .get(site.storeId,appId,probeSchemaDigest,sessionId,branchId,projectId!,ownerId,hostId),'store-identity');
     check(!db.prepare('SELECT 1 FROM store_recovery_events').get(),'recovery-gap');
     return db.prepare(`SELECT r.run_id,a.assembly_id,a.payload_hash,a.state,t.attempt_id,t.outcome
-      FROM request_runs r JOIN request_assemblies a USING(run_id) LEFT JOIN request_attempts t USING(assembly_id,run_id)
-      WHERE r.owner_kind='session' AND r.owner_id=? ORDER BY a.rowid`).all(sessionId);
+      FROM request_runs r LEFT JOIN request_assemblies a USING(run_id) LEFT JOIN request_attempts t USING(assembly_id,run_id)
+      WHERE r.owner_kind='session' AND r.owner_id=? ORDER BY r.rowid,a.rowid`).all(sessionId);
   } finally { db.close(); }
 }
 
@@ -30,6 +30,7 @@ export function sendCanary(site:Site, sandbox:Sandbox, epoch:number, receipt:str
       encode: request => JSON.stringify({...request,syntheticCutover:{receipt,epoch}})},
       {provider:'synthetic',model:'cutover-v1',route:'local-receiver',authNamespace:'none'},DEFAULT_BUDGET,
       relatedRunId ? {recovery:{relatedRunId,acceptDuplicateRisk:true}} : {});
+    checkpoint('opened');
     run.receive(sourceEventId(receipt,String(epoch),run.runId),`New synthetic request ${run.runId}. Reply OK.`);
     const packet = run.nextModel();
     check(packet,'assembly-blocked');

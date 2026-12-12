@@ -10,7 +10,7 @@ import { sha256 } from '@euler/core';
 import { boot, prepareCutover, type Checkpoint, type Site } from './cutover.ts';
 
 const preCommit:Checkpoint[] = ['quiesce','exit','before','during'];
-const points:Checkpoint[] = [...preCommit,'after','hook','assembly','started','received','finished'];
+const points:Checkpoint[] = [...preCommit,'after','hook','opened','assembly','started','received','finished'];
 const repo = fileURLToPath(new URL('../',import.meta.url));
 function worker(site:Site, point:Checkpoint) {
   const interrupt = (stage:string) => {
@@ -80,7 +80,7 @@ export async function runCase(point:Checkpoint,persistent=false) {
     }
     writeFileSync(join(evidence,'cancel.json'),JSON.stringify({cancellation,rejection}),{flag:'wx'});
     assert.equal(rejection,'already-committed');
-    const paused = ['hook','assembly','started','received'].includes(point);
+    const paused = ['hook','opened','assembly','started','received'].includes(point);
     if (paused) assert.throws(() => boot(site,'send'),/paused/);
     assert.deepEqual(readFileSync(receiver),readFileSync(join(evidence,'before.jsonl')));
     boot(site,paused ? 'repair':'send');

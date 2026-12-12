@@ -86,7 +86,7 @@ test('changed gate, dual hooks, rollback, gap and damaged lifecycle never author
 test('actual process death preserves the single commit boundary and receiver count', async () => {
   const { runMatrix } = await import('../../../scripts/evidence-cutover.ts');
   const rows = await runMatrix();
-  assert.deepEqual(rows.map(r => r.point),['quiesce','exit','before','during','after','hook','assembly','started','received','finished']);
+  assert.deepEqual(rows.map(r => r.point),['quiesce','exit','before','during','after','hook','opened','assembly','started','received','finished']);
 });
 
 test('commit rechecks the exact isolated set inside CAS', async t => {
@@ -150,5 +150,18 @@ test('cancellation snapshot must preserve admitted identities even before invent
   t.after(() => rmSync(result.site.layout.root,{recursive:true,force:true,maxRetries:5}));
   const db = new DatabaseSync(join(result.site.layout.evidence,'cancelled.sqlite'));
   try { db.exec('UPDATE legacy SET attempt=2'); } finally { db.close(); }
+  assert.throws(() => verifyCase({...result,files:inventory(result.site)}));
+});
+
+test('offline verification rejects a repair event with a stale epoch even after resealing', async t => {
+  const { runCase } = await import('../../../scripts/evidence-cutover.ts');
+  const { inventory, verifyCase } = await import('../../../scripts/cutover-verifier.ts');
+  const result = await runCase('hook',true);
+  t.after(() => rmSync(result.site.layout.root,{recursive:true,force:true,maxRetries:5}));
+  const db = new DatabaseSync(join(result.site.layout.evidence,'after-cutover.sqlite'));
+  try {
+    db.exec('DROP TRIGGER event_update');
+    assert.equal(db.prepare("UPDATE events SET body=json_set(body,'$.epoch',2) WHERE json_extract(body,'$.kind')='repair'").run().changes,1);
+  } finally { db.close(); }
   assert.throws(() => verifyCase({...result,files:inventory(result.site)}));
 });

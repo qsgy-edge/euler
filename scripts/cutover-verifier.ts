@@ -60,7 +60,7 @@ export function verifyCase(input:{site:Site;point:Checkpoint;files:ReturnType<ty
       assert.equal(cancellation.pending.isolatedDigest,admittedDigest);
     } finally { db.close(); }
   }
-  const paused = ['hook','assembly','started','received'].includes(point);
+  const paused = ['hook','opened','assembly','started','received'].includes(point);
   const delivered = Number(['received','finished'].includes(point));
   function observe(stage:'before'|'after') {
     const after = stage === 'after', euler = after || committed;
@@ -89,21 +89,29 @@ export function verifyCase(input:{site:Site;point:Checkpoint;files:ReturnType<ty
       }
       assert.equal(db.prepare('SELECT digest FROM fence.fence').get()?.digest,euler ? digest(lifecycle):anchor);
       assert.equal(db.prepare('SELECT store_id FROM store.schema_meta').get()?.store_id,storeId);
-      const requests = db.prepare(`SELECT a.run_id,a.assembly_id,a.payload_hash,a.state,t.attempt_id,t.outcome
-        FROM store.request_assemblies a JOIN store.request_runs r USING(run_id) LEFT JOIN store.request_attempts t USING(assembly_id,run_id)
-        WHERE r.owner_id=? ORDER BY a.rowid`).all(binding.sessionId);
+      const requests = db.prepare(`SELECT r.run_id,r.related_run_id,a.assembly_id,a.payload_hash,a.state,t.attempt_id,t.outcome
+        FROM store.request_runs r LEFT JOIN store.request_assemblies a USING(run_id) LEFT JOIN store.request_attempts t USING(assembly_id,run_id)
+        WHERE r.owner_kind='session' AND r.owner_id=? ORDER BY r.rowid,a.rowid`).all(binding.sessionId);
       const events = db.prepare('SELECT body FROM cutover.events ORDER BY seq').all().map(r=>JSON.parse(String(r.body)));
       const sequence = ['registering','hook','assembly','started','finished'];
-      const boundary = point === 'hook' ? 1 : point === 'received' ? 4 : sequence.indexOf(point)+1;
+      const boundary = point === 'hook' ? 1 : point === 'opened' ? 2 : point === 'received' ? 4 : sequence.indexOf(point)+1;
       const prefix = sequence.slice(0,boundary);
       assert.deepEqual(events.map(e=>e.kind),after ? [...prefix,...(paused?['pause','repair']:[]),...sequence] : prefix);
+      let epoch = 2;
       for (const e of events) {
+        if (e.kind === 'repair') epoch++;
+        assert.equal(e.epoch,epoch);
         assert.equal(e.receipt,digest(lifecycle));
         if (!['assembly','started','finished'].includes(e.kind)) continue;
         const row = requests.find(r=>r.assembly_id === e.assemblyId);
         assert.equal(row?.payload_hash,e.payloadHash);
         assert.equal(row?.run_id,e.runId);
         if (e.kind !== 'assembly') assert.equal(row?.attempt_id,e.attemptId);
+      }
+      if (euler) {
+        assert.equal(lifecycle.oldEpoch,1);
+        assert.equal(lifecycle.newEpoch,2);
+        assert.equal(epoch,owner.epoch);
       }
       const packets = read(after?'receiver.jsonl':'before.jsonl').split('\n').filter(Boolean).map(line=>JSON.parse(line));
       assert.equal(packets.length,delivered+Number(after));
@@ -120,13 +128,17 @@ export function verifyCase(input:{site:Site;point:Checkpoint;files:ReturnType<ty
     } finally { db.close(); }
   }
   const before = observe('before'), after = observe('after');
-  assert.equal(before.requests.length,Number(['assembly','started','received','finished'].includes(point)));
-  if (before.requests.length) {
+  assert.equal(before.requests.length,Number(['opened','assembly','started','received','finished'].includes(point)));
+  if (point === 'opened') {
+    const row = before.requests[0]!;
+    assert.deepEqual([row.assembly_id,row.attempt_id,row.outcome],[null,null,null]);
+  } else if (before.requests.length) {
     const row = before.requests[0]!;
     assert.deepEqual([row.state,row.outcome],point === 'assembly' ? ['not-dispatched',null] :
       point === 'finished' ? ['finished','received'] : ['unknown-sent','unknown-sent']);
   }
   assert.equal(after.requests.length,before.requests.length+1);
+  assert.equal(after.requests.at(-1)?.related_run_id,paused && before.requests.length ? before.requests[0]!.run_id : null);
   assert.equal(after.requests.at(-1)?.outcome,'received');
   assert.equal(after.deliveries.at(-1),after.requests.at(-1)?.attempt_id);
   if (delivered) assert.equal(before.deliveries[0],before.requests[0]?.attempt_id);
