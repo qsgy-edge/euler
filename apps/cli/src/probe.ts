@@ -10,8 +10,14 @@ import type { Sandbox } from './sandbox.ts';
 
 export function requestWarning(status: RequestStatus): string | null {
   if (status.recovery) return 'Recovered from snapshot with a gap. This old stream is blocked; start a new session.';
-  return status.attempts.some(attempt => attempt.outcome === 'unknown-sent')
-    ? 'Unknown delivery: repeating work may duplicate cost or side effects. Reconcile or explicitly accept this risk for a linked new run.' : null;
+  const unknown = status.attempts.filter(attempt => attempt.outcome === 'unknown-sent');
+  if (!unknown.length) return null;
+  const risk = 'Unknown delivery: repeating work may duplicate cost or side effects.';
+  if (unknown.some(attempt => attempt.adapterVersion === 'session-http@1')) {
+    return risk + ' HTTP reconciliation is unavailable. ' + (status.sealed ? '' : 'Seal the old run first. ')
+      + 'Only resume in a linked new run if you explicitly accept this risk.';
+  }
+  return risk + ' Reconcile or explicitly accept this risk for a linked new run.';
 }
 
 export class CountingTransport {

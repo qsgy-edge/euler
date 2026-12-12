@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { release, arch } from 'node:os';
 import { randomUUID } from 'node:crypto';
-import { readFileSync, rmSync, mkdirSync, writeFileSync, existsSync } from 'node:fs';
+import { readFileSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
@@ -129,8 +129,10 @@ for (const kind of ['session', 'job', 'maintenance', 'migration'] as const) for 
             const resumed = new ProbeSession(probe.store, probe.activity, host, undefined,
               { relatedRunId: runId, acceptDuplicateRisk: false });
             assert.equal(resumed.dispatch(resumed.prepare(sandbox.fixture.eventId, sandbox.fixture.text)).outcome, 'received');
-            successorStatus = probe.store.requestStatus(probe.activity, resumed.runId);
             resumed.close();
+            const successor = probe.store.requestStatus(probe.activity, resumed.runId);
+            successorStatus = successor;
+            assert.equal(successor.sealed, true);
           }
         }
         assert.equal(probe.transport.count, successorStatus ? 1 : 0);
@@ -144,24 +146,34 @@ for (const kind of ['session', 'job', 'maintenance', 'migration'] as const) for 
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
       await exited;
       lines.close();
-      const status = assertions.every(a => a.passed) ? 'pass' : 'fail';
+      const checksPassed = assertions.every(a => a.passed);
+      const snapshot = (name: string, path: string) => {
+        try { return readFileSync(path, 'utf8'); }
+        catch (error) {
+          assertions.push({ name, passed: false, error: String(error) });
+          return null;
+        }
+      };
+      const sourceSnapshot = snapshot('source-snapshot', join(sandbox.root, 'session.jsonl'));
+      const finalReceiverBytes = snapshot('receiver-snapshot', receiverPath);
+      const status = checksPassed && sourceSnapshot !== null && finalReceiverBytes !== null ? 'pass' : 'fail';
       const identity = { schema: 'dispatch-barriers@v1', kind, point, runId: output.find(item => item?.event === 'ready')?.runId, status,
         fixtureDigest: sandbox.fixtureDigest, platform: process.platform, node: process.version };
-      const sourcePath = join(sandbox.root, 'session.jsonl');
       const artifact = join(evidenceDirectory, `${kind}-${point}.json`);
       const bytes = Buffer.from(JSON.stringify({ ...identity, assertions,
         implementationCommit, implementationStatus, implementationDiffHash, osRelease: release(), architecture: arch(),
         runner: process.env.GITHUB_ACTIONS ? { kind: 'github-actions', runId: process.env.GITHUB_RUN_ID } : { kind: 'local' },
         execution: { command: [process.execPath, worker, sandbox.root, kind, ownerId, point], startedAt, finishedAt: new Date().toISOString(),
           exitCode: child.exitCode, signal: child.signalCode, stderr },
-        processObservations: output, sandbox, sourceSnapshot: existsSync(sourcePath) ? readFileSync(sourcePath, 'utf8') : null,
+        processObservations: output, sandbox, sourceSnapshot,
         database, assemblies, attempts, events, receiverBytes, receiver, recoveryReceiverBytes, recoveryStatus, successorStatus,
-        finalReceiverBytes: existsSync(receiverPath) ? readFileSync(receiverPath, 'utf8') : null }, null, 2) + '\n');
+        finalReceiverBytes }, null, 2) + '\n');
       writeFileSync(artifact, bytes, { flag: 'wx' });
       const stored = readFileSync(artifact);
       assert.ok(stored.equals(bytes), `crash evidence mismatch: ${artifact}`);
       t.diagnostic(JSON.stringify({ ...identity, artifact, artifactHash: sha256(stored), sends: receiver?.length,
         attempts: attempts?.length, events: events?.map(e => ({ kind: e.kind, hash: e.hash })) }));
+      if (checksPassed) assert.equal(status, 'pass', assertions.at(-1)?.error);
       if (status === 'pass') rmSync(sandbox.root, { recursive: true, force: true });
     }
   });

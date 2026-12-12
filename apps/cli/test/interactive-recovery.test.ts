@@ -275,6 +275,7 @@ for (const scenario of ['approved', 'budget'] as const) test(`non-default sessio
   assert.equal(orphan.attempts[0]!.outcome, 'unknown-sent');
   assert.ok(orphan.warning);
   assert.match(orphan.warning, /duplicate cost or side effects/);
+  assert.match(orphan.warning, /HTTP reconciliation is unavailable/);
   const ready = reopened.observations.find(item => item.event === 'session-ready')!;
   assert.equal((ready.runs as DurableRun[]).find(item => item.runId === runId)?.warning, orphan.warning);
   const read = () => sendCommand(reopened, `/request ${runId}`, 'session-request');
