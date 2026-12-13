@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { rmSync, writeFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { DEFAULT_BUDGET } from '@euler/core';
+import { API_VERSION, DEFAULT_BUDGET, ProbeSession, sha256 } from '@euler/core';
 import { createSandbox, createSandboxSession, bindingOf, resourcesOf } from '../src/sandbox.ts';
 import { openProbe } from '../src/probe.ts';
 import { approvedSourceUnit } from './support/source-publication.ts';
@@ -32,6 +33,20 @@ test('a verifier can use only the section published to its project, retaining th
     assert.equal(target.store.searchCaptureSources(lease, 'PRIVATEUNPUBLISHEDONLY').results.length, 0);
     assert.throws(() => target.store.expandCaptureSource(lease, { ref: source, offset: 0, limit: 4096 }), /verification-source-not-discovered/);
     assert.throws(() => target.store.completeCaptureVerification(lease, { result: 'pass', evidence: [unpublished] }), /independent-evidence/);
+    const db = new DatabaseSync(resourcesOf(sandbox).store.path);
+    try {
+      db.exec('DROP TRIGGER owned_capture_work_sources_update');
+      db.prepare('UPDATE capture_work_sources SET start_offset=0 WHERE job_id=?').run(job.jobId);
+      assert.throws(() => target.store.expandCaptureSource(lease, { ref: source, offset: 0, limit: 4096 }), /capture-evidence-gap/);
+      db.prepare('UPDATE capture_work_sources SET start_offset=? WHERE job_id=?').run(unit.offset, job.jobId);
+      db.prepare('UPDATE capture_work_sources SET expanded=1,expanded_offset=?,expanded_limit=4096,expanded_hash=? WHERE job_id=?')
+        .run(unit.offset, '0'.repeat(64), job.jobId);
+      assert.throws(() => target.store.completeCaptureVerification(lease, { result: 'pass', evidence: [source] }), /capture-evidence-gap/);
+      db.prepare('UPDATE capture_work_sources SET expanded=0,expanded_offset=NULL,expanded_limit=NULL,expanded_hash=NULL WHERE job_id=?').run(job.jobId);
+      db.prepare('UPDATE capture_work_sources SET unit_id=NULL WHERE job_id=?').run(job.jobId);
+      assert.throws(() => target.store.expandCaptureSource(lease, { ref: source, offset: unit.offset, limit: 4096 }), /capture-evidence-gap/);
+      db.prepare('UPDATE capture_work_sources SET unit_id=? WHERE job_id=?').run(unit.unitId, job.jobId);
+    } finally { db.close(); }
     const expanded = target.store.expandCaptureSource(lease, { ref: source, offset: unit.offset, limit: 4096 });
     assert.equal(expanded.text, section);
     const verified = target.store.completeCaptureVerification(lease, { result: 'pass', evidence: [expanded.ref] });
@@ -117,5 +132,75 @@ test('a capture lease belongs to its durable job and only its holder can commit 
     const later = probe.store.correctMemory(probe.activity, corrected.recordId, corrected, laterInput, '只保留测试环境').record;
     assert.throws(() => probe.store.completeCaptureVerification(recheckLease, { result: 'pass', evidence: [correction] }), /memory-stale/);
     assert.equal(probe.store.inspectMemory(probe.activity, later.recordId).record.headEventId, later.headEventId);
+  } finally { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
+});
+
+test('tampered capture job lane, budget columns, or episode boundary facts are rejected', () => {
+  const sandbox = createSandbox();
+  const probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+  try {
+    const source = probe.archive.append(randomUUID(), '记住：验证步骤必须核对原始日志');
+    const queued = probe.store.queueOwnerCapture(probe.activity, source);
+    let lease = probe.store.claimCaptureJob(probe.activity, queued.jobId, DEFAULT_BUDGET, 30000)!;
+    probe.store.captureProposedMemory(lease, { type: 'decision', content: '验证步骤必须核对原始日志' });
+    lease = probe.store.claimCaptureJob(probe.activity, queued.jobId, DEFAULT_BUDGET, 30000)!;
+    const db = new DatabaseSync(resourcesOf(sandbox).store.path);
+    try {
+      db.exec('DROP TRIGGER owned_capture_work_update; DROP TRIGGER immutable_capture_jobs_update');
+      db.prepare('UPDATE capture_work SET max_tool_calls=max_tool_calls+1 WHERE job_id=?').run(queued.jobId);
+      assert.throws(() => probe.store.searchCaptureSources(lease, '原始日志'), /capture-evidence-gap/);
+      db.prepare('UPDATE capture_work SET max_tool_calls=? WHERE job_id=?').run(DEFAULT_BUDGET.maxToolCalls, queued.jobId);
+      probe.store.searchCaptureSources(lease, '原始日志');
+      probe.store.expandCaptureSource(lease, { ref: source, offset: 0, limit: 4096 });
+      db.prepare("UPDATE capture_jobs SET lane='normal-capture' WHERE job_id=?").run(queued.jobId);
+      assert.throws(() => probe.store.completeCaptureVerification(lease, { result: 'pass', evidence: [source] }), /capture-evidence-gap/);
+      db.prepare("UPDATE capture_jobs SET lane='owner-untyped' WHERE job_id=?").run(queued.jobId);
+    } finally { db.close(); }
+    assert.equal(probe.store.completeCaptureVerification(lease, { result: 'pass', evidence: [source] }).stage, 'complete');
+  } finally { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
+});
+
+test('episode verification enforces typed run terminal and successful tool outcome facts', () => {
+  const sandbox = createSandbox();
+  const probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+  try {
+    const budget = { ...DEFAULT_BUDGET, maxToolCalls: 16, maxTotalTokens: 65536, contextLimit: 32768 };
+    const session = new ProbeSession(probe.store, probe.activity,
+      { version: API_VERSION, binding: bindingOf(sandbox), source: probe.archive, transport: probe.transport }, budget);
+    let toolSource!: ReturnType<typeof probe.archive.append>;
+    try {
+      const prepared = session.prepare(randomUUID(), '执行构建并记录观察结果');
+      const event = (value: Parameters<typeof probe.store.appendAgentEvent>[2]) => probe.store.appendAgentEvent(probe.activity, session.runId, value);
+      event({ kind: 'opened', route: { provider: 'synthetic', model: 'none', route: 'local-counting', authNamespace: 'synthetic' } });
+      event({ kind: 'input', source: prepared.input, mode: 'steer' });
+      event({ kind: 'admitted', eventIds: [prepared.input.eventId] });
+      event({ kind: 'bound', assemblyId: prepared.assemblyId, eventIds: [prepared.input.eventId] });
+      const receipt = session.dispatch(prepared), callId = randomUUID(), argumentsHash = sha256(JSON.stringify({ query: 'logs' }));
+      const response = probe.archive.append(randomUUID(), JSON.stringify({ text: '', calls: [{ callId, name: 'source.search', argumentsHash }], stop: 'tools' }), 'assistant');
+      event({ kind: 'response', attemptId: receipt.attemptId, source: response, calls: [{ callId, name: 'source.search', argumentsHash }] });
+      event({ kind: 'tool-started', callId });
+      toolSource = probe.archive.append(randomUUID(), JSON.stringify({ callId, outcome: 'success', modelResult: 'build-ok' }), 'tool');
+      event({ kind: 'tool-result', result: { callId, argumentsHash, executionState: 'started', outcome: 'success', errorClass: null, source: toolSource } });
+      event({ kind: 'terminal', terminal: 'completed' });
+    } finally { session.close(); }
+    const job = probe.store.queueCaptureBoundary(probe.activity, session.runId)!;
+    let lease = probe.store.claimCaptureJob(probe.activity, job.jobId, budget, 30000)!;
+    probe.store.captureProposedMemory(lease, { type: 'episode', content: '本轮构建观察通过' });
+    lease = probe.store.claimCaptureJob(probe.activity, job.jobId, budget, 30000)!;
+    probe.store.searchCaptureSources(lease, 'build-ok');
+    probe.store.expandCaptureSource(lease, { ref: toolSource, offset: 0, limit: 4096 });
+    const db = new DatabaseSync(resourcesOf(sandbox).store.path);
+    try {
+      db.exec('DROP TRIGGER immutable_capture_jobs_update; DROP TRIGGER immutable_request_events_update');
+      db.prepare('UPDATE capture_jobs SET boundary_run_id=NULL WHERE job_id=?').run(job.jobId);
+      assert.throws(() => probe.store.completeCaptureVerification(lease, { result: 'pass', evidence: [toolSource] }), /capture-evidence-gap/);
+      db.prepare('UPDATE capture_jobs SET boundary_run_id=? WHERE job_id=?').run(session.runId, job.jobId);
+      db.prepare("UPDATE request_events SET agent_terminal='cancelled' WHERE run_id=? AND agent_kind='terminal'").run(session.runId);
+      assert.throws(() => probe.store.completeCaptureVerification(lease, { result: 'pass', evidence: [toolSource] }), /ledger-evidence-gap/);
+      db.prepare("UPDATE request_events SET agent_terminal='completed' WHERE run_id=? AND agent_kind='terminal'").run(session.runId);
+    } finally { db.close(); }
+    const verified = probe.store.completeCaptureVerification(lease, { result: 'pass', evidence: [toolSource] });
+    assert.equal(verified.stage, 'complete');
+    assert.equal(verified.record!.verification, 'verified');
   } finally { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
 });

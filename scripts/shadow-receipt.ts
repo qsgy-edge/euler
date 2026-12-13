@@ -54,7 +54,7 @@ function inspectQuiescentPreparation(layout: ShadowLayout,fresh: Snapshot,origin
     check(carriers.length === readdirSync(layout.stage).filter(name=>/^session(?:-|\.)/.test(name)).length,'shadow-unregistered-carrier');
     const rawArchive = readFileSync(join(layout.stage,'session.jsonl'),'utf8').trimEnd().split('\n').slice(1);
     const raw = new Map(rawArchive.map(line=>[JSON.parse(line).eventId,line]));
-    const allJobs = db.prepare("SELECT j.*,w.stage,w.reason,w.record_id AS captured,w.searched_refs,w.expanded_refs,w.run_id FROM capture_jobs j LEFT JOIN capture_work w USING(job_id) WHERE json_extract(payload,'$.lane')='synthetic-fresh-rebuild' ORDER BY j.rowid").all();
+    const allJobs = db.prepare("SELECT j.*,w.stage,w.reason,w.record_id AS captured,w.run_id FROM capture_jobs j LEFT JOIN capture_work w USING(job_id) WHERE j.lane='synthetic-fresh-rebuild' ORDER BY j.rowid").all();
     check(allJobs.length === fresh.entries.length && db.prepare('SELECT count(*) AS n FROM capture_jobs').get()?.n === allJobs.length,'shadow-source-job-count');
     const jobs = fresh.entries.map(entry => {
       const row = allJobs.find(j=>j.source_event_id === entry.eventId);
@@ -71,10 +71,12 @@ function inspectQuiescentPreparation(layout: ShadowLayout,fresh: Snapshot,origin
         && sha256(JSON.stringify(envelope)) === data.envelopeDigest, 'shadow-import-binding');
       const range = [entry,...fresh.entries.filter(other => other !== entry)];
       check(data.range.length === range.length && range.every((e,i) => data.range[i].eventId === e.eventId && data.range[i].hash === sha256(raw.get(e.eventId)!)), 'shadow-range-mismatch');
-      const seen = JSON.parse(String(row.searched_refs)) as { ref:SourceAck }[], expanded = JSON.parse(String(row.expanded_refs)) as SourceAck[];
-      for (const ref of [...seen.map(s=>s.ref),...expanded]) check(range.some(e=>e.eventId === ref.eventId && e.contentHash === ref.contentHash) && ref.hash === sha256(raw.get(ref.eventId)!), 'shadow-verifier-scope');
+      const workSources = db.prepare('SELECT ref_json,expanded FROM capture_work_sources WHERE job_id=? ORDER BY ordinal').all(row.job_id!);
+      const seen = workSources.map(s => JSON.parse(String(s.ref_json)) as SourceAck);
+      const expanded = workSources.filter(s => s.expanded === 1).map(s => JSON.parse(String(s.ref_json)) as SourceAck);
+      for (const ref of [...seen,...expanded]) check(range.some(e=>e.eventId === ref.eventId && e.contentHash === ref.contentHash) && ref.hash === sha256(raw.get(ref.eventId)!), 'shadow-verifier-scope');
       return {jobId:String(row.job_id),eventId:entry.eventId,envelopeDigest:String(data.envelopeDigest),recordId:row.captured,
-        search:seen.map(s=>s.ref.eventId),expanded:expanded.map(s=>s.eventId),runId:row.run_id,reason:row.reason};
+        search:seen.map(s=>s.eventId),expanded:expanded.map(s=>s.eventId),runId:row.run_id,reason:row.reason};
     });
     const eligible = db.prepare("SELECT h.record_id,h.revision_id,h.head_event_id,h.verification,h.scope_id,h.verification_run_id,r.content,r.source_event_id FROM memory_heads h JOIN memory_revisions r USING(revision_id) WHERE h.lifecycle='active' ORDER BY h.record_id").all().map(h => {
       const entry = fresh.entries.find(e=>e.eventId === h.source_event_id), job = jobs.find(j=>j.recordId === h.record_id);
