@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { rmSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { CaptureRun, DEFAULT_BUDGET, sha256 } from '@euler/core';
 import type { ModelReply } from '@euler/core';
 import { createSandbox, createSandboxSession, bindingOf, resourcesOf } from '../src/sandbox.ts';
@@ -31,6 +31,59 @@ test('a started capture cannot lose or replace its authorized budget', () => {
     } finally { db.close(); }
   } finally { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
 });
+
+function prepareCapture(t: TestContext) {
+  const sandbox = createSandbox(), probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+  t.after(() => { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); });
+  const job = probe.store.queueOwnerCapture(probe.activity, probe.archive.append(randomUUID(), '记住：须保留原始日志'));
+  const lease = probe.store.claimCaptureJob(probe.activity, job.jobId,
+    { ...DEFAULT_BUDGET, maxModelAttempts: 8, maxTotalTokens: 100000, contextLimit: 20000 }, 30000)!;
+  const run = new CaptureRun(probe.store, lease, probe.archive, { proposer: [route], verifier: [route] });
+  const request = run.nextModel()!;
+  return { sandbox, probe, job, lease, run, request };
+}
+
+for (const gate of ['admission', 'send'] as const) for (const fault of ['budget', 'missing-work'] as const)
+  test(`capture checks its authorized work budget at ${gate} (${fault})`, t => {
+    const { sandbox, probe, job, lease, run, request } = prepareCapture(t);
+    const attempt = gate === 'send' ? run.startModel(request, request.payload) : null;
+    const db = new DatabaseSync(resourcesOf(sandbox).store.path);
+    try {
+      if (fault === 'budget') {
+        db.exec('DROP TRIGGER owned_capture_work_update');
+        db.prepare('UPDATE capture_work SET wall_clock_ms=wall_clock_ms+1 WHERE job_id=?').run(job.jobId);
+      } else {
+        db.function('euler_store_writer', () => 1);
+        db.prepare('DELETE FROM capture_work WHERE job_id=?').run(job.jobId);
+      }
+    } finally { db.close(); }
+    if (attempt) assert.throws(() => run.maySend(attempt.attemptId, request.payload), /capture-evidence-gap/);
+    else assert.throws(() => probe.store.startRequestAttempt(lease.activity, { runId: run.runId, assemblyId: request.assemblyId,
+      payloadHash: request.payloadHash, byteLength: Buffer.byteLength(request.payload), adapterVersion: 'capture-adapter@1' }), /capture-evidence-gap/);
+  });
+
+for (const fault of ['write ordinal', 'phase', 'fallback ordinal'] as const)
+  test(`capture step must match the frozen route: ${fault}`, t => {
+    const { sandbox, probe, lease, run, request } = prepareCapture(t);
+    const attempt = run.startModel(request, request.payload);
+    assert(run.maySend(attempt.attemptId, request.payload));
+    run.finishModel(attempt.attemptId, { text: 'invalid JSON', calls: [], stop: 'end' });
+    const event = probe.store.requestStatus(lease.activity, run.runId).events.find(e => e.kind === 'capture/step@v1')!;
+    const step = JSON.parse(event.payload);
+    if (fault === 'write ordinal') {
+      assert.throws(() => probe.store.recordCaptureStep(lease, { ...step, fallbackOrdinal: 1 }), /capture-route-mismatch/);
+      return;
+    }
+    const payload = JSON.stringify(fault === 'phase' ? { ...step, phase: 'historian' } : { ...step, fallbackOrdinal: 1 });
+    const db = new DatabaseSync(resourcesOf(sandbox).store.path);
+    try {
+      db.exec('DROP TRIGGER immutable_request_events_update');
+      const change = fault === 'phase' ? "step_phase='historian'" : 'step_fallback_ordinal=1';
+      db.prepare(`UPDATE request_events SET ${change},payload=?,hash=? WHERE event_id=?`).run(payload, sha256(payload), event.eventId);
+    } finally { db.close(); }
+    assert.throws(() => probe.store.requestStatus(lease.activity, run.runId), /ledger-evidence-gap/);
+    assert.throws(() => probe.store.auditStore(probe.activity), /ledger-evidence-gap/);
+  });
 
 for (const tamperPayload of [false, true])
 test(`the background run records real job attempts and rejects a changed tool identity (payload=${tamperPayload})`, () => {

@@ -6,7 +6,7 @@ import type { SourceAck } from '@euler/core';
 import { inspectShadowLayout, openQuiescentDatabase, reopenShadow, withQuiescentShadow } from '../apps/cli/src/shadow-stage.ts';
 import type { ShadowLayout } from '../apps/cli/src/shadow-stage.ts';
 import { freezeShadowSources, inspectShadowOriginals } from '../apps/cli/src/shadow-source.ts';
-import { fixture } from '../apps/cli/src/sandbox.ts';
+import { bindingOf, fixture } from '../apps/cli/src/sandbox.ts';
 
 type Snapshot = ReturnType<typeof freezeShadowSources>;
 const same = (a: unknown,b: unknown) => JSON.stringify(a) === JSON.stringify(b);
@@ -52,34 +52,47 @@ function inspectQuiescentPreparation(layout: ShadowLayout,fresh: Snapshot,origin
       return {sessionId:s.session_id,...artifact(path)};
     });
     check(carriers.length === readdirSync(layout.stage).filter(name=>/^session(?:-|\.)/.test(name)).length,'shadow-unregistered-carrier');
-    const rawArchive = readFileSync(join(layout.stage,'session.jsonl'),'utf8').trimEnd().split('\n').slice(1);
+    const [first, ...rawArchive] = readFileSync(join(layout.stage,'session.jsonl'),'utf8').trimEnd().split('\n');
+    const header = JSON.parse(first!);
+    check(header.schema === 'cli-session@1' && isDeepStrictEqual(header.binding, bindingOf(sandbox)), 'shadow-original-ack-mismatch');
     const raw = new Map(rawArchive.map(line => {
       const event = JSON.parse(line);
-      return [event.eventId, { role: event.role, text: event.text, hash: sha256(line) }] as const;
+      const projectId = event.projectId === undefined ? header.binding.projectId : event.projectId;
+      return [event.eventId, { role: event.role, text: event.text, projectId, hash: sha256(line), byteLength: Buffer.byteLength(line) }] as const;
+    }));
+    const expectedRefs = new Map(fresh.entries.map(entry => {
+      const original = raw.get(entry.eventId);
+      check(original && original.role === 'user' && original.projectId === entry.projectId
+        && original.text === entry.text && entry.contentHash === sha256(entry.text),
+        'shadow-original-ack-mismatch');
+      const ack: SourceAck = {
+        schema: 'cli-source-ack@1', status: 'durable',
+        binding: { ownerId: entry.ownerId, hostId: fixture.hostId, projectId: entry.projectId, sessionId: fixture.sessionId, branchId: fixture.branchId },
+        eventId: entry.eventId, locator: `cli-jsonl@1/${fixture.sessionId}/${entry.eventId}`,
+        hash: original.hash, byteLength: original.byteLength, contentHash: entry.contentHash,
+      };
+      return [entry.eventId, JSON.stringify(ack)] as const;
     }));
     const allJobs = db.prepare("SELECT j.*,w.stage,w.reason,w.record_id AS captured,w.run_id FROM capture_jobs j LEFT JOIN capture_work w USING(job_id) WHERE j.lane='synthetic-fresh-rebuild' ORDER BY j.rowid").all();
     check(allJobs.length === fresh.entries.length && db.prepare('SELECT count(*) AS n FROM capture_jobs').get()?.n === allJobs.length,'shadow-source-job-count');
     const jobs = fresh.entries.map(entry => {
       const row = allJobs.find(j=>j.source_event_id === entry.eventId);
       check(row && row.stage === 'complete' && sha256(String(row.payload)) === row.payload_hash,'shadow-job-not-complete');
-      const data = JSON.parse(String(row.payload)); const envelope = data.rebuild, ack: SourceAck = data.source;
-      const original = raw.get(entry.eventId);
-      check(original && original.role === 'user' && original.text === entry.text && original.hash === ack.hash && ack.contentHash === sha256(entry.text)
-        && ack.eventId === entry.eventId && ack.binding.sessionId === fixture.sessionId && ack.binding.ownerId === entry.ownerId && ack.binding.projectId === entry.projectId
+      const data = JSON.parse(String(row.payload)); const envelope = data.rebuild;
+      check(JSON.stringify(data.source) === expectedRefs.get(entry.eventId)
         && data.scope.id === entry.projectId && data.scope.resolved && row.source_owner === fixture.sessionId, 'shadow-original-ack-mismatch');
       check(row.lane === data.lane && row.original_source_identity === entry.originalSourceIdentity
         && row.source_project_id === entry.projectId && envelope.originalSourceIdentity === entry.originalSourceIdentity && envelope.rawHash === entry.rawHash && envelope.locator === entry.locator
-        && envelope.origin === entry.origin && envelope.contentHash === sha256(entry.text) && envelope.eventId === entry.eventId
+        && envelope.origin === entry.origin && envelope.contentHash === entry.contentHash && envelope.eventId === entry.eventId
         && envelope.ownerId === entry.ownerId && envelope.projectId === entry.projectId && envelope.mappingReason === entry.mappingReason
         && envelope.snapshotDigest === fresh.snapshotDigest && envelope.mappingPolicyDigest === fresh.mappingPolicyDigest
         && sha256(JSON.stringify(envelope)) === data.envelopeDigest, 'shadow-import-binding');
       const range = [entry,...fresh.entries.filter(other => other !== entry)];
       const inputs = db.prepare('SELECT * FROM capture_job_sources WHERE job_id=? ORDER BY ordinal').all(row.job_id!);
-      check(inputs.length === range.length && data.range.length === range.length && range.every((e,i) => {
-        const input = inputs[i]!, ref: SourceAck = data.range[i];
-        return ref.eventId === e.eventId && ref.binding.sessionId === fixture.sessionId && ref.hash === raw.get(e.eventId)?.hash
-          && ref.contentHash === e.contentHash && input.ordinal === i && input.source_owner === fixture.sessionId
-          && input.source_event_id === e.eventId && input.ref_json === JSON.stringify(ref)
+      check(inputs.length === range.length && Array.isArray(data.range) && data.range.length === range.length && range.every((e,i) => {
+        const input = inputs[i]!, expected = expectedRefs.get(e.eventId);
+        return JSON.stringify(data.range[i]) === expected && input.ref_json === expected
+          && input.ordinal === i && input.source_owner === fixture.sessionId && input.source_event_id === e.eventId
           && input.digest === sha256(JSON.stringify([row.job_id,i,fixture.sessionId,e.eventId,input.ref_json]));
       }), 'shadow-range-mismatch');
       const workSources = db.prepare('SELECT * FROM capture_work_sources WHERE job_id=? ORDER BY ordinal').all(row.job_id!);
@@ -87,8 +100,7 @@ function inspectQuiescentPreparation(layout: ShadowLayout,fresh: Snapshot,origin
       for (const [ordinal, source] of workSources.entries()) {
         const ref = JSON.parse(String(source.ref_json)) as SourceAck;
         const entry = range.find(e => e.eventId === ref.eventId);
-        check(entry && ref.binding.sessionId === fixture.sessionId && ref.contentHash === entry.contentHash
-          && ref.hash === raw.get(ref.eventId)?.hash && inputs.some(input => input.ref_json === source.ref_json), 'shadow-verifier-scope');
+        check(entry && source.ref_json === expectedRefs.get(entry.eventId), 'shadow-verifier-scope');
         const points = Array.from(entry.text);
         const digest = sha256(JSON.stringify([row.job_id,ordinal,fixture.sessionId,ref.eventId,null,0,points.length,source.ref_json]));
         check(source.ordinal === ordinal && source.source_owner === fixture.sessionId && source.source_event_id === ref.eventId

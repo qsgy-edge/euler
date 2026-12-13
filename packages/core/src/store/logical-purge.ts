@@ -1084,6 +1084,8 @@ function assertPurgeSchema(db: DatabaseSync, ddl: string, tables: string[]): voi
     'purge-unregistered-database-reference');
 }
 
+const clearAttemptOnRedaction = ['agent/event@v1', 'capture/step@v1'] as const;
+
 export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCarrier[], backups: SnapshotCleanupManifest[], ddl: string, sources: BoundSource[], ruleLines: ReadonlyMap<string, string> = new Map()): PurgePlan {
   const tables = db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
     .all().map(row => String(row.name));
@@ -1695,6 +1697,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     if (!item) { item = { table, count: 0, rows: [] }; database.push(item); }
     for (const row of rotating) {
       const rowid = Number(row._rowid), existing = item.rows.find(r => r.rowid === rowid);
+      if (existing && table === 'request_events' && clearAttemptOnRedaction.some(kind => kind === row.kind)) continue;
       if (existing) existing.action = 'redact-and-rotate-attempt';
       else item.rows.push({ rowid, hash: sha256(JSON.stringify(row)), action: 'rotate-attempt' });
     }
@@ -1797,11 +1800,12 @@ export function applyLogicalPurge(db: DatabaseSync, plan: PurgePlan): void {
   }
   for (const run of plan.selected.get('request_runs') ?? []) {
     // Keep the model ledger link for subsequent attempt rotation, not the response or capture output links.
-    db.prepare(`UPDATE request_events SET payload=NULL,hash=NULL,attempt_id=CASE WHEN kind IN ('agent/event@v1','capture/step@v1') THEN NULL ELSE attempt_id END,
+    db.prepare(`UPDATE request_events SET payload=NULL,hash=NULL,attempt_id=CASE WHEN kind IN (?,?) THEN NULL ELSE attempt_id END,
       agent_kind=NULL,agent_terminal=NULL,response_stop=NULL,
       step_phase=NULL,step_kind=NULL,step_outcome=NULL,step_claim_head_id=NULL,step_call_id=NULL,step_fallback_ordinal=NULL,
       agent_route=NULL,file_observed=NULL,tool_outcome=NULL,source_owner=NULL,
-      source_event_id=NULL,discovery_grant_id=NULL,cache_epoch=NULL,guidance_only=NULL,reconciliation=NULL WHERE run_id=?`).run(run.run_id!);
+      source_event_id=NULL,discovery_grant_id=NULL,cache_epoch=NULL,guidance_only=NULL,reconciliation=NULL WHERE run_id=?`)
+      .run(...clearAttemptOnRedaction, run.run_id!);
     db.prepare(`UPDATE request_assemblies SET route=NULL,model=NULL,policy_hash=NULL,estimator=NULL,identity_hash=NULL,
       payload_hash=NULL,budget=NULL,sources=NULL,used_memories=NULL,intent_event_id=NULL,intent_hash=NULL,zones=NULL,
       selection=NULL,degradation=NULL,claim_head_event_id=NULL,context=NULL WHERE run_id=?`).run(run.run_id!);

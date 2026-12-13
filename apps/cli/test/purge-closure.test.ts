@@ -110,8 +110,26 @@ test('purge removes source-addressable attempt identities while retaining conten
     const sources = new Set(preview.manifest.carriers.filter(carrier => carrier.role === 'source').flatMap(carrier => carrier.entries.map(entry => entry.id)));
     const attempts = db.prepare('SELECT attempt_id,run_id,outcome FROM request_attempts').all().filter(row => sources.has(String(row.attempt_id)));
     assert.ok(attempts.length > 0);
+    const event = db.prepare('SELECT kind,attempt_id,payload FROM request_events WHERE rowid=?');
+    const events = preview.manifest.database.find(item => item.table === 'request_events')!.rows
+      .map(row => ({ ...row, before: event.get(row.rowid)! }));
+    for (const kind of ['agent/event@v1', 'capture/step@v1'])
+      assert.ok(events.some(({ before }) => before.kind === kind && before.attempt_id !== null), kind);
+    assert.ok(events.some(row => row.action === 'redact-and-rotate-attempt'));
     store.acknowledgePurgePresentation(coordinator, preview.token, preview.digest);
     store.commitPurge(coordinator, store.receivePurgeInput(coordinator, preview.phrase), preview.token, carriers);
+    for (const { rowid, action, before } of events) {
+      const after = event.get(rowid)!;
+      if (before.kind === 'agent/event@v1' || before.kind === 'capture/step@v1') {
+        assert.equal(action, 'redact-ledger', String(before.kind));
+        assert.equal(after.attempt_id, null);
+      }
+      if (action === 'redact-and-rotate-attempt') {
+        assert.ok(before.attempt_id && after.attempt_id);
+        assert.notEqual(after.attempt_id, before.attempt_id);
+        assert.equal(after.payload, null);
+      }
+    }
     for (const attempt of attempts) {
       for (const table of ['request_attempts', 'request_events', 'execution_events'])
         assert.equal(db.prepare(`SELECT 1 FROM ${table} WHERE attempt_id=?`).get(attempt.attempt_id!), undefined, table);
@@ -257,7 +275,7 @@ test('shared budget_hash does not pull an unrelated request_run into purge closu
   const { sandbox, fixture, store, coordinator } = setup('budget');
   const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'));
   try {
-    const run = db.prepare('SELECT rowid,run_id,budget_hash,redacted FROM request_runs WHERE run_id=?');
+    const run = db.prepare('SELECT rowid, * FROM request_runs WHERE run_id=?');
     const target = fixture.targetRunId;
     const dispatched = db.prepare('SELECT DISTINCT run_id FROM request_attempts').all();
     assert.equal(dispatched.length, 1);
@@ -273,7 +291,13 @@ test('shared budget_hash does not pull an unrelated request_run into purge closu
     assert.deepEqual(selected.map(row => [row.rowid, row.action]), [[before.rowid, 'redact-ledger']]);
     store.acknowledgePurgePresentation(coordinator, preview.token, preview.digest);
     assert.equal(store.commitPurge(coordinator, store.receivePurgeInput(coordinator, preview.phrase), preview.token, carriers).status, 'logical-commit');
-    assert.equal(run.get(target)?.redacted, 1);
+    const redacted = run.get(target)!;
+    assert.equal(redacted.redacted, 1);
+    for (const field of ['context_limit', 'output_reserve', 'safety_margin', 'max_model_attempts', 'max_tool_calls',
+      'max_total_tokens', 'wall_clock_ms', 'tool_timeout_ms', 'budget_hash']) {
+      assert.notEqual(before[field], null, field);
+      assert.equal(redacted[field], null, field);
+    }
     assert.deepEqual(run.get(unrelated), other);
   } finally { db.close(); store.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
 });

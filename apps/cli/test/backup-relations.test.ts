@@ -64,7 +64,8 @@ for (const field of ['adapter', 'authorized-at', 'execution-owner']) test(`audit
   } finally { other.store.close(); probe.store.close(); discardFixture(sandbox.root); }
 });
 
-for (const field of ['digest', 'source-row']) test(`audit rejects a comparison verification with corrupt ${field}`, t => {
+for (const verdict of ['pass', 'block']) for (const field of ['digest', 'source-row'])
+test(`reading and auditing reject a comparison ${verdict} with corrupt ${field}`, t => {
   const sandbox = fixture(t.name), probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
   try {
     const first = verifiedCandidate(probe, '本项目在 Windows 使用 PowerShell', { appliesTo: ['platform:win32'] }).record!;
@@ -73,11 +74,12 @@ for (const field of ['digest', 'source-row']) test(`audit rejects a comparison v
     probe.store.promoteMemory(probe.activity, second.record!.recordId, second.record!);
     const settled = compareCandidate(probe, second.jobId, 'distinct')!;
     damage(sandbox.root, field === 'digest' ? 'verification_runs' : 'verification_evidence', db => {
-      const row = db.prepare("SELECT json_extract(payload,'$.runId') AS run_id FROM memory_events WHERE kind='comparison' AND json_extract(payload,'$.result')='pass' LIMIT 1").get()!;
+      const row = db.prepare("SELECT verification_run_id AS run_id FROM memory_events WHERE kind='comparison' AND json_extract(payload,'$.result')=? LIMIT 1").get(verdict)!;
       if (field === 'digest') db.prepare('UPDATE verification_runs SET evidence_hash=? WHERE run_id=?').run('0'.repeat(64), row.run_id!);
       else db.prepare('UPDATE verification_evidence SET hash=? WHERE run_id=?').run('0'.repeat(64), row.run_id!);
     });
-    assert.throws(() => probe.store.readMemory(probe.activity, settled.record!.recordId), /comparison-evidence-gap|evidence-reference-gap/);
+    assert.throws(() => probe.store.readMemory(probe.activity, settled.record!.recordId),
+      field === 'digest' ? /comparison-evidence-gap/ : /evidence-reference-gap/);
     assert.throws(() => probe.store.auditStore(probe.activity), /comparison-evidence-gap|evidence-reference-gap|verification-evidence-gap/);
   } finally { probe.store.close(); discardFixture(sandbox.root); }
 });
@@ -127,7 +129,8 @@ test('a fast-lane retry cannot activate after losing its typed job range', t => 
   } finally { probe.store.close(); discardFixture(sandbox.root); }
 });
 
-test('audit rejects a completed comparison rewound to the previous peer', t => {
+for (const fault of ['rewound pointer', 'cleared pointer', 'missing work'])
+test(`audit rejects a blocked comparison with ${fault}`, t => {
   const sandbox = fixture(t.name), probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
   try {
     verifiedCandidate(probe, '本项目保留原始日志');
@@ -140,7 +143,9 @@ test('audit rejects a completed comparison rewound to the previous peer', t => {
     assert.equal(probe.store.completeCaptureVerification(lease, { result: 'evidence-gap', evidence: [] }).stage, 'blocked');
     probe.store.auditStore(probe.activity);
     damage(sandbox.root, 'capture_work', db => {
-      assert.equal(db.prepare('UPDATE capture_work SET comparison_event_id=? WHERE job_id=?').run(previous.record!.headEventId, job.jobId).changes, 1);
+      if (fault === 'missing work') assert.equal(db.prepare('DELETE FROM capture_work WHERE job_id=?').run(job.jobId).changes, 1);
+      else assert.equal(db.prepare('UPDATE capture_work SET comparison_event_id=? WHERE job_id=?')
+        .run(fault === 'cleared pointer' ? null : previous.record!.headEventId, job.jobId).changes, 1);
     });
     assert.throws(() => probe.store.auditStore(probe.activity), /comparison-evidence-gap/);
   } finally { probe.store.close(); discardFixture(sandbox.root); }

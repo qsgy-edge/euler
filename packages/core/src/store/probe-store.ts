@@ -64,6 +64,13 @@ function requestFacts(kind: RequestEventKind, payload: Record<string, unknown>) 
   };
 }
 
+function matchesCaptureRoute(route: string, phase: unknown, fallbackOrdinal: unknown): boolean {
+  try {
+    const frozen = JSON.parse(route);
+    return frozen?.role === phase && frozen?.fallbackOrdinal === fallbackOrdinal;
+  } catch { return false; }
+}
+
 function checkRequestFacts(row: Record<string, unknown>, payload: Record<string, unknown>) {
   const kind = String(row.kind);
   const expectedSchema = kind === 'agent/event@v1' ? undefined
@@ -2755,10 +2762,15 @@ export class ProbeStore {
   }
 
   #requestIntentCurrent(activity: Activity, run: RequestRun, assembly: RequestAssembly): boolean {
-    const work = run.ownerKind === 'job' ? this.#db.prepare('SELECT * FROM capture_work WHERE job_id=? AND run_id=?')
-      .get(run.ownerId, run.runId) : undefined;
-    if (work) {
-      const capture = this.#db.prepare('SELECT payload_hash,source_event_id FROM capture_jobs WHERE job_id=?').get(run.ownerId)!;
+    const isCaptureJob = run.ownerKind === 'job' && Boolean(this.#db.prepare(
+      'SELECT 1 FROM capture_jobs WHERE job_id=? UNION ALL SELECT 1 FROM capture_work WHERE job_id=? OR run_id=? LIMIT 1')
+      .get(run.ownerId, run.ownerId, run.runId));
+    if (isCaptureJob) {
+      const work = this.#db.prepare('SELECT * FROM capture_work WHERE job_id=? AND run_id=?').get(run.ownerId, run.runId);
+      check(work, 'capture-evidence-gap');
+      this.#captureWorkBudget(work);
+      const capture = this.#db.prepare('SELECT payload_hash,source_event_id FROM capture_jobs WHERE job_id=?').get(run.ownerId);
+      check(capture, 'capture-evidence-gap');
       if (work.lease_activity !== activity.id || Number(work.lease_until) <= Date.now() || Number(work.deadline) <= Date.now()
         || !['proposing','verifying','comparing'].includes(String(work.stage))) return false;
       const job = this.#captureJob(run.ownerId);
@@ -3072,8 +3084,8 @@ export class ProbeStore {
         if (row.kind === 'capture/step@v1') {
           const assembly = assemblies.find(item => item.assembly_id === attempt.assembly_id);
           check(run.ownerKind === 'job' && payload.jobId === run.ownerId && payload.inputHash === attempt.payload_hash
-            && assembly && assembly.route === payload.route && assembly.claim_head_event_id === row.step_claim_head_id,
-            'ledger-evidence-gap');
+            && assembly && assembly.route === payload.route && assembly.claim_head_event_id === row.step_claim_head_id
+            && matchesCaptureRoute(String(assembly.route), row.step_phase, row.step_fallback_ordinal), 'ledger-evidence-gap');
           steps.set(String(row.event_id), {
             phase: row.step_phase as CaptureStep['phase'], kind: row.step_kind as CaptureStep['kind'],
             outcome: row.step_outcome as CaptureStep['outcome'], claimHeadEventId: row.step_claim_head_id as string | null,
@@ -3222,6 +3234,7 @@ export class ProbeStore {
         event = { ...event, stop: reply.stop };
       }
       const result = replayAgent([...events, event], ledger.attempts);
+      if (event.kind === 'terminal' && event.terminal === 'completed') this.#checkCompletedReply(ledger, result);
       if ('source' in event) this.#validateSource(event.source);
       if (event.kind === 'opened' && event.discoveryGrantId) uuid(event.discoveryGrantId);
       if (event.kind === 'cache-epoch-opened') {
@@ -3294,23 +3307,26 @@ export class ProbeStore {
   }
 
   agentStatus(activity: Activity, runId: string): AgentStatus {
-    return this.#readAgentLedger(this.requestStatus(activity, runId));
+    return this.withActivity(activity, () => this.#readAgentLedger(this.requestStatus(activity, runId), false));
   }
 
-  #readAgentLedger(ledger: RequestStatus): AgentStatus {
-    return replayAgent(ledger.events.filter(item => item.kind === 'agent/event@v1')
+  #readAgentLedger(ledger: RequestStatus, requireArchive = true): AgentStatus {
+    const state = replayAgent(ledger.events.filter(item => item.kind === 'agent/event@v1')
       .map(item => JSON.parse(item.payload).event as AgentEvent), ledger.attempts);
+    this.#checkCompletedReply(ledger, state, requireArchive);
+    return state;
   }
 
-  #checkCompletedReply(ledger: RequestStatus, state: AgentStatus): void {
+  #checkCompletedReply(ledger: RequestStatus, state: AgentStatus, requireArchive = true): void {
     const final = state.responses.at(-1);
     if (state.terminal === 'completed' && final) {
-      const source = this.#archiveRef(final.source);
-      const reply = JSON.parse(source.text);
       const finished = ledger.events.find(event => event.kind === 'model/request-attempt-finished@v1' && event.attemptId === final.attemptId);
       const reason = finished && JSON.parse(finished.payload).usage?.finishReason;
-      check(finished && (reason === undefined || reason === 'end') && source.role === 'assistant'
-        && reply.stop === 'end' && Array.isArray(reply.calls) && !reply.calls.length, 'ledger-evidence-gap');
+      check(finished && (reason === undefined || reason === 'end'), 'ledger-evidence-gap');
+      if (!requireArchive && ledger.recovery && (!this.#readSource || !recoveryAllowsRead(this.#db, final.source))) return;
+      const source = this.#archiveRef(final.source);
+      const reply = JSON.parse(source.text);
+      check(source.role === 'assistant' && reply.stop === 'end' && Array.isArray(reply.calls) && !reply.calls.length, 'ledger-evidence-gap');
     }
   }
 
@@ -3592,7 +3608,6 @@ export class ProbeStore {
       const state = this.#readAgentLedger(ledger);
       // Shadow replies are measurements, never additional import material for the preparation.
       if (state.discoveryGrantId || this.#appId.startsWith('euler-t25-')) return null;
-      this.#checkCompletedReply(ledger, state);
       const tools = attemptId ? state.tools.filter(tool => tool.attemptId === attemptId) : state.tools;
       check((attemptId ? tools.length > 0 : state.terminal === 'completed')
         && tools.every(tool => tool.result && tool.result.outcome !== 'unknown'), 'capture-boundary-incomplete');
@@ -4394,7 +4409,8 @@ export class ProbeStore {
       const attempt = ledger.attempts.find(item => item.attemptId === input.attemptId);
       check(attempt?.outcome === 'received', 'response-not-received');
       const assembly = ledger.assemblies.find(item => item.assemblyId === attempt.assemblyId)!;
-      check(input.route === assembly.route && input.inputHash === attempt.payloadHash, 'capture-route-mismatch');
+      check(input.route === assembly.route && input.inputHash === attempt.payloadHash
+        && matchesCaptureRoute(assembly.route, input.phase, input.fallbackOrdinal), 'capture-route-mismatch');
       check(this.#archiveRef(input.source).role === (input.kind === 'response' ? 'assistant' : 'tool'), 'capture-output-role-mismatch');
       check((input.failureClass == null || ['temporary-unavailable','timeout','rate-limit','protocol','permanent','structured-output'].includes(input.failureClass))
         && (input.responseHash == null || /^[a-f0-9]{64}$/.test(input.responseHash)), 'invalid-capture-transport');
@@ -4643,7 +4659,6 @@ export class ProbeStore {
           if (runRow) {
             const ledger = this.#readRequestLedger(this.#requestRun({ streamId: String(runRow.stream_id) }, boundaryRunId));
             const agentState = this.#readAgentLedger(ledger);
-            this.#checkCompletedReply(ledger, agentState);
             const hasGap = ledger.events.some(event => event.kind === 'run-recovery-gap');
             const hasUnknownTool = Boolean(this.#db.prepare(`SELECT 1 FROM request_events
               WHERE run_id=? AND kind='agent/event@v1' AND agent_kind='tool-result' AND tool_outcome='unknown' LIMIT 1`)
@@ -8050,8 +8065,8 @@ export class ProbeStore {
           && proof.result === verdict.result && proof.evidence_json === JSON.stringify(verdict.evidence), 'comparison-evidence-gap');
         const sourceUnits = this.#verificationSourceUnits(runId, 'comparison-evidence-gap');
         check(JSON.stringify(verdict.sourceUnits ?? []) === JSON.stringify(sourceUnits), 'comparison-evidence-gap');
-        if (proof.result !== 'pass') continue;
         this.#verificationEvidence(proof, 'comparison-evidence-gap');
+        if (proof.result !== 'pass') continue;
         if (readSources) {
           for (const ref of verdict.evidence as SourceAck[])
             this.#validateVerificationSource(ref, record.scope, sourceUnits, projects, sourceChecks.discovery);
@@ -8353,17 +8368,21 @@ export class ProbeStore {
       this.#checkCaptureTask(row.task_id as string, String(row.session_id));
     for (const row of this.#db.prepare('SELECT job_id FROM capture_scope_resolutions').all()) this.#scopeResolution(String(row.job_id));
     for (const row of this.#db.prepare("SELECT payload FROM source_appends WHERE status='durable'").all()) this.#sourceCaptureTask(JSON.parse(String(row.payload)));
+    const comparisonJobs = new Set(this.#db.prepare("SELECT DISTINCT comparison_job_id FROM memory_events WHERE kind='comparison'")
+      .all().map(row => String(row.comparison_job_id)));
     for (const row of this.#db.prepare('SELECT * FROM capture_work').all()) {
       if (row.budget !== null || row.run_id !== null) this.#captureWorkBudget(row);
       const jobId = String(row.job_id);
       const job = captureJobs.get(jobId);
       check(job, 'capture-evidence-gap');
       const scope = this.#scopeResolution(jobId)?.scope ?? job.scope;
-      const replay = row.stage === 'comparing' || row.comparison_event_id !== null ? this.#memoryComparisonReplay(jobId) : null;
+      const hasComparison = comparisonJobs.delete(jobId);
+      const replay = row.stage === 'comparing' || row.comparison_event_id !== null || hasComparison ? this.#memoryComparisonReplay(jobId) : null;
       const peer = replay && (row.stage === 'comparing' ? replay.state.peers[replay.state.peerIndex] : replay.lastEvaluatedPeer);
       const allowedRaw = this.#stepRawSources(job.range, peer ? { peer, feedback: this.#unresolvedMemoryFeedback(peer) } : null);
       this.#captureWorkSources(jobId, scope, allowedRaw, projects, job.source.binding);
     }
+    for (const jobId of comparisonJobs) this.#memoryComparisonReplay(jobId);
     this.#verifyAgentIndex();
     this.#verifyAssemblyMemories();
     for (const row of this.#db.prepare('SELECT stream_id FROM execution_streams').all()) {
@@ -8373,7 +8392,7 @@ export class ProbeStore {
     }
     for (const row of this.#db.prepare('SELECT run_id,stream_id FROM request_runs WHERE redacted=0').all()) {
       const ledger = this.#readRequestLedger(this.#requestRun({ streamId: String(row.stream_id) }, String(row.run_id)));
-      if (ledger.events.some(event => event.kind === 'agent/event@v1')) this.#checkCompletedReply(ledger, this.#readAgentLedger(ledger));
+      if (ledger.events.some(event => event.kind === 'agent/event@v1')) this.#readAgentLedger(ledger);
     }
     for (const row of this.#db.prepare('SELECT record_id FROM memory_records').all()) this.#replayMemoryHead(String(row.record_id));
     for (const row of this.#db.prepare('SELECT * FROM provenance_refs').all()) sources(this.#readProvenance(row));

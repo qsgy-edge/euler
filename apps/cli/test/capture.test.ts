@@ -238,6 +238,43 @@ test('episode verification enforces typed run terminal and successful tool outco
   } finally { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
 });
 
+function corruptLastEvent(db: DatabaseSync, runId: string, where: string, change: string) {
+  const row = db.prepare(`SELECT event_id FROM request_events WHERE run_id=? AND ${where} ORDER BY seq DESC LIMIT 1`).get(runId)!;
+  const { payload } = db.prepare(`UPDATE request_events SET ${change} WHERE event_id=? RETURNING payload`).get(row.event_id!)!;
+  db.prepare('UPDATE request_events SET hash=? WHERE event_id=?').run(sha256(String(payload)), row.event_id!);
+}
+
+function contradictReply(db: DatabaseSync, runId: string, fault: 'truncated reply' | 'contradictory finish reason') {
+  if (fault === 'truncated reply')
+    corruptLastEvent(db, runId, "agent_kind='response'", "response_stop='end',payload=json_set(payload,'$.event.stop','end')");
+  else
+    corruptLastEvent(db, runId, "kind='model/request-attempt-finished@v1'", "payload=json_set(payload,'$.usage',json_object('count',1,'finishReason','length'))");
+}
+
+for (const fault of ['truncated reply', 'contradictory finish reason'] as const)
+  test(`completed terminal cannot commit with a ${fault}`, () => {
+    const sandbox = createSandbox(), probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+    try {
+      const session = new ProbeSession(probe.store, probe.activity,
+        { version: API_VERSION, binding: bindingOf(sandbox), source: probe.archive, transport: probe.transport }, DEFAULT_BUDGET);
+      try {
+        const event = (value: Parameters<typeof probe.store.appendAgentEvent>[2]) => probe.store.appendAgentEvent(probe.activity, session.runId, value);
+        event({ kind: 'opened', route: { provider: 'synthetic', model: 'none', route: 'local-counting', authNamespace: 'synthetic' } });
+        const { attemptId } = session.dispatch(session.prepare(randomUUID(), '总结本轮结果'));
+        const stop = fault === 'truncated reply' ? 'length' : 'end';
+        const source = probe.archive.append(attemptId, JSON.stringify({ text: '结果', calls: [], stop }), 'assistant');
+        event({ kind: 'response', attemptId, source, calls: [] });
+        const db = new DatabaseSync(resourcesOf(sandbox).store.path);
+        try {
+          db.exec('DROP TRIGGER immutable_request_events_update');
+          contradictReply(db, session.runId, fault);
+        } finally { db.close(); }
+        assert.throws(() => event({ kind: 'terminal', terminal: 'completed' }), /ledger-evidence-gap/);
+        assert.equal(probe.store.agentStatus(probe.activity, session.runId).terminal, null);
+      } finally { session.close(); }
+    } finally { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
+  });
+
 for (const fault of ['unknown tool outcome', 'missing final reply', 'truncated reply', 'contradictory finish reason'] as const)
   test(`episode verification rejects a corrupted transcript with completed terminal and ${fault}`, () => {
     const sandbox = createSandbox();
@@ -285,21 +322,16 @@ for (const fault of ['unknown tool outcome', 'missing final reply', 'truncated r
       const db = new DatabaseSync(resourcesOf(sandbox).store.path);
       try {
         db.exec('DROP TRIGGER immutable_request_events_update');
-        const forge = (where: string, change: string) => {
-          const row = db.prepare(`SELECT event_id FROM request_events WHERE run_id=? AND ${where} ORDER BY seq DESC LIMIT 1`).get(session.runId)!;
-          const { payload } = db.prepare(`UPDATE request_events SET ${change} WHERE event_id=? RETURNING payload`).get(row.event_id!)!;
-          db.prepare('UPDATE request_events SET hash=? WHERE event_id=?').run(sha256(String(payload)), row.event_id!);
-        };
         if (fault === 'unknown tool outcome')
-          forge("agent_kind='tool-result'", "tool_outcome='unknown',payload=json_set(payload,'$.event.result.outcome','unknown')");
-        else if (fault === 'contradictory finish reason')
-          forge("kind='model/request-attempt-finished@v1'", "payload=json_set(payload,'$.usage',json_object('count',1,'finishReason','length'))");
+          corruptLastEvent(db, session.runId, "agent_kind='tool-result'", "tool_outcome='unknown',payload=json_set(payload,'$.event.result.outcome','unknown')");
         else {
-          if (fault === 'truncated reply') forge("agent_kind='response'", "response_stop='end',payload=json_set(payload,'$.event.stop','end')");
-          forge("agent_kind='terminal'", "agent_terminal='completed',payload=json_set(payload,'$.event.terminal','completed')");
+          if (fault !== 'missing final reply') contradictReply(db, session.runId, fault);
+          if (fault !== 'contradictory finish reason')
+            corruptLastEvent(db, session.runId, "agent_kind='terminal'", "agent_terminal='completed',payload=json_set(payload,'$.event.terminal','completed')");
         }
       } finally { db.close(); }
       const error = fault === 'missing final reply' ? /final-response-required/ : fault === 'unknown tool outcome' ? /unknown-tool/ : /ledger-evidence-gap/;
+      assert.throws(() => probe.store.agentStatus(probe.activity, session.runId), error);
       assert.throws(() => probe.store.completeCaptureVerification(lease, { result: 'pass', evidence: [toolSource] }), error);
       assert.throws(() => probe.store.queueCaptureBoundary(probe.activity, session.runId), error);
       assert.throws(() => probe.store.auditStore(probe.activity), error);

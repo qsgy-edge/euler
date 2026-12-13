@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { randomUUID } from 'node:crypto';
 import fs, { appendFileSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
@@ -11,7 +12,7 @@ import { rebuildShadow } from '../src/shadow-rebuild.ts';
 import { sha256 } from '@euler/core';
 import { consumePreparation, sealPreparation, tableInventory, verifyPreparation } from '../../../scripts/shadow-receipt.ts';
 
-for (const field of ['ordinal', 'digest', 'expanded_hash', 'job source', 'lane', 'original_source_identity', 'source_project_id'] as const)
+for (const field of ['ordinal', 'digest', 'expanded_hash', 'job source', 'range project', 'source byte length', 'archive binding', 'lane', 'original_source_identity', 'source_project_id'] as const)
   test(`shadow sealing independently rejects a mismatched ${field}`, async () => {
     const layout = createShadowLayout();
     try {
@@ -21,8 +22,30 @@ for (const field of ['ordinal', 'digest', 'expanded_hash', 'job source', 'lane',
       const db = new DatabaseSync(join(layout.stage, 'store.sqlite3'));
       try {
         db.function('euler_store_writer', () => 1);
-        if (field === 'job source') {
+        if (field === 'archive binding') {
+          const path = join(layout.stage, 'session.jsonl');
+          const [first, ...lines] = readFileSync(path, 'utf8').split('\n');
+          const header = JSON.parse(first!);
+          header.binding.branchId = randomUUID();
+          writeFileSync(path, [JSON.stringify(header), ...lines].join('\n'));
+        } else if (field === 'job source') {
           db.exec("DROP TRIGGER immutable_capture_job_sources_update; UPDATE capture_job_sources SET digest='broken'");
+        } else if (field === 'range project' || field === 'source byte length') {
+          const job = db.prepare(`SELECT job_id,payload FROM capture_jobs j WHERE NOT EXISTS
+            (SELECT 1 FROM capture_work_sources w WHERE w.job_id=j.job_id) ORDER BY j.rowid LIMIT 1`).get()!;
+          const data = JSON.parse(String(job.payload));
+          db.exec('DROP TRIGGER immutable_capture_jobs_update');
+          if (field === 'range project') {
+            const ref = data.range[1];
+            ref.binding.projectId = randomUUID();
+            const json = JSON.stringify(ref);
+            const digest = sha256(JSON.stringify([job.job_id,1,ref.binding.sessionId,ref.eventId,json]));
+            db.exec('DROP TRIGGER immutable_capture_job_sources_update');
+            assert.equal(db.prepare('UPDATE capture_job_sources SET ref_json=?,digest=? WHERE job_id=? AND ordinal=1')
+              .run(json, digest, job.job_id!).changes, 1);
+          } else data.source.byteLength++;
+          const payload = JSON.stringify(data);
+          db.prepare('UPDATE capture_jobs SET payload=?,payload_hash=? WHERE job_id=?').run(payload, sha256(payload), job.job_id!);
         } else if (field === 'original_source_identity' || field === 'source_project_id') {
           db.exec(`DROP TRIGGER immutable_capture_jobs_update; UPDATE capture_jobs SET ${field}=NULL`);
         } else if (field === 'lane') {
@@ -36,7 +59,8 @@ for (const field of ['ordinal', 'digest', 'expanded_hash', 'job source', 'lane',
           assert.ok(db.prepare(`UPDATE capture_work_sources SET ${field}=${value} WHERE expanded=1`).run().changes);
         }
       } finally { db.close(); }
-      assert.throws(() => sealPreparation(layout, source), /shadow-(verifier-scope|range-mismatch|import-binding)/);
+      assert.throws(() => sealPreparation(layout, source), field === 'source byte length' || field === 'archive binding' ? /shadow-original-ack-mismatch/
+        : /shadow-(verifier-scope|range-mismatch|import-binding)/);
     } finally { rmSync(layout.root, { recursive: true, force: true }); }
   });
 
