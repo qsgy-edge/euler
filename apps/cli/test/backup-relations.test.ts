@@ -82,6 +82,26 @@ for (const field of ['digest', 'source-row']) test(`audit rejects a comparison v
   } finally { probe.store.close(); discardFixture(sandbox.root); }
 });
 
+test('a comparison cannot be moved to a different head of the same claim', t => {
+  const sandbox = fixture(t.name), probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+  try {
+    const first = verifiedCandidate(probe, '本项目保留原始日志').record!;
+    probe.store.promoteMemory(probe.activity, first.recordId, first);
+    const second = verifiedCandidate(probe, '本项目保存原始日志');
+    const candidate = second.record!;
+    probe.store.promoteMemory(probe.activity, candidate.recordId, candidate);
+    compareCandidate(probe, second.jobId, 'same-claim');
+    damage(sandbox.root, 'memory_events', db => {
+      assert.equal(db.prepare(`UPDATE memory_events SET comparison_origin_id=(
+        SELECT event_id FROM memory_events WHERE record_id=? AND kind='capture')
+        WHERE record_id=? AND kind='comparison' AND verification_run_id IS NOT NULL`)
+        .run(candidate.recordId, candidate.recordId).changes, 1);
+    });
+    assert.throws(() => probe.store.readMemory(probe.activity, candidate.recordId), /comparison-evidence-gap|memory-evidence-gap/);
+    assert.throws(() => probe.store.auditStore(probe.activity), /comparison-evidence-gap|memory-evidence-gap/);
+  } finally { probe.store.close(); discardFixture(sandbox.root); }
+});
+
 test('audit rejects a capture work comparison linked to an unrelated event', t => {
   const sandbox = fixture(t.name), probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
   try {

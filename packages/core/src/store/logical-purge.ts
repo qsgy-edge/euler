@@ -1776,7 +1776,8 @@ export function applyLogicalPurge(db: DatabaseSync, plan: PurgePlan): void {
       if (table === 'memory_events' && safeOwnerReceipt(row)) {
         db.prepare(`UPDATE memory_events SET record_id=NULL,seq=NULL,revision_id=NULL,before_snapshot=NULL,after_snapshot=NULL,
           request_hash=NULL,origin_host_id=NULL,origin_seq=NULL,batch_id=NULL,target_event_id=NULL,payload=NULL,payload_hash=NULL,
-          source_event_id=NULL,batch_ordinal=NULL,operation_id=NULL WHERE rowid=?`).run(row._rowid!);
+          verification_run_id=NULL,comparison_origin_id=NULL,comparison_relation=NULL,same_claim_candidate_id=NULL,
+          comparison_event_id=NULL,duplicate_of=NULL,feedback_id=NULL,source_event_id=NULL,batch_ordinal=NULL,operation_id=NULL WHERE rowid=?`).run(row._rowid!);
       } else db.prepare(`DELETE FROM ${table} WHERE rowid=?`).run(row._rowid!);
     }
   }

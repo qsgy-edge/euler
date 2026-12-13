@@ -163,6 +163,29 @@ interface CaptureScopeResolution {
   range: SourceAck[]; recordId: string | null; originalHeadId: string | null;
   revisionId: string | null; eventId: string | null;
 }
+function sameClaimCandidate(input: MemoryComparison | undefined, result: unknown): string | null {
+  return result === 'pass' && input?.relation === 'same-claim'
+    && input.peer.lifecycle === 'candidate' && input.peer.verification === 'verified' ? input.peer.recordId : null;
+}
+
+function memoryEventFacts(kind: string, data: Record<string, unknown>) {
+  const comparison = kind === 'comparison' ? data.comparison as MemoryComparisonState : null;
+  return {
+    verification_run_id: kind === 'verify' || comparison ? (data.runId as string | undefined) ?? null : null,
+    comparison_origin_id: comparison?.originHeadId ?? null,
+    comparison_relation: comparison ? (data.input as MemoryComparison | undefined)?.relation ?? null : null,
+    same_claim_candidate_id: comparison ? sameClaimCandidate(data.input as MemoryComparison | undefined, data.result) : null,
+    comparison_event_id: (data.comparisonEventId as string | undefined) ?? null,
+    duplicate_of: kind === 'reject' && data.reason === 'duplicate-claim' ? data.corroborates as string : null,
+    feedback_id: (data.feedbackId as string | undefined) ?? null,
+  };
+}
+
+function checkMemoryEventFacts(event: Record<string, unknown>, data: Record<string, unknown>) {
+  const facts = memoryEventFacts(String(event.kind), data);
+  check(Object.entries(facts).every(([key, value]) => event[key] === value), 'memory-evidence-gap');
+}
+
 interface MemoryComparisonState {
   schema: 'memory-comparison-state@1'; jobId: string; candidate: MemoryRecord; peers: MemoryRecord[]; peerIndex: number;
   relation: MemoryComparison['relation']; replacements: string[]; conflicts: string[]; originHeadId: string;
@@ -667,6 +690,10 @@ CREATE TABLE memory_events (
   request_hash TEXT UNIQUE, origin_host_id TEXT, origin_seq INTEGER CHECK(origin_seq>0),
   batch_id TEXT REFERENCES activation_batches(batch_id) DEFERRABLE INITIALLY DEFERRED,
   target_event_id TEXT,
+  verification_run_id TEXT UNIQUE, comparison_origin_id TEXT, same_claim_candidate_id TEXT REFERENCES memory_records(record_id),
+  comparison_event_id TEXT REFERENCES memory_events(event_id), duplicate_of TEXT REFERENCES memory_records(record_id),
+  feedback_id TEXT REFERENCES feedback_events(feedback_id),
+  comparison_relation TEXT CHECK(comparison_relation IN ('same-claim','distinct','supersedes','superseded-by','conflict')),
   payload TEXT, payload_hash TEXT, source_event_id TEXT, created_at TEXT NOT NULL,
   batch_ordinal INTEGER CHECK(batch_ordinal>=0),
   operation_id TEXT REFERENCES pending_operations(operation_id), receipt_id TEXT UNIQUE, receipt_payload TEXT, receipt_hash TEXT,
@@ -677,6 +704,15 @@ CREATE TABLE memory_events (
       AND request_hash IS NULL AND origin_host_id IS NULL AND origin_seq IS NULL AND payload IS NULL AND payload_hash IS NULL
       AND source_event_id IS NULL AND batch_id IS NULL AND target_event_id IS NULL AND receipt_id IS NOT NULL)),
   CHECK((batch_id IS NULL)=(batch_ordinal IS NULL)),
+  CHECK((comparison_origin_id IS NOT NULL)=(kind='comparison')),
+  CHECK(verification_run_id IS NULL OR kind IN ('verify','comparison')),
+  CHECK(kind!='verify' OR verification_run_id IS NOT NULL),
+  CHECK((comparison_relation IS NOT NULL)=(kind='comparison' AND verification_run_id IS NOT NULL)),
+  CHECK(same_claim_candidate_id IS NULL OR comparison_relation IS 'same-claim'),
+  CHECK(duplicate_of IS NULL OR (kind='reject' AND comparison_event_id IS NOT NULL)),
+  CHECK(record_id IS NOT NULL OR (comparison_event_id IS NULL AND feedback_id IS NULL)),
+  FOREIGN KEY(record_id,revision_id,verification_run_id) REFERENCES verification_runs(record_id,revision_id,run_id),
+  FOREIGN KEY(record_id,comparison_origin_id) REFERENCES memory_events(record_id,event_id),
   CHECK((receipt_id IS NULL AND receipt_payload IS NULL AND receipt_hash IS NULL AND operation_id IS NULL)
     OR (receipt_id IS NOT NULL AND receipt_payload IS NOT NULL AND receipt_hash IS NOT NULL)),
   UNIQUE(batch_id,batch_ordinal), UNIQUE(batch_id,record_id), UNIQUE(record_id, seq),
@@ -918,6 +954,9 @@ CREATE TRIGGER immutable_evolution_proposals_update BEFORE UPDATE ON evolution_p
 CREATE TRIGGER immutable_evolution_proposals_delete BEFORE DELETE ON evolution_proposals WHEN euler_purge_writer()!=1 BEGIN SELECT RAISE(ABORT, 'append-only'); END;
 CREATE TRIGGER immutable_search_projection_jobs_update BEFORE UPDATE ON search_projection_jobs BEGIN SELECT RAISE(ABORT,'append-only'); END;
 CREATE TRIGGER immutable_search_projection_jobs_delete BEFORE DELETE ON search_projection_jobs WHEN euler_purge_writer()!=1 BEGIN SELECT RAISE(ABORT,'append-only'); END;
+CREATE INDEX memory_same_claim ON memory_events(record_id,comparison_origin_id,seq) WHERE same_claim_candidate_id IS NOT NULL;
+CREATE INDEX memory_corroboration ON provenance_refs(owner_id,source_event_id) WHERE role='corroboration';
+CREATE INDEX rule_file_lookup ON project_rule_publications(project_id,dev,ino);
 CREATE INDEX memory_heads_eligibility ON memory_heads(lifecycle, verification, scope_kind, scope_id, scope_resolved);
 PRAGMA user_version=${probeSchemaVersion};
 ` + ['project_rule_publications','capture_scope_sources','capture_scope_resolutions','session_project_bindings','workspaces','workspace_projects','memory_discovery_projects','memory_discovery_targets','presentation_targets','activation_batches','schema_meta','sessions','execution_streams','execution_events','memory_applicability','request_events','projects','project_resources','memory_scopes','conflict_sets','conflict_members','verification_evidence','proposal_evidence','proposal_source_units','projection_jobs','feedback_events','source_query_receipts','store_recovery_events','store_recovered_owners'].map(table => `
@@ -3417,15 +3456,24 @@ export class ProbeStore {
 
   #unresolvedMemoryFeedback(record: MemoryRecord): SourceAck[] {
     const sources: SourceAck[] = [];
-    const events = this.#db.prepare(`SELECT kind,payload,payload_hash FROM memory_events WHERE record_id=? AND revision_id=?
-      AND seq <= (SELECT seq FROM memory_events WHERE event_id=?) AND kind IN ('verify','stale','reject') ORDER BY seq DESC`)
+    const events = this.#db.prepare(`SELECT e.*,v.result,f.kind AS feedback_kind FROM memory_events e
+      LEFT JOIN verification_runs v ON v.run_id=e.verification_run_id
+      LEFT JOIN feedback_events f ON f.feedback_id=e.feedback_id
+      WHERE e.record_id=? AND e.revision_id=? AND e.seq <= (SELECT seq FROM memory_events WHERE event_id=?)
+      AND e.kind IN ('verify','stale','reject') ORDER BY e.seq DESC`)
       .all(record.recordId, record.revisionId, record.headEventId);
     for (const event of events) {
       check(sha256(String(event.payload)) === event.payload_hash, 'feedback-evidence-gap');
       const value = JSON.parse(String(event.payload));
-      if (event.kind === 'verify' && value.result === 'pass') break;
-      if (['user_wrong','user_stale','safety_violation','negative_transfer'].includes(value.reason)
-        && value.source && !sources.some(ref => sameSourceAck(ref, value.source))) sources.push(value.source as SourceAck);
+      checkMemoryEventFacts(event, value);
+      if (event.kind === 'verify') {
+        check(event.result === value.result, 'feedback-evidence-gap');
+        if (event.result === 'pass') break;
+      }
+      if (['user_wrong','user_stale','safety_violation','negative_transfer'].includes(String(event.feedback_kind))) {
+        check(event.feedback_kind === value.reason && value.source, 'feedback-evidence-gap');
+        if (!sources.some(ref => sameSourceAck(ref, value.source))) sources.push(value.source as SourceAck);
+      }
     }
     return sources;
   }
@@ -6082,13 +6130,13 @@ export class ProbeStore {
       while (current.lifecycle === 'rejected' && current.verification === 'verified') {
         check(!visited.has(current.recordId), 'comparison-evidence-gap');
         visited.add(current.recordId);
-        const event = this.#db.prepare('SELECT payload FROM memory_events WHERE event_id=?').get(current.headEventId)!;
-        const rejection = JSON.parse(String(event.payload));
-        if (rejection.kind !== 'reject' || rejection.reason !== 'duplicate-claim') return true;
+        const rejection = this.#db.prepare('SELECT duplicate_of,comparison_event_id FROM memory_events WHERE event_id=?')
+          .get(current.headEventId)!;
+        if (!rejection.duplicate_of) return true;
         this.#checkComparisonEvidence(current, localProjects(this.#binding), false);
-        const proof = this.#db.prepare('SELECT payload FROM memory_events WHERE event_id=?').get(rejection.comparisonEventId)!;
+        const proof = this.#db.prepare('SELECT payload FROM memory_events WHERE event_id=?').get(rejection.comparison_event_id!)!;
         const compared = JSON.parse(String(proof.payload)).input as MemoryComparison;
-        const target = this.#readMemoryHead(rejection.corroborates);
+        const target = this.#readMemoryHead(String(rejection.duplicate_of));
         const endpoint = compared.peer.recordId === current.recordId ? compared.peer : compared.candidate;
         const counterpart = endpoint === compared.peer ? compared.candidate : compared.peer;
         if (endpoint.recordId !== current.recordId || endpoint.revisionId !== current.revisionId
@@ -6103,10 +6151,12 @@ export class ProbeStore {
   }
 
   #memoryComparisonState(jobId: string): MemoryComparisonState {
-    const row = this.#db.prepare(`SELECT e.payload,e.payload_hash FROM capture_work w
+    const row = this.#db.prepare(`SELECT e.* FROM capture_work w
       JOIN memory_events e ON e.event_id=w.comparison_event_id AND e.record_id=w.record_id WHERE w.job_id=?`).get(jobId);
     check(row && sha256(String(row.payload)) === row.payload_hash, 'comparison-evidence-gap');
-    const state = JSON.parse(String(row.payload)).comparison as MemoryComparisonState;
+    const payload = JSON.parse(String(row.payload));
+    checkMemoryEventFacts(row, payload);
+    const state = payload.comparison as MemoryComparisonState;
     check(state?.schema === 'memory-comparison-state@1' && state.jobId === jobId, 'comparison-evidence-gap');
     return state;
   }
@@ -6128,13 +6178,13 @@ export class ProbeStore {
   }
 
   #sameClaimCandidates(state: MemoryComparisonState): { record: MemoryRecord; comparisonEventId: string }[] {
-    return this.#db.prepare(`SELECT event_id,payload FROM memory_events WHERE record_id=? AND kind='comparison'
-      AND json_extract(payload,'$.comparison.originHeadId')=? AND json_extract(payload,'$.result')='pass'
-      AND json_extract(payload,'$.input.relation')='same-claim' AND json_extract(payload,'$.input.peer.lifecycle')='candidate'
-      AND json_extract(payload,'$.input.peer.verification')='verified' ORDER BY seq`)
+    return this.#db.prepare(`SELECT e.event_id,e.same_claim_candidate_id,v.result FROM memory_events e
+      JOIN verification_runs v ON v.run_id=e.verification_run_id
+      WHERE e.record_id=? AND e.comparison_origin_id=? AND e.same_claim_candidate_id IS NOT NULL ORDER BY e.seq`)
       .all(state.candidate.recordId, state.originHeadId).map(row => {
-        const peer = (JSON.parse(String(row.payload)).input as MemoryComparison).peer;
-        return { record: state.peers.find(record => record.recordId === peer.recordId)!, comparisonEventId: String(row.event_id) };
+        const record = state.peers.find(peer => peer.recordId === row.same_claim_candidate_id);
+        check(record && row.result === 'pass', 'comparison-evidence-gap');
+        return { record, comparisonEventId: String(row.event_id) };
       });
   }
 
@@ -6155,8 +6205,7 @@ export class ProbeStore {
       .every(ref => result.evidence.some(actual => sameSourceAck(ref, actual))), 'verification-independent-evidence-required');
     const runId = this.#saveVerification(comparison.candidate, result.result, result.evidence, 'independent-verifier@1', reason, sourceUnits);
     const state = this.#memoryComparisonState(lease.jobId);
-    const sameCandidate = result.result === 'pass' && comparison.relation === 'same-claim'
-      && comparison.peer.lifecycle === 'candidate' && comparison.peer.verification === 'verified';
+    const sameCandidate = sameClaimCandidate(comparison, result.result) !== null;
     let continuing = false;
     const nextRelation = memoryRelations[memoryRelations.indexOf(comparison.relation) + 1];
     if (result.result === 'pass' && comparison.relation === 'supersedes') {
@@ -7164,44 +7213,54 @@ export class ProbeStore {
     const evidence = this.#verificationEvidence(row);
     if (readSources) {
       const event = this.#db.prepare(`SELECT payload,payload_hash FROM memory_events WHERE record_id=? AND kind='verify'
-        AND json_extract(payload,'$.runId')=?`).get(record.recordId, record.verificationRunId);
-      if (event) check(sha256(String(event.payload)) === event.payload_hash, 'verification-evidence-gap');
-      const sourceUnits: string[] = event ? JSON.parse(String(event.payload)).sourceUnits ?? [] : [];
+        AND verification_run_id=?`).get(record.recordId, record.verificationRunId);
+      const saved = event && JSON.parse(String(event.payload));
+      if (event) check(sha256(String(event.payload)) === event.payload_hash && saved.runId === row.run_id
+        && saved.result === row.result, 'verification-evidence-gap');
+      const sourceUnits: string[] = saved?.sourceUnits ?? [];
       for (const ref of evidence) this.#validateVerificationSource(ref, record.scope, sourceUnits, projects, sourceChecks?.discovery);
       this.#checkComparisonEvidence(record, projects, true, sourceChecks);
     }
   }
   #checkComparisonEvidence(record: MemoryRecord, projects: readonly string[], readSources = true,
     sourceChecks: MemorySourceCheck = { records: new Map() }): void {
-    const links = this.#db.prepare(`SELECT e.event_id,e.kind,e.payload FROM memory_events e WHERE e.record_id=? AND e.revision_id=?
+    const links = this.#db.prepare(`SELECT e.event_id,e.kind,e.comparison_event_id FROM memory_events e WHERE e.record_id=? AND e.revision_id=?
       AND e.seq <= (SELECT seq FROM memory_events WHERE event_id=?)
-      AND (json_extract(e.payload,'$.comparisonEventId') IS NOT NULL OR (e.event_id=? AND e.kind='comparison'))
+      AND (e.comparison_event_id IS NOT NULL OR (e.event_id=? AND e.kind='comparison'))
       AND NOT EXISTS (SELECT 1 FROM memory_events r WHERE r.record_id=e.record_id AND r.kind='rollback'
         AND r.target_event_id=e.event_id AND r.seq <= (SELECT seq FROM memory_events WHERE event_id=?))`)
       .all(record.recordId, record.revisionId, record.headEventId, record.headEventId, record.headEventId);
     const checked = new Set<string>();
     for (const link of links) {
-      const id = link.kind === 'comparison' ? String(link.event_id) : JSON.parse(String(link.payload)).comparisonEventId;
+      const id = link.kind === 'comparison' ? String(link.event_id) : String(link.comparison_event_id);
       const final = this.#db.prepare("SELECT * FROM memory_events WHERE event_id=? AND kind='comparison'").get(id);
       check(final && sha256(String(final.payload)) === final.payload_hash, 'comparison-evidence-gap');
-      const state = JSON.parse(String(final.payload)).comparison as MemoryComparisonState;
+      checkMemoryEventFacts(final, JSON.parse(String(final.payload)));
       const start = this.#db.prepare('SELECT seq FROM memory_events WHERE record_id=? AND event_id=?')
-        .get(String(final.record_id), state.originHeadId);
-      check(start, 'comparison-evidence-gap');
-      for (const event of this.#db.prepare("SELECT payload,payload_hash FROM memory_events WHERE record_id=? AND seq>? AND seq<=? AND kind='comparison'")
-        .all(String(final.record_id), Number(start.seq), Number(final.seq))) {
-        check(sha256(String(event.payload)) === event.payload_hash, 'comparison-evidence-gap');
+        .get(final.record_id!, final.comparison_origin_id!);
+      check(start && Number(start.seq) < Number(final.seq), 'comparison-evidence-gap');
+      for (const event of this.#db.prepare("SELECT * FROM memory_events WHERE record_id=? AND seq>? AND seq<=? AND kind='comparison'")
+        .all(final.record_id!, start.seq!, final.seq!)) {
+        check(sha256(String(event.payload)) === event.payload_hash && event.comparison_origin_id === final.comparison_origin_id,
+          'comparison-evidence-gap');
         const verdict = JSON.parse(String(event.payload));
-        if (verdict.result !== 'pass' || checked.has(verdict.runId)) continue;
-        checked.add(verdict.runId);
-        const proof = this.#db.prepare('SELECT * FROM verification_runs WHERE run_id=?').get(verdict.runId);
-        check(proof && proof.record_id === final.record_id && proof.revision_id === state.candidate.revisionId
-          && proof.result === 'pass' && proof.evidence_json === JSON.stringify(verdict.evidence), 'comparison-evidence-gap');
+        checkMemoryEventFacts(event, verdict);
+        if (event.verification_run_id === null) {
+          check(verdict.result === null, 'comparison-evidence-gap');
+          continue;
+        }
+        const runId = String(event.verification_run_id);
+        if (checked.has(runId)) continue;
+        checked.add(runId);
+        const proof = this.#db.prepare('SELECT * FROM verification_runs WHERE run_id=?').get(runId);
+        check(proof && proof.record_id === final.record_id && proof.revision_id === final.revision_id
+          && proof.result === verdict.result && proof.evidence_json === JSON.stringify(verdict.evidence), 'comparison-evidence-gap');
+        if (proof.result !== 'pass') continue;
         this.#verificationEvidence(proof, 'comparison-evidence-gap');
         if (readSources) {
           for (const ref of verdict.evidence as SourceAck[])
             this.#validateVerificationSource(ref, record.scope, verdict.sourceUnits ?? [], projects, sourceChecks.discovery);
-          if (verdict.input?.relation === 'same-claim') {
+          if (event.comparison_relation === 'same-claim') {
             const input = verdict.input as MemoryComparison;
             for (const endpoint of [input.candidate, input.peer]) {
               const frozen = this.#db.prepare(`SELECT e.after_snapshot,e.payload,e.payload_hash FROM memory_events e
@@ -7212,7 +7271,7 @@ export class ProbeStore {
                 && JSON.stringify(JSON.parse(String(frozen.payload)).after) === frozen.after_snapshot, 'comparison-evidence-gap');
               this.#verifyRevision(endpoint);
             }
-            const donor = input.peer.lifecycle === 'candidate' && input.peer.verification === 'verified' ? input.peer : input.candidate;
+            const donor = event.same_claim_candidate_id ? input.peer : input.candidate;
             if (donor.recordId !== record.recordId) this.#validateMemorySources(donor, projects, sourceChecks);
           }
         }
@@ -7265,6 +7324,7 @@ export class ProbeStore {
         && event.before_snapshot === previous, 'memory-evidence-gap');
       const after = this.#parseMemorySnapshot(String(event.after_snapshot));
       const payload = JSON.parse(String(event.payload));
+      checkMemoryEventFacts(event, payload);
       check(payload.schema === 'memory-event@1' && payload.eventId === event.event_id && payload.recordId === recordId
         && payload.seq === event.seq && payload.kind === event.kind && payload.request === event.request_hash
         && JSON.stringify(payload.after) === event.after_snapshot
@@ -7387,14 +7447,18 @@ export class ProbeStore {
     const payload = JSON.stringify({ schema: 'memory-event@1', eventId: after.headEventId, recordId: after.recordId, seq, kind,
       originHostId: this.#binding.hostId, originSeq, batchId, batchOrdinal, operationId: this.#committingOperation, ownerReceipt,
       request, before: before ? JSON.parse(beforeSnapshot!) : null, after: JSON.parse(afterSnapshot), ...metadata });
+    const facts = memoryEventFacts(kind, metadata);
     this.#db.prepare(`INSERT INTO memory_events
       (event_id,record_id,seq,kind,revision_id,before_snapshot,after_snapshot,request_hash,origin_host_id,origin_seq,batch_id,
-       target_event_id,payload,payload_hash,source_event_id,created_at,batch_ordinal,operation_id,receipt_id,receipt_payload,receipt_hash)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+       target_event_id,payload,payload_hash,source_event_id,created_at,batch_ordinal,operation_id,receipt_id,receipt_payload,receipt_hash,
+       verification_run_id,comparison_origin_id,comparison_relation,same_claim_candidate_id,comparison_event_id,duplicate_of,feedback_id)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
       .run(after.headEventId, after.recordId, seq, kind, after.revisionId, beforeSnapshot, afterSnapshot, request,
         this.#binding.hostId, originSeq, batchId, typeof metadata.targetEventId === 'string' ? metadata.targetEventId : null,
         payload, sha256(payload), sourceEventId, new Date().toISOString(), batchOrdinal, this.#committingOperation,
-        ownerReceipt?.receiptId ?? null, receiptPayload, receiptPayload ? sha256(receiptPayload) : null);
+        ownerReceipt?.receiptId ?? null, receiptPayload, receiptPayload ? sha256(receiptPayload) : null,
+        facts.verification_run_id, facts.comparison_origin_id, facts.comparison_relation, facts.same_claim_candidate_id,
+        facts.comparison_event_id, facts.duplicate_of, facts.feedback_id);
     this.#saveHead(after);
     this.#saveOutbox('search', after.headEventId, after.scope, batchId, [JSON.parse(payload)]);
     if (batchId && !batch) this.#saveActivationBatch(batchId, after.scope);
