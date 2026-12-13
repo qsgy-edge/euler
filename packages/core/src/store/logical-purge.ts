@@ -21,7 +21,7 @@ export const PURGE_DATABASE_INVENTORY = {
     'store_recovery_events', 'store_recovery_sessions', 'store_recovery_reads', 'store_recovered_owners', 'store_recovery_owner_seals', 'store_owner_issues', 'execution_streams', 'execution_events', 'controlled_file_writes', 'file_versions', 'file_version_reads'],
   content: ['owner_policies', 'project_rule_publications', 'session_project_bindings', 'intent_events', 'intent_heads', 'memory_discovery_grants', 'memory_discovery_projects',
     'memory_discovery_targets', 'request_source_grants', 'source_query_receipts', 'memory_records', 'memory_revisions', 'memory_applicability',
-    'capture_scope_sources', 'capture_scope_resolutions', 'capture_jobs', 'compartments', 'capture_work_sources', 'capture_work', 'provenance_refs', 'memory_heads', 'memory_events',
+    'capture_scope_sources', 'capture_scope_resolutions', 'capture_jobs', 'compartments', 'capture_work_sources', 'capture_work', 'provenance_refs', 'memory_heads', 'comparison_peers', 'memory_events',
     'host_presentations', 'presentation_targets', 'pending_operations', 'host_operation_delivery', 'activation_batches',
     'projection_jobs', 'host_info_batches', 'source_appends', 'source_units', 'source_projection_jobs', 'search_documents',
     'search_projection_jobs', 'feedback_events', 'verification_runs', 'conflict_sets', 'conflict_members',
@@ -36,7 +36,7 @@ const identities: Record<string, readonly string[]> = {
   request_source_grants: ['event_id'], source_query_receipts: ['query_id'], memory_records: ['record_id'],
   memory_revisions: ['record_id', 'revision_id'], memory_applicability: [], capture_jobs: ['job_id'],
   capture_scope_sources: ['job_id'], capture_scope_resolutions: ['job_id'], compartments: ['job_id'], capture_work_sources: ['job_id'], capture_work: ['job_id'], provenance_refs: ['ref_id'], memory_heads: ['record_id'],
-  memory_events: ['event_id', 'record_id'], host_presentations: ['presentation_id', 'operation_id', 'token'],
+  memory_events: ['event_id', 'record_id'], comparison_peers: [], host_presentations: ['presentation_id', 'operation_id', 'token'],
   presentation_targets: ['presentation_id', 'update_event_id'], pending_operations: ['operation_id'],
   host_operation_delivery: ['operation_id', 'summary_event_id'], activation_batches: ['batch_id'],
   projection_jobs: ['job_id'], host_info_batches: ['batch_id', 'entry_id'], source_units: ['unit_id'],
@@ -1783,7 +1783,11 @@ export function applyLogicalPurge(db: DatabaseSync, plan: PurgePlan): void {
         db.prepare(`UPDATE memory_events SET record_id=NULL,seq=NULL,revision_id=NULL,before_snapshot=NULL,after_snapshot=NULL,
           request_hash=NULL,origin_host_id=NULL,origin_seq=NULL,batch_id=NULL,target_event_id=NULL,payload=NULL,payload_hash=NULL,
           verification_run_id=NULL,comparison_origin_id=NULL,comparison_relation=NULL,same_claim_candidate_id=NULL,
-          comparison_event_id=NULL,duplicate_of=NULL,feedback_id=NULL,source_event_id=NULL,batch_ordinal=NULL,operation_id=NULL WHERE rowid=?`).run(row._rowid!);
+          same_claim_candidate_head_id=NULL,replacement_peer_id=NULL,replacement_peer_head_id=NULL,
+          comparison_job_id=NULL,comparison_peer_id=NULL,comparison_peer_revision_id=NULL,comparison_peer_head_id=NULL,
+          comparison_peer_index=NULL,comparison_next_relation=NULL,
+          comparison_event_id=NULL,duplicate_of=NULL,superseded_by=NULL,feedback_id=NULL,lane=NULL,automatic=0,
+          source_event_id=NULL,batch_ordinal=NULL,operation_id=NULL WHERE rowid=?`).run(row._rowid!);
       } else db.prepare(`DELETE FROM ${table} WHERE rowid=?`).run(row._rowid!);
     }
   }

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { cpSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -9,7 +9,7 @@ import { createSandbox, createSandboxSession, bindingOf } from '../src/sandbox.t
 import { openProbe } from '../src/probe.ts';
 import { backupSandbox } from '../src/backup.ts';
 import { runBackupCli } from './support/backup-cli.ts';
-import { compareCandidate, verifiedCandidate } from './support/memory-evolution.ts';
+import { compareCandidate, evolutionBudget, verifiedCandidate } from './support/memory-evolution.ts';
 import { approvedSourceUnit, saveApprovedProposal } from './support/source-publication.ts';
 
 const evidence = new Map<string, string>();
@@ -257,3 +257,188 @@ test('audit rejects capture work referencing another execution owner', t => {
     assert.throws(() => probe.store.auditStore(probe.activity), /request-scope-mismatch/);
   } finally { probe.store.close(); discardFixture(sandbox.root); }
 });
+
+function rewriteMemoryEventPayload(db: DatabaseSync, eventId: string, mutate: (payload: Record<string, unknown>) => void, extraSql = '', extraParams: (string | number | null)[] = []) {
+  const row = db.prepare('SELECT payload FROM memory_events WHERE event_id=?').get(eventId)!;
+  const parsed = JSON.parse(String(row.payload)) as Record<string, unknown>;
+  mutate(parsed);
+  const payload = JSON.stringify(parsed);
+  const hash = createHash('sha256').update(payload).digest('hex');
+  assert.equal(db.prepare(`UPDATE memory_events SET payload=?,payload_hash=?${extraSql} WHERE event_id=?`)
+    .run(payload, hash, ...extraParams, eventId).changes, 1);
+  for (const job of db.prepare('SELECT job_id,payload FROM projection_jobs WHERE event_id=?').all(eventId)) {
+    const manifest = JSON.parse(String(job.payload)) as { events: Record<string, unknown>[] };
+    manifest.events = manifest.events.map(event => event.eventId === eventId ? parsed : event);
+    const next = JSON.stringify(manifest);
+    db.prepare('UPDATE projection_jobs SET payload=?,payload_hash=? WHERE job_id=?')
+      .run(next, createHash('sha256').update(next).digest('hex'), job.job_id!);
+  }
+}
+
+test('audit and comparison replay reject nulled same_claim_candidate_id even when payload is rehashed', t => {
+  const sandbox = fixture(t.name), probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+  try {
+    const peers = [
+      verifiedCandidate(probe, '本项目保留原始日志'),
+      verifiedCandidate(probe, '本项目记录结构化日志'),
+    ].sort((a, b) => a.record!.recordId.localeCompare(b.record!.recordId));
+    const candidate = verifiedCandidate(probe, '本项目保存原始日志');
+    probe.store.promoteMemory(probe.activity, candidate.record!.recordId, candidate.record!);
+    const lease1 = probe.store.claimCaptureJob(probe.activity, candidate.jobId, evolutionBudget, 30000)!;
+    const firstComparison = probe.store.captureComparison(lease1)!;
+    assert.equal(firstComparison.peer.recordId, peers[0]!.record!.recordId);
+    assert.equal(firstComparison.relation, 'same-claim');
+    probe.store.searchCaptureSources(lease1, '本项目');
+    for (const ref of [candidate.source, firstComparison.peer.source]) probe.store.expandCaptureSource(lease1, { ref, offset: 0, limit: 4096 });
+    const mid = probe.store.completeCaptureVerification(lease1, { result: 'pass', evidence: [candidate.source, firstComparison.peer.source] });
+    assert.equal(mid.stage, 'comparing');
+    damage(sandbox.root, 'memory_events', db => {
+      for (const row of db.prepare("SELECT name FROM sqlite_schema WHERE type='trigger' AND tbl_name='projection_jobs' AND sql LIKE '%UPDATE%'").all())
+        db.exec(`DROP TRIGGER "${String(row.name).replaceAll('"', '""')}"`);
+      const row = db.prepare(`SELECT event_id FROM memory_events
+        WHERE record_id=? AND kind='comparison' AND same_claim_candidate_id=?`)
+        .get(candidate.record!.recordId, peers[0]!.record!.recordId)!;
+      rewriteMemoryEventPayload(db, String(row.event_id), payload => {
+        (payload.input as { peer: { lifecycle: string } }).peer.lifecycle = 'active';
+      }, ',same_claim_candidate_id=NULL,same_claim_candidate_head_id=NULL');
+    });
+    assert.throws(() => probe.store.auditStore(probe.activity), /comparison-evidence-gap|memory-evidence-gap/);
+  } finally { probe.store.close(); discardFixture(sandbox.root); }
+});
+
+for (const field of ['relation', 'replacements'] as const)
+  test(`forging comparison checkpoint ${field} JSON cannot bypass typed comparison replay`, t => {
+    const sandbox = fixture(t.name), probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+    try {
+      const peers = [
+        verifiedCandidate(probe, '本项目保留原始日志'),
+        verifiedCandidate(probe, '本项目记录结构化日志'),
+      ].sort((a, b) => a.record!.recordId.localeCompare(b.record!.recordId));
+      const candidate = verifiedCandidate(probe, '本项目保存原始日志');
+      probe.store.promoteMemory(probe.activity, candidate.record!.recordId, candidate.record!);
+      const lease1 = probe.store.claimCaptureJob(probe.activity, candidate.jobId, evolutionBudget, 30000)!;
+      const firstComparison = probe.store.captureComparison(lease1)!;
+      probe.store.searchCaptureSources(lease1, '本项目');
+      for (const ref of [candidate.source, firstComparison.peer.source]) probe.store.expandCaptureSource(lease1, { ref, offset: 0, limit: 4096 });
+      const mid = probe.store.completeCaptureVerification(lease1, { result: 'pass', evidence: [candidate.source, firstComparison.peer.source] });
+      assert.equal(mid.stage, 'comparing');
+      damage(sandbox.root, 'memory_events', db => {
+        for (const row of db.prepare("SELECT name FROM sqlite_schema WHERE type='trigger' AND tbl_name='projection_jobs' AND sql LIKE '%UPDATE%'").all())
+          db.exec(`DROP TRIGGER "${String(row.name).replaceAll('"', '""')}"`);
+        const work = db.prepare('SELECT comparison_event_id FROM capture_work WHERE job_id=?').get(candidate.jobId)!;
+        rewriteMemoryEventPayload(db, String(work.comparison_event_id), payload => {
+          const state = payload.comparison as { relation: string; replacements: string[] };
+          if (field === 'relation') state.relation = 'supersedes';
+          else state.replacements = [peers[1]!.record!.recordId];
+        });
+      });
+      if (field === 'relation') {
+        assert.equal(probe.store.claimCaptureJob(probe.activity, candidate.jobId, evolutionBudget, 30000), null);
+      } else {
+        assert.throws(() => {
+          const lease2 = probe.store.claimCaptureJob(probe.activity, candidate.jobId, evolutionBudget, 30000);
+          if (lease2) probe.store.captureComparison(lease2);
+        }, /comparison-evidence-gap|memory-evidence-gap/);
+      }
+      assert.throws(() => probe.store.auditStore(probe.activity), /comparison-evidence-gap|memory-evidence-gap/);
+    } finally { probe.store.close(); discardFixture(sandbox.root); }
+  });
+
+test('emptying activate payload.previous JSON does not hide a superseded memory from feedback rollback', t => {
+  const sandbox = fixture(t.name), probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+  try {
+    const first = verifiedCandidate(probe, '本项目保存原始日志').record!;
+    const previous = probe.store.promoteMemory(probe.activity, first.recordId, first).record;
+    const second = verifiedCandidate(probe, '本项目现决定保存详细原始日志');
+    probe.store.promoteMemory(probe.activity, second.record!.recordId, second.record!);
+    for (const relation of ['same-claim', 'distinct', 'supersedes']) {
+      const lease = probe.store.claimCaptureJob(probe.activity, second.jobId, evolutionBudget, 30000)!;
+      probe.store.searchCaptureSources(lease, '本项目');
+      for (const ref of [first.source, second.source]) probe.store.expandCaptureSource(lease, { ref, offset: 0, limit: 4096 });
+      probe.store.completeCaptureVerification(lease, { result: relation === 'supersedes' ? 'pass' : 'block', evidence: [first.source, second.source] });
+    }
+    const current = probe.store.readCaptureJob(probe.activity, second.jobId).record!;
+    damage(sandbox.root, 'memory_events', db => {
+      for (const row of db.prepare("SELECT name FROM sqlite_schema WHERE type='trigger' AND tbl_name='projection_jobs' AND sql LIKE '%UPDATE%'").all())
+        db.exec(`DROP TRIGGER "${String(row.name).replaceAll('"', '""')}"`);
+      rewriteMemoryEventPayload(db, current.headEventId, payload => { payload.previous = []; });
+    });
+    const feedback = probe.archive.append(randomUUID(), JSON.stringify({ schema: 'memory-feedback@1', kind: 'user_wrong',
+      recordId: current.recordId, revisionId: current.revisionId, headEventId: current.headEventId }), 'user');
+    probe.store.recordMemoryFeedback(probe.activity, current.recordId, current, feedback);
+    assert.deepEqual(probe.store.listEligibleMemories(probe.activity).map(record => record.recordId), [previous.recordId]);
+  } finally { probe.store.close(); discardFixture(sandbox.root); }
+});
+
+test('tampering comparison_peers.peer_head_id to an earlier head of the same peer fails closed', t => {
+  const sandbox = fixture(t.name), probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+  try {
+    const first = verifiedCandidate(probe, '本项目保留原始日志').record!;
+    const active = probe.store.promoteMemory(probe.activity, first.recordId, first).record;
+    const second = verifiedCandidate(probe, '本项目保存原始日志');
+    probe.store.promoteMemory(probe.activity, second.record!.recordId, second.record!);
+    damage(sandbox.root, 'comparison_peers', db => {
+      const earlier = db.prepare("SELECT event_id FROM memory_events WHERE record_id=? AND kind='capture'").get(active.recordId)!;
+      assert.equal(db.prepare('UPDATE comparison_peers SET peer_head_id=? WHERE peer_record_id=?')
+        .run(earlier.event_id!, active.recordId).changes, 1);
+    });
+    assert.throws(() => probe.store.claimCaptureJob(probe.activity, second.jobId, evolutionBudget, 30000), /comparison-evidence-gap/);
+    assert.throws(() => probe.store.auditStore(probe.activity), /comparison-evidence-gap/);
+  } finally { probe.store.close(); discardFixture(sandbox.root); }
+});
+
+for (const tamper of ['superseded-by', 'comparison-link'] as const)
+  test(`tampering supersede ${tamper} fails closed on feedback rollback and audit`, t => {
+    const sandbox = fixture(t.name), probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+    try {
+      const first = verifiedCandidate(probe, '本项目保存原始日志').record!;
+      probe.store.promoteMemory(probe.activity, first.recordId, first);
+      const second = verifiedCandidate(probe, '本项目现决定保存详细原始日志');
+      probe.store.promoteMemory(probe.activity, second.record!.recordId, second.record!);
+      for (const relation of ['same-claim', 'distinct', 'supersedes']) {
+        const lease = probe.store.claimCaptureJob(probe.activity, second.jobId, evolutionBudget, 30000)!;
+        probe.store.searchCaptureSources(lease, '本项目');
+        for (const ref of [first.source, second.source]) probe.store.expandCaptureSource(lease, { ref, offset: 0, limit: 4096 });
+        probe.store.completeCaptureVerification(lease, { result: relation === 'supersedes' ? 'pass' : 'block', evidence: [first.source, second.source] });
+      }
+      const current = probe.store.readCaptureJob(probe.activity, second.jobId).record!;
+      damage(sandbox.root, 'memory_events', db => {
+        if (tamper === 'superseded-by') {
+          assert.equal(db.prepare("UPDATE memory_events SET superseded_by=? WHERE record_id=? AND kind='supersede'")
+            .run(first.recordId, first.recordId).changes, 1);
+        } else {
+          assert.equal(db.prepare("UPDATE memory_events SET comparison_event_id=NULL WHERE record_id=? AND kind='supersede'")
+            .run(first.recordId).changes, 1);
+        }
+      });
+      const feedback = probe.archive.append(randomUUID(), JSON.stringify({ schema: 'memory-feedback@1', kind: 'user_wrong',
+        recordId: current.recordId, revisionId: current.revisionId, headEventId: current.headEventId }), 'user');
+      assert.throws(() => probe.store.recordMemoryFeedback(probe.activity, current.recordId, current, feedback), /comparison-evidence-gap|memory-evidence-gap/);
+      assert.throws(() => probe.store.auditStore(probe.activity), /comparison-evidence-gap|memory-evidence-gap/);
+    } finally { probe.store.close(); discardFixture(sandbox.root); }
+  });
+
+for (const field of ['automatic', 'lane'] as const)
+  test(`tampering typed memory_events.${field} fails closed`, t => {
+    const sandbox = fixture(t.name), probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+    try {
+      const input = probe.archive.append(randomUUID(), '记住偏好：在本机保留日志');
+      const remembered = probe.store.rememberMemory(probe.activity, { input, hostInfo: 'durable' });
+      assert.equal(remembered.status, 'activated');
+      const record = remembered.record!;
+      damage(sandbox.root, 'memory_events', db => {
+        if (field === 'automatic') {
+          assert.equal(db.prepare('UPDATE memory_events SET automatic=0 WHERE event_id=?').run(record.headEventId).changes, 1);
+        } else {
+          assert.equal(db.prepare('UPDATE memory_events SET lane=NULL WHERE event_id=?').run(record.headEventId).changes, 1);
+        }
+      });
+      if (field === 'automatic') {
+        assert.throws(() => probe.store.rollbackMemory(probe.activity, record.recordId, record, record.headEventId), /memory-evidence-gap|rollback-not-actionable/);
+        assert.throws(() => probe.store.readActivationBatch(probe.activity, remembered.batchId!), /memory-evidence-gap|batch-evidence-gap/);
+      } else {
+        assert.throws(() => probe.store.readMemory(probe.activity, record.recordId), /memory-evidence-gap/);
+      }
+      assert.throws(() => probe.store.auditStore(probe.activity), /memory-evidence-gap/);
+    } finally { probe.store.close(); discardFixture(sandbox.root); }
+  });
