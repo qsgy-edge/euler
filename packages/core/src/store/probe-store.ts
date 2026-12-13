@@ -333,6 +333,19 @@ const runnableCaptureJob = `NOT EXISTS(SELECT 1 FROM store_recovered_owners WHER
     AND i.owner_id=j.job_id AND i.operation_id=(SELECT operation_id FROM store_recovery_events ORDER BY rowid DESC LIMIT 1)
     AND i.purpose='worker' AND i.digest=euler_job_issue_digest(j.job_id,i.operation_id)))`;
 
+const memoryProjectionSql = {
+  canonical: `JOIN memory_records r ON r.record_id=h.record_id
+  JOIN memory_revisions v ON v.revision_id=h.revision_id
+  LEFT JOIN search_documents d ON d.record_id=h.record_id AND d.owner_kind='memory'`,
+  active: "h.lifecycle='active' AND h.scope_resolved=1 AND h.verification IN ('verified','stale','conflicted')",
+  indexLag: `d.unit_id IS NULL OR d.unit_id!=h.record_id OR d.owner_id!=r.owner_id
+      OR d.project_id!=(CASE WHEN h.scope_kind='project' THEN h.scope_id ELSE v.source_project_id END)
+      OR d.scope_kind!=h.scope_kind OR d.scope_id!=h.scope_id OR d.content_hash!=v.content_hash
+      OR d.tokenizer_version!='latin-cjk@3' OR d.source_seq!=v.revision
+      OR d.projection_generation IS NOT (SELECT seq FROM memory_events WHERE event_id=h.head_event_id)
+      OR d.exposure_mode!=CASE WHEN h.verification='verified' AND h.conflict_set_id IS NULL THEN 'normal' ELSE 'status_only' END
+      OR d.revision_id!=h.revision_id OR d.lifecycle!=h.lifecycle OR d.verification!=h.verification`,
+};
 const searchFTS = "fts5(content, content='search_documents', content_rowid='rowid')";
 const DDL = `
 CREATE TABLE schema_meta (
@@ -1846,7 +1859,7 @@ export class ProbeStore {
       this.#db.exec(nested ? `RELEASE ${savepoint}` : 'COMMIT');
       return value;
     } catch (error) {
-      this.#db.exec(nested ? `ROLLBACK TO ${savepoint}; RELEASE ${savepoint}` : 'ROLLBACK');
+      if (this.#db.isTransaction) this.#db.exec(nested ? `ROLLBACK TO ${savepoint}; RELEASE ${savepoint}` : 'ROLLBACK');
       throw error;
     } finally { this.#depth--; }
   }
@@ -4825,8 +4838,12 @@ export class ProbeStore {
   // Both outboxes write the same FTS. Commit the lease before reading jobs; a new
   // maintenance epoch fences every earlier holder, including a restored snapshot's.
   #projectBatch<T>(activity: Activity, limit: number, leaseMs: number, apply: () => T): T {
-    check(this.#depth === 0, 'projection-requires-own-transaction');
     check(Number.isSafeInteger(limit) && limit > 0 && limit <= 128, 'invalid-projection-limit');
+    return this.#withProjectionLease(activity, leaseMs, apply);
+  }
+
+  #withProjectionLease<T>(activity: Activity, leaseMs: number, apply: () => T): T {
+    check(this.#depth === 0, 'projection-requires-own-transaction');
     check(Number.isSafeInteger(leaseMs) && leaseMs > 0 && leaseMs <= 30000, 'invalid-projection-lease');
     const token = randomUUID();
     this.withActivity(activity, () => {
@@ -4856,7 +4873,8 @@ export class ProbeStore {
       } catch (error) {
         return { ok: false as const, error };
       } finally {
-        check(this.#db.prepare(`UPDATE owner_activities SET projection_until=NULL,projection_token=NULL
+        // An SQLite-wide rollback leaves the durable claim for expiry, never write in autocommit.
+        if (this.#db.isTransaction) check(this.#db.prepare(`UPDATE owner_activities SET projection_until=NULL,projection_token=NULL
           WHERE id=? AND projection_token=?`).run(activity.id, token).changes === 1, 'projection-lease-stale');
       }
     });
@@ -4905,7 +4923,7 @@ export class ProbeStore {
   }
 
   rebuildSearchProjection(activity: Activity): SearchProjectionReceipt[] {
-    return this.withActivity(activity, () => {
+    return this.#withProjectionLease(activity, 30000, () => {
       const canonical = this.#db.prepare(`SELECT record_id FROM memory_heads
         WHERE ${this.#visibleScopeSql('memory_heads')}`).all(...this.#scopeParameters());
       this.#db.prepare(`DELETE FROM search_documents WHERE (owner_kind='memory' AND owner_id=? AND ${this.#visibleScopeSql('search_documents')})
@@ -4925,6 +4943,15 @@ export class ProbeStore {
           record.verification, exposure, indexed, record.contentHash, record.revision, 'latin-cjk@3', generation, 'memory');
         receipts.push({ jobId: '', eventId: record.headEventId, status: 'done', generation, reason: 'rebuild' });
       }
+      const { canonical: joins, active, indexLag } = memoryProjectionSql;
+      const args = [this.#binding.ownerId, ...this.#scopeParameters()];
+      const matched = this.#db.prepare(`SELECT count(*) AS n FROM memory_heads h ${joins}
+        WHERE r.owner_id=? AND ${this.#visibleScopeSql('h')} AND ${active} AND NOT (${indexLag})
+          AND euler_memory_text_matches(v.content,v.content_hash,d.content)`).get(...args);
+      const projected = this.#db.prepare(`SELECT count(*) AS n FROM search_documents d
+        WHERE d.owner_kind='memory' AND d.owner_id=? AND ${this.#visibleScopeSql('d')}`).get(...args);
+      // The unique record key makes equal matched, expected and projected counts a two-way check.
+      check(matched?.n === receipts.length && projected?.n === receipts.length, 'search-projection-rebuild-incomplete');
       this.#replaceSearchIndex();
       return receipts;
     });
@@ -4936,7 +4963,7 @@ export class ProbeStore {
     this.#db.exec(`CREATE VIRTUAL TABLE search_fts_next USING ${searchFTS};
       INSERT INTO search_fts_next(search_fts_next) VALUES ('rebuild');`);
     this.#db.exec("INSERT INTO search_fts_next(search_fts_next,rank) VALUES ('integrity-check',1)");
-    this.#db.exec('DROP TABLE search_fts; ALTER TABLE search_fts_next RENAME TO search_fts;');
+    this.#db.exec('DROP TABLE IF EXISTS search_fts; ALTER TABLE search_fts_next RENAME TO search_fts;');
   }
 
   #indexSourceUnit(unitId: string, mode: 'batch' | 'rebuild'): void {
@@ -4975,7 +5002,7 @@ export class ProbeStore {
   }
 
   rebuildSourceProjection(activity: Activity): number {
-    return this.withActivity(activity, () => {
+    return this.#withProjectionLease(activity, 30000, () => {
       const projectId = requireProject(this.#binding);
       const sources = this.#db.prepare('SELECT unit_id FROM source_units WHERE owner_id=? AND project_id=? ORDER BY rowid')
         .all(this.#binding.ownerId, projectId);
@@ -5034,6 +5061,7 @@ export class ProbeStore {
         AND (p.proposal_id IS NULL OR p.owner!=? OR p.scope_id!=d.project_id) LIMIT 1`)
       .get(projectId, this.#binding.ownerId);
     if (missing || extra || missingProposal || extraProposal) return false;
+    if (this.#db.prepare("SELECT 1 FROM source_projection_jobs WHERE project_id=? AND status!='done' LIMIT 1").get(projectId)) return false;
     try {
       const sources = this.#db.prepare('SELECT unit_id FROM source_units WHERE owner_id=? AND project_id=?').all(this.#binding.ownerId, projectId);
       for (const row of sources) {
@@ -5071,23 +5099,26 @@ export class ProbeStore {
         if (!this.#db.prepare('SELECT 1 FROM source_projection_health WHERE project_id=? AND dirty=1').get(projectId))
           clean.add(projectId);
         try {
-          if (job.owner_kind === 'session') {
-            const canonical = this.#sourceUnit(String(job.unit_id)).unit;
-            check(canonical.projectId === projectId && canonical.version === Number(job.generation)
-              && canonical.contentHash === String(job.content_hash), 'source-projection-job-stale');
-            this.#indexSourceUnit(canonical.unitId, 'batch');
-          } else {
-            const canonical = this.#proposalForProjects(String(job.unit_id), [projectId]);
-            check(canonical.scope.kind === 'project' && canonical.scope.id === projectId
-              && canonical.version === Number(job.generation) && canonical.hash === String(job.content_hash), 'source-projection-job-stale');
-            this.#indexProposal(canonical.proposalId, [projectId], 'batch');
-          }
-          check(this.#db.prepare(`UPDATE source_projection_jobs
-            SET status='done',processed_at=?,reason=NULL
-            WHERE job_id=? AND status='pending' AND generation=? AND content_hash=?`).run(
-            new Date().toISOString(), String(job.job_id), Number(job.generation), String(job.content_hash)).changes === 1,
-          'source-projection-job-race');
+          this.#transaction(() => {
+            if (job.owner_kind === 'session') {
+              const canonical = this.#sourceUnit(String(job.unit_id)).unit;
+              check(canonical.projectId === projectId && canonical.version === Number(job.generation)
+                && canonical.contentHash === String(job.content_hash), 'source-projection-job-stale');
+              this.#indexSourceUnit(canonical.unitId, 'batch');
+            } else {
+              const canonical = this.#proposalForProjects(String(job.unit_id), [projectId]);
+              check(canonical.scope.kind === 'project' && canonical.scope.id === projectId
+                && canonical.version === Number(job.generation) && canonical.hash === String(job.content_hash), 'source-projection-job-stale');
+              this.#indexProposal(canonical.proposalId, [projectId], 'batch');
+            }
+            check(this.#db.prepare(`UPDATE source_projection_jobs
+              SET status='done',processed_at=?,reason=NULL
+              WHERE job_id=? AND status='pending' AND generation=? AND content_hash=?`).run(
+              new Date().toISOString(), String(job.job_id), Number(job.generation), String(job.content_hash)).changes === 1,
+            'source-projection-job-race');
+          });
         } catch (error) {
+          if (!this.#db.isTransaction) throw error;
           const reason = error instanceof Error ? error.message.split(':', 1)[0] ?? 'source-projection-failed' : 'source-projection-failed';
           check(this.#db.prepare(`UPDATE source_projection_jobs
             SET status='failed',processed_at=?,reason=?
@@ -5415,26 +5446,13 @@ export class ProbeStore {
       const scopeArgs = this.#searchScopeArgs(projects);
       const sourcesIn = (slots: string) => grant ? ` AND (CASE WHEN h.scope_kind='project' THEN h.scope_id ELSE v.source_project_id END) IN (${slots})` : '';
       const projectedSourceSql = grant ? ` AND d.project_id IN (${ids})` : '';
-      const canonical = `JOIN memory_records r ON r.record_id=h.record_id
-        JOIN memory_revisions v ON v.revision_id=h.revision_id
-        LEFT JOIN search_documents d ON d.record_id=h.record_id AND d.owner_kind='memory'`;
-      const active = "h.lifecycle='active' AND h.scope_resolved=1 AND h.verification IN ('verified','stale','conflicted')";
-      const indexLag = `d.unit_id IS NULL OR d.unit_id!=h.record_id OR d.owner_id!=r.owner_id
-            OR d.project_id!=(CASE WHEN h.scope_kind='project' THEN h.scope_id ELSE v.source_project_id END)
-            OR d.scope_kind!=h.scope_kind OR d.scope_id!=h.scope_id OR d.content_hash!=v.content_hash
-            OR d.tokenizer_version!='latin-cjk@3' OR d.source_seq!=v.revision
-            OR d.projection_generation IS NOT (SELECT seq FROM memory_events WHERE event_id=h.head_event_id)
-            OR d.exposure_mode!=CASE WHEN h.verification='verified' AND h.conflict_set_id IS NULL THEN 'normal' ELSE 'status_only' END
-            OR d.revision_id!=h.revision_id OR d.lifecycle!=h.lifecycle OR d.verification!=h.verification`;
+      const { canonical, active, indexLag } = memoryProjectionSql;
       const checkIndex = (): SearchPage | null => {
         const args = [this.#binding.ownerId, ...scopeArgs, ...(grant ? projects : [])];
         // Postings can agree with incorrect projected text, even for non-matches. Shared damage must
         // stop both lanes, including shared rows sourced from a project the literal scan will exclude.
-        let textGap = '';
-        if (canIsolate) {
-          const mismatch = 'NOT euler_memory_text_matches(v.content,v.content_hash,d.content)';
-          textGap = literal ? ` OR (h.scope_kind!='project' AND ${mismatch})` : ` OR ${mismatch}`;
-        }
+        const mismatch = 'NOT euler_memory_text_matches(v.content,v.content_hash,d.content)';
+        const textGap = literal ? ` OR (h.scope_kind!='project' AND ${mismatch})` : ` OR ${mismatch}`;
         // A retired head must have no projection under either identity. Its old row's owner and
         // scope labels cannot decide whether to check it against the authorized canonical head.
         const retired = canIsolate ? ` OR (NOT (${active}) AND EXISTS (SELECT 1 FROM search_documents old

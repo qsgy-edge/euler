@@ -59,6 +59,74 @@ test('tokenizer upgrade verifies the replacement before switching either lane of
   assert.equal(db.prepare("SELECT 1 FROM sqlite_schema WHERE name LIKE 'search_fts_next%'").get(), undefined);
 });
 
+test('rebuilding one lane does not hide mismatched memory text or accept missing documents', t => {
+  const sandbox = createSandbox(), probe = openProbe(sandbox);
+  const { store, activity, archive } = probe;
+  const db = new DatabaseSync(resourcesOf(sandbox).store.path);
+  t.after(() => { db.close(); probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); });
+  const ref = archive.append(randomUUID(), 'Atlas');
+  const captured = store.captureMemory(activity, ref, 'Atlas', {
+    type: 'fact', scope: { kind: 'project', id: sandbox.fixture.projectId, resolved: true }, appliesTo: [],
+  }).record;
+  const verified = store.verifyMemory(activity, captured.recordId, captured, 'pass', [ref]).record;
+  store.activateMemory(activity, verified.recordId, verified);
+  store.drainSearchProjection(activity);
+  db.exec("UPDATE search_documents SET content='other'");
+  store.rebuildSourceProjection(activity);
+  const search = () => store.searchMemories(activity, { query: 'Atlas' });
+  assert.equal(search().status, 'dirty');
+  db.exec('CREATE TRIGGER skip_document BEFORE INSERT ON search_documents BEGIN SELECT RAISE(IGNORE); END');
+  assert.throws(() => store.rebuildSearchProjection(activity), /search-projection-rebuild-incomplete/);
+  assert.equal(db.prepare('SELECT content FROM search_documents').get()?.content, 'other');
+  db.exec('DROP TRIGGER skip_document; DROP TABLE search_fts');
+  store.rebuildSearchProjection(activity);
+  assert.deepEqual(search().results.map(hit => hit.unitId), [captured.recordId]);
+  db.exec('DROP TABLE search_fts');
+  store.rebuildSourceProjection(activity);
+  assert.deepEqual(search().results.map(hit => hit.unitId), [captured.recordId]);
+});
+
+test('source failures roll back the affected document before settling the job and rebuilding', t => {
+  const sandbox = createSandbox(), probe = openProbe(sandbox);
+  const { activity, archive, store } = probe;
+  const db = new DatabaseSync(resourcesOf(sandbox).store.path);
+  t.after(() => { db.close(); probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); });
+  const ids = ['Atlas one', 'Atlas two'].map(text => store.publishSourceUnit(activity, approvedSourceUnit(probe, {
+    ref: archive.append(randomUUID(), text), projectId: sandbox.fixture.projectId, kind: 'source', offset: 0, length: text.length,
+  })).unitId);
+  const prepare = DatabaseSync.prototype.prepare;
+  try {
+    DatabaseSync.prototype.prepare = function (sql) {
+      if (sql.includes('INSERT INTO search_fts(rowid')) {
+        DatabaseSync.prototype.prepare = prepare;
+        throw new Error('posting-interrupted');
+      }
+      return prepare.call(this, sql);
+    };
+    assert.equal(store.drainSourceProjection(activity), 2);
+  } finally { DatabaseSync.prototype.prepare = prepare; }
+  assert.deepEqual(db.prepare('SELECT status FROM source_projection_jobs ORDER BY rowid').all().map(j => j.status), ['failed','done']);
+  assert.deepEqual(db.prepare('SELECT unit_id FROM search_documents').all().map(d => d.unit_id), [ids[1]]);
+  assert.equal(store.searchMemories(activity, { query: 'Atlas' }).status, 'ready');
+  assert.equal(store.rebuildSourceProjection(activity), 2);
+  assert.equal(store.searchSources(activity, { query: 'Atlas' }).results.length, 2);
+});
+
+test('rebuilding cannot clear a failed source job whose generation is not canonical', t => {
+  const sandbox = createSandbox(), probe = openProbe(sandbox);
+  const { activity, archive, store } = probe;
+  const db = new DatabaseSync(resourcesOf(sandbox).store.path);
+  t.after(() => { db.close(); probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); });
+  store.publishSourceUnit(activity, approvedSourceUnit(probe, {
+    ref: archive.append(randomUUID(), 'Atlas'), projectId: sandbox.fixture.projectId, kind: 'source', offset: 0, length: 5,
+  }));
+  db.function('euler_store_writer', () => 1);
+  db.exec('DROP TRIGGER source_projection_job_guard; UPDATE source_projection_jobs SET generation=generation+1');
+  assert.equal(store.drainSourceProjection(activity), 1);
+  assert.throws(() => store.rebuildSourceProjection(activity), /source-projection-rebuild-incomplete/);
+  assert.equal(store.searchSources(activity, { query: 'Atlas' }).coverage.reason, 'index-failed');
+});
+
 test('batch errors release the shared lease; ordinary draining does not rescan the full shared FTS', t => {
   const sandbox = createSandbox(), probe = openProbe(sandbox);
   const { activity, archive, store } = probe;
@@ -152,6 +220,8 @@ test(`${lane} search takes over an expired lease after a crash at ${point}`, t =
   assert.equal(search().status, 'dirty');
   assert.deepEqual(search().results, []);
   assert.throws(drain, /projection-lease-busy/);
+  assert.throws(() => store.rebuildSearchProjection(activity), /projection-lease-busy/);
+  assert.throws(() => store.rebuildSourceProjection(activity), /projection-lease-busy/);
   t.mock.timers.setTime(until);
   assert.equal(drain(), lane === 'memory' ? 3 : 1);
   assert.equal(drain(), 0);

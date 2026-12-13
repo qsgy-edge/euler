@@ -25,7 +25,7 @@ export function runHandoffDemo(sandbox: Sandbox, scenario: string): void {
     const unit = probe.store.publishSourceUnit(probe.activity, { ...publication, approval });
     try { probe.store.drainSourceProjection(probe.activity); }
     catch (error) {
-      if (!(error instanceof Error) || error.message !== 'projection-lease-busy') throw error;
+      if (!(error instanceof Error) || !['projection-lease-busy', 'projection-lease-stale'].includes(error.message)) throw error;
       console.log(JSON.stringify({ event: 'search-projection-lag', level: 'warning', reason: error.message }));
     }
     const selection = [{ unitId: unit.unitId, hash: unit.contentHash }];

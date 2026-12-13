@@ -942,6 +942,8 @@ if (process.argv[2] === 'capture-queued') {
         for (const ack of [affected.output, affectedVersion.declaration, affectedVersion.output]) assert.equal(probe.archive.lookup(ack.eventId), null);
         for (const ack of [independentVersion.declaration, independentVersion.output]) assert.deepEqual(probe.archive.lookup(ack.eventId), ack);
         assert.deepEqual(probe.store.readEvolutionProposal(probe.activity, original.proposalId), original);
+        const page = probe.store.searchSources(probe.activity, { query: 'quartz' });
+        assert.deepEqual(page.results.map(hit => hit.unitId), [original.proposalId]);
         assert.equal(JSON.parse(probe.archive.read(independent.output).text).modelResult, independent.modelResult);
         assert.deepEqual(probe.store.requestStatus(probe.activity, independent.runId), independent.ledger);
       } finally { probe.close(); }

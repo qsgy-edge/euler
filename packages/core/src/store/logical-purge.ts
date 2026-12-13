@@ -1763,6 +1763,12 @@ function safeOwnerReceipt(row: Row): boolean {
 /** Only called inside the Store's exclusive, approved privacy transaction. No filesystem writes. */
 export function applyLogicalPurge(db: DatabaseSync, plan: PurgePlan): void {
   db.exec('PRAGMA defer_foreign_keys=ON');
+  // A controlled delete and FTS rebuild must not invalidate surviving publications
+  // or clear damage that was already present before the purge.
+  const cleanProjects = new Set((plan.selected.get('search_documents') ?? [])
+    .filter(row => row.owner_kind !== 'memory').map(row => String(row.project_id)));
+  for (const id of cleanProjects)
+    if (db.prepare('SELECT 1 FROM source_projection_health WHERE project_id=? AND dirty=1').get(id)) cleanProjects.delete(id);
   for (const row of plan.selected.get('intent_events') ?? [])
     db.prepare("UPDATE intent_tasks SET content_state='purged' WHERE task_id=? AND content_state='intact'").run(row.intent_id!);
   for (const row of plan.detachBatches) {
@@ -1827,6 +1833,7 @@ export function applyLogicalPurge(db: DatabaseSync, plan: PurgePlan): void {
     check(applied, 'purge-database-postcondition-failed');
   }
   db.exec("INSERT INTO search_fts(search_fts) VALUES ('rebuild')");
+  for (const id of cleanProjects) db.prepare('UPDATE source_projection_health SET dirty=0 WHERE project_id=?').run(id);
   for (const run of plan.selected.get('request_runs') ?? []) {
     check(db.prepare("SELECT 1 FROM request_runs WHERE run_id=? AND redacted=1 AND state='sealed' AND budget='{}' AND authorization_id='' AND intent_hash IS NULL AND intent_event_id IS NULL AND related_run_id IS NULL").get(run.run_id!), 'purge-database-postcondition-failed');
     check(!db.prepare('SELECT 1 FROM request_events WHERE run_id=? AND (payload IS NOT NULL OR hash IS NOT NULL)').get(run.run_id!), 'purge-database-postcondition-failed');
