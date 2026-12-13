@@ -9,6 +9,7 @@ import { DEFAULT_BUDGET } from '@euler/core';
 import { createSandbox, createSandboxSession, bindingOf } from '../src/sandbox.ts';
 import { openProbe } from '../src/probe.ts';
 import { runBackupCli } from './support/backup-cli.ts';
+import { removeUnclaimedJob } from './support/backup-operations.ts';
 
 function cli(root: string, command: string, ...args: string[]) {
   const result = runBackupCli(root, command, args);
@@ -55,11 +56,7 @@ for (const consumer of ['memory','historian']) test(`recovery blocks a snapshot-
         AND NOT EXISTS (SELECT 1 FROM execution_streams s WHERE s.owner_kind='job' AND s.owner_id=j.job_id) LIMIT 1`).get(consumer)!.job_id);
     } finally { before.close(); }
     const saved = cli(sandbox.root, 'backup').find(event => event.event === 'backup-result').snapshot;
-    const damaged = new DatabaseSync(join(sandbox.root, 'probe.sqlite'));
-    try {
-      damaged.exec('DROP TRIGGER immutable_capture_jobs_delete');
-      assert.equal(damaged.prepare('DELETE FROM capture_jobs WHERE job_id=?').run(jobId).changes, 1);
-    } finally { damaged.close(); }
+    removeUnclaimedJob(sandbox.root, jobId);
     cli(sandbox.root, 'restore-snapshot', '--snapshot', saved.id);
     const binding = { ...bindingOf(sandbox), sessionId: randomUUID(), branchId: randomUUID() };
     createSandboxSession(sandbox, binding);

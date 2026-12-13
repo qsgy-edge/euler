@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -32,6 +33,16 @@ export function seedBackupOperations(probe: ReturnType<typeof openProbe>, projec
   });
   store.registerCorrectionDelivery(activity, pending.token);
   return { inspect, committed, pending, result, summary, delivery: store.correctionDelivery(activity, committed.token) };
+}
+
+export function removeUnclaimedJob(root: string, jobId: string): void {
+  const db = new DatabaseSync(join(root, 'probe.sqlite'));
+  try {
+    db.exec('BEGIN; DROP TRIGGER immutable_capture_job_sources_delete; DROP TRIGGER immutable_capture_jobs_delete');
+    assert.ok(db.prepare('DELETE FROM capture_job_sources WHERE job_id=?').run(jobId).changes > 0);
+    assert.equal(db.prepare('DELETE FROM capture_jobs WHERE job_id=?').run(jobId).changes, 1);
+    db.exec('COMMIT');
+  } finally { db.close(); }
 }
 
 export function corruptBackupOperation(root: string, token: string, fault: string): void {

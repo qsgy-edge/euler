@@ -7,7 +7,7 @@ import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createSandbox } from '../apps/cli/src/sandbox.ts';
 import type { Binding } from '@euler/core';
-import type { seedBackupOperations } from '../apps/cli/test/support/backup-operations.ts';
+import { removeUnclaimedJob, type seedBackupOperations } from '../apps/cli/test/support/backup-operations.ts';
 import { verifyMigration } from '../apps/cli/test/support/backup-migration.ts';
 
 const hash = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
@@ -240,11 +240,7 @@ for (const scenario of fixture.cases) {
       assert.equal(hash(readFileSync(snapshotPath)), saved.database.hash);
     }
     if (unclaimedJob) {
-      const damaged = new DatabaseSync(join(sandbox.root,'probe.sqlite'));
-      try {
-        damaged.exec('DROP TRIGGER immutable_capture_jobs_delete');
-        assert.equal(damaged.prepare('DELETE FROM capture_jobs WHERE job_id=?').run(unclaimedJob.jobId).changes,1);
-      } finally { damaged.close(); }
+      removeUnclaimedJob(sandbox.root,unclaimedJob.jobId);
       cpSync(sandbox.root,join(path,'damaged-sandbox'),{recursive:true});
     }
     if (memoryOperations) {

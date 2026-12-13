@@ -26,11 +26,11 @@ import type { RecoverySourceReads, SnapshotRecoveryPlan, SnapshotRecoveryPrepara
 import type { ControlledFile, FileReceipt } from '../context/file-contract.ts';
 import { API_VERSION, check, localProjects, localScope, requireProject, sameBinding, sha256, sourceEventId, uuid, validateBudget } from '../contracts.ts';
 import type { Binding, ProbeBudget, SourceAck, SourceExcerpt } from '../contracts.ts';
-import { REQUEST_POLICY_HASH, REQUEST_ENCODING, REQUEST_HASH_ALGORITHM, assemblyIdentityHash, chargedRequestTokens, deriveAssemblyState, freezeRequestPayload } from './request-ledger.ts';
+import { REQUEST_POLICY_HASH, REQUEST_ENCODING, REQUEST_HASH_ALGORITHM, assemblyIdentityHash, captureToolEventId, chargedRequestTokens, deriveAssemblyState, freezeRequestPayload } from './request-ledger.ts';
 import { MEMORY_QUERY_TOKENIZER, MEMORY_INDEX_TOKENIZER, MEMORY_RANKING_VERSION, SINGLE_HAN_QUERY_TOKENIZER, SINGLE_HAN_RANKING_VERSION,
   assertMemoryRetrievalReceipt, measureRetrievalResult, memoryDelivery, rankMemoryCandidates, retrievalResultHash } from './memory-retrieval.ts';
 import type { MemoryRank, MemorySearchTrace } from './memory-retrieval.ts';
-import type { RequestAssembly, RequestAssemblyInput, RequestAssemblyState, AssemblyMemoryUse, RequestAttempt, RequestEvent, RequestEventKind, RequestRun, RequestStatus, RequestReconciliation } from './request-ledger.ts';
+import type { CaptureStep, RequestAssembly, RequestAssemblyInput, RequestAssemblyState, AssemblyMemoryUse, RequestAttempt, RequestEvent, RequestEventKind, RequestRun, RequestStatus, RequestReconciliation } from './request-ledger.ts';
 
 // Older ProbeSession and AgentRun attempts shared the API version as their transport tag.
 function legacyCountingAttempt(attempt: RequestAttempt, ledger: RequestStatus): boolean {
@@ -42,11 +42,16 @@ function legacyCountingAttempt(attempt: RequestAttempt, ledger: RequestStatus): 
 
 function requestFacts(kind: RequestEventKind, payload: Record<string, unknown>) {
   const agent = kind === 'agent/event@v1' ? payload.event as AgentEvent : null;
-  const source = kind === 'capture/step@v1' ? payload.source as SourceAck
+  const step = kind === 'capture/step@v1' ? payload as Record<string, unknown> & CaptureStep : null;
+  const source = step ? step.source
     : agent?.kind === 'tool-result' ? agent.result.source : agent?.kind === 'response' ? agent.source : null;
   return {
+    step_phase: step?.phase ?? null, step_kind: step?.kind ?? null, step_outcome: step?.outcome ?? null,
+    step_claim_head_id: step?.claimHeadEventId ?? null, step_call_id: step?.callId ?? null,
+    step_fallback_ordinal: step?.fallbackOrdinal ?? null,
     agent_kind: agent?.kind ?? null,
     agent_terminal: agent?.kind === 'terminal' ? agent.terminal : null,
+    response_stop: agent?.kind === 'response' ? agent.stop : null,
     agent_route: agent?.kind === 'opened' ? agent.route.route : null,
     file_observed: agent?.kind === 'tool-result' ? Number(typeof agent.result.file?.text === 'string') : null,
     tool_outcome: agent?.kind === 'tool-result' ? agent.result.outcome : null,
@@ -65,6 +70,17 @@ function checkRequestFacts(row: Record<string, unknown>, payload: Record<string,
     : ['run-authorized','run-revoked','run-sealed','run-recovery-gap'].includes(kind) ? `${kind}@1` : kind;
   check(payload.schema === expectedSchema && (kind === 'agent/event@v1') === (payload.event !== undefined), 'ledger-evidence-gap');
   const facts = requestFacts(kind as RequestEventKind, payload);
+  if (kind === 'capture/step@v1') {
+    check(row.attempt_id === payload.attemptId && row.step_call_id === payload.callId
+      && row.step_claim_head_id === payload.claimHeadEventId, 'ledger-evidence-gap');
+    const outputId = row.step_kind === 'tool' ? captureToolEventId(String(row.attempt_id), String(row.step_call_id)) : row.attempt_id;
+    check(row.source_event_id === outputId, 'ledger-evidence-gap');
+  }
+  if (facts.agent_kind === 'response') {
+    const response = payload.event as Extract<AgentEvent, { kind: 'response' }>;
+    check(row.attempt_id === response.attemptId && Array.isArray(response.calls)
+      && (response.calls.length > 0) === (facts.response_stop === 'tools'), 'ledger-evidence-gap');
+  }
   check(Object.entries(facts).every(([key, value]) => row[key] === value), 'ledger-evidence-gap');
 }
 
@@ -187,7 +203,7 @@ function memoryEventFacts(kind: string, data: Record<string, unknown>) {
   const sameClaim = comparison ? sameClaimCandidate(input, data.result) : null;
   const replacement = comparison ? replacementPeer(input, data.result) : null;
   return {
-    verification_run_id: kind === 'verify' || comparison ? (data.runId as string | undefined) ?? null : null,
+    verification_run_id: kind === 'verify' || kind === 'auto-revise' || comparison ? (data.runId as string | undefined) ?? null : null,
     comparison_origin_id: comparison?.originHeadId ?? null,
     comparison_relation: input?.relation ?? null,
     same_claim_candidate_id: sameClaim?.recordId ?? null,
@@ -375,6 +391,16 @@ const memoryProjectionSql = {
       OR d.revision_id!=h.revision_id OR d.lifecycle!=h.lifecycle OR d.verification!=h.verification`,
 };
 const searchFTS = "fts5(content, content='search_documents', content_rowid='rowid')";
+const budgetColumns = `
+  context_limit INTEGER CHECK(context_limit>0 AND context_limit<=1000000),
+  output_reserve INTEGER CHECK(output_reserve>0 AND output_reserve<=1000000),
+  safety_margin INTEGER CHECK(safety_margin>0 AND safety_margin<=1000000),
+  max_model_attempts INTEGER CHECK(max_model_attempts>0 AND max_model_attempts<=1000000),
+  max_tool_calls INTEGER CHECK(max_tool_calls>0 AND max_tool_calls<=1000000),
+  max_total_tokens INTEGER CHECK(max_total_tokens>0 AND max_total_tokens<=1000000),
+  wall_clock_ms INTEGER CHECK(wall_clock_ms>0 AND wall_clock_ms<=1000000),
+  tool_timeout_ms INTEGER CHECK(tool_timeout_ms>0 AND tool_timeout_ms<=1000000)`;
+
 const DDL = `
 CREATE TABLE schema_meta (
   singleton INTEGER PRIMARY KEY CHECK(singleton=1), store_id TEXT NOT NULL REFERENCES owner_fences(store_id),
@@ -391,7 +417,7 @@ CREATE TABLE owner_fences (
   coordinator_incarnation TEXT, coordinator_started_at TEXT,
   coordinator_stream TEXT REFERENCES execution_streams(stream_id), coordinator_activity TEXT REFERENCES owner_activities(id),
   CHECK((state='open' AND coordinator IS NULL AND coordinator_pid IS NULL AND coordinator_incarnation IS NULL AND coordinator_started_at IS NULL AND coordinator_activity IS NULL)
-    OR (state!='open' AND coordinator IS NOT NULL AND coordinator_pid>0 AND coordinator_incarnation IS NOT NULL
+    OR (state!='open' AND coordinator IS NOT NULL AND coordinator_pid IS NOT NULL AND coordinator_pid>0 AND coordinator_incarnation IS NOT NULL
       AND coordinator_started_at IS NOT NULL AND coordinator_stream IS NOT NULL AND coordinator_activity IS NOT NULL)),
   UNIQUE(store_id, root_path, root_dev, root_ino)
 ) STRICT;
@@ -534,14 +560,7 @@ CREATE TABLE request_runs (
   run_id TEXT PRIMARY KEY, stream_id TEXT NOT NULL REFERENCES execution_streams(stream_id), owner_kind TEXT NOT NULL,
   owner_id TEXT NOT NULL, authorization_id TEXT NOT NULL, activity_id TEXT NOT NULL REFERENCES owner_activities(id),
   epoch INTEGER NOT NULL, budget TEXT NOT NULL, budget_hash TEXT,
-  context_limit INTEGER CHECK(context_limit>0 AND context_limit<=1000000),
-  output_reserve INTEGER CHECK(output_reserve>0 AND output_reserve<=1000000),
-  safety_margin INTEGER CHECK(safety_margin>0 AND safety_margin<=1000000),
-  max_model_attempts INTEGER CHECK(max_model_attempts>0 AND max_model_attempts<=1000000),
-  max_tool_calls INTEGER CHECK(max_tool_calls>0 AND max_tool_calls<=1000000),
-  max_total_tokens INTEGER CHECK(max_total_tokens>0 AND max_total_tokens<=1000000),
-  wall_clock_ms INTEGER CHECK(wall_clock_ms>0 AND wall_clock_ms<=1000000),
-  tool_timeout_ms INTEGER CHECK(tool_timeout_ms>0 AND tool_timeout_ms<=1000000),
+  ${budgetColumns},
   intent_event_id TEXT, intent_hash TEXT, related_run_id TEXT,
   authorized_at TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('authorized','revoked','sealed')),
   redacted INTEGER NOT NULL DEFAULT 0 CHECK(redacted IN (0,1)),
@@ -555,16 +574,32 @@ CREATE TABLE request_events (
   event_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES request_runs(run_id),
   seq INTEGER NOT NULL CHECK(seq>0),
   kind TEXT NOT NULL CHECK(kind IN ('capture/step@v1','agent/event@v1','run-authorized','run-revoked','run-sealed','run-recovery-gap','model/request-attempt-reconciled@v1','context/assembly@v1','model/request-attempt-started@v1','model/request-attempt-finished@v1')),
-  attempt_id TEXT REFERENCES request_attempts(attempt_id), activity_id TEXT NOT NULL REFERENCES owner_activities(id),
+  attempt_id TEXT, activity_id TEXT NOT NULL REFERENCES owner_activities(id),
   created_at TEXT NOT NULL, payload TEXT, hash TEXT,
   agent_kind TEXT CHECK(agent_kind IN ('opened','source-access','window-opened','cache-epoch-opened','cache-epoch-invalidated',
     'input','admitted','bound','response','project-rule','file-prepared','file-approved','file-reconciled','tool-started','tool-result','terminal')),
   agent_terminal TEXT CHECK(agent_terminal IN ('${runTerminals.join("','")}')), agent_route TEXT,
+  step_phase TEXT CHECK(step_phase IN ('proposer','verifier','historian')),
+  step_kind TEXT CHECK(step_kind IN ('response','tool')),
+  step_outcome TEXT CHECK(step_outcome IN ('response','protocol','temporary-unavailable')),
+  step_claim_head_id TEXT REFERENCES memory_events(event_id), step_call_id TEXT,
+  step_fallback_ordinal INTEGER CHECK(step_fallback_ordinal BETWEEN 0 AND 2),
+  response_stop TEXT CHECK(response_stop IN ('end','tools','length','error')),
   file_observed INTEGER CHECK(file_observed IN (0,1)),
   tool_outcome TEXT CHECK(tool_outcome IN ('success','failure','cancelled','timeout','unavailable','unknown')),
   source_owner TEXT, source_event_id TEXT, discovery_grant_id TEXT, cache_epoch TEXT,
   guidance_only INTEGER CHECK(guidance_only IN (0,1)), reconciliation TEXT CHECK(reconciliation IN ('received','not-received')),
   UNIQUE(run_id,seq), CHECK((payload IS NULL)=(hash IS NULL)),
+  FOREIGN KEY(run_id,attempt_id) REFERENCES request_attempts(run_id,attempt_id),
+  CHECK((attempt_id IS NOT NULL)=(agent_kind IS 'response' OR (kind='capture/step@v1' AND payload IS NOT NULL)
+    OR kind IN ('model/request-attempt-started@v1','model/request-attempt-finished@v1','model/request-attempt-reconciled@v1'))),
+  CHECK((step_phase IS NOT NULL)=(kind='capture/step@v1' AND payload IS NOT NULL)),
+  CHECK((step_kind IS NULL)=(step_phase IS NULL) AND (step_outcome IS NULL)=(step_phase IS NULL)
+    AND (step_fallback_ordinal IS NULL)=(step_phase IS NULL)),
+  CHECK((step_claim_head_id IS NOT NULL)=(step_phase IS 'verifier')),
+  CHECK((step_call_id IS NOT NULL)=(step_kind IS 'tool')),
+  CHECK(step_kind IS NOT 'tool' OR (step_phase IS 'verifier' AND step_outcome IS 'response')),
+  CHECK((response_stop IS NOT NULL)=(agent_kind IS 'response')),
   CHECK((agent_kind IS NOT NULL)=(kind='agent/event@v1' AND payload IS NOT NULL)),
   CHECK((agent_terminal IS NOT NULL)=(agent_kind IS 'terminal')),
   CHECK((agent_route IS NOT NULL)=(agent_kind IS 'opened')),
@@ -609,7 +644,7 @@ CREATE TABLE request_attempts (
   payload_hash TEXT, byte_length INTEGER NOT NULL CHECK(byte_length>0), encoding TEXT,
   hash_algorithm TEXT, adapter_version TEXT, started_at TEXT NOT NULL, finished_at TEXT,
   outcome TEXT NOT NULL CHECK(outcome IN ('unknown-sent','received','cancelled-before-send')),
-  UNIQUE(assembly_id,ordinal)
+  UNIQUE(assembly_id,ordinal), UNIQUE(run_id,attempt_id)
 ) STRICT;
 CREATE TABLE projects (project_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL) STRICT;
 ${fileProvenanceDDL}
@@ -708,7 +743,7 @@ CREATE TABLE capture_jobs (
   expected_head_id TEXT REFERENCES memory_events(event_id),
   CHECK((consumer='historian')=(end_response IS NOT NULL)), CHECK((consumer='historian')=(lane IS 'historian')),
   CHECK(end_response IS NULL OR boundary_run_id IS NOT NULL),
-  CHECK(record_id IS NULL OR target_record_id=record_id),
+  CHECK(record_id IS NULL OR target_record_id IS record_id),
   CHECK((expected_head_id IS NOT NULL)=(lane IS 'reverification')),
   CHECK(expected_head_id IS NULL OR target_record_id IS NOT NULL),
   UNIQUE(source_owner,source_event_id,consumer), CHECK((status='pending')=(record_id IS NULL)),
@@ -719,6 +754,12 @@ CREATE TABLE capture_jobs (
 ) STRICT;
 CREATE INDEX capture_jobs_consumer ON capture_jobs(source_owner,consumer,boundary_run_id);
 CREATE INDEX capture_jobs_task ON capture_jobs(source_owner,consumer,task_id);
+CREATE TABLE capture_job_sources (
+  job_id TEXT NOT NULL REFERENCES capture_jobs(job_id), ordinal INTEGER NOT NULL CHECK(ordinal>=0),
+  source_owner TEXT NOT NULL REFERENCES sessions(session_id), source_event_id TEXT NOT NULL,
+  ref_json TEXT NOT NULL, digest TEXT NOT NULL,
+  PRIMARY KEY(job_id,ordinal), UNIQUE(job_id,source_owner,source_event_id)
+) STRICT;
 CREATE TABLE compartments (
   job_id TEXT PRIMARY KEY REFERENCES capture_jobs(job_id), source_json TEXT NOT NULL,
   attempt_id TEXT NOT NULL REFERENCES request_attempts(attempt_id), hash TEXT NOT NULL
@@ -741,14 +782,20 @@ CREATE TABLE capture_work (
   reason TEXT, record_id TEXT REFERENCES memory_records(record_id), expected_head_id TEXT REFERENCES memory_events(event_id),
   lease_token TEXT, lease_activity TEXT REFERENCES owner_activities(id), lease_until INTEGER NOT NULL,
   generation INTEGER NOT NULL CHECK(generation>0), budget TEXT, budget_hash TEXT,
-  max_tool_calls INTEGER CHECK(max_tool_calls>0), max_total_tokens INTEGER CHECK(max_total_tokens>0),
+  ${budgetColumns},
   deadline INTEGER NOT NULL,
   source_calls INTEGER NOT NULL DEFAULT 0 CHECK(source_calls>=0), source_bytes INTEGER NOT NULL DEFAULT 0 CHECK(source_bytes>=0),
   run_id TEXT UNIQUE REFERENCES request_runs(run_id), config_hash TEXT,
   comparison_event_id TEXT REFERENCES memory_events(event_id),
+  CHECK(stage!='comparing' OR (record_id IS NOT NULL AND expected_head_id IS NOT NULL AND comparison_event_id IS NOT NULL)),
+  CHECK(comparison_event_id IS NULL OR record_id IS NOT NULL),
   CHECK((lease_token IS NULL)=(lease_activity IS NULL)),
-  CHECK((budget IS NULL)=(budget_hash IS NULL) AND (budget_hash IS NULL)=(max_tool_calls IS NULL)
-    AND (max_tool_calls IS NULL)=(max_total_tokens IS NULL))
+  CHECK((budget IS NULL AND run_id IS NULL AND lease_token IS NULL AND deadline=0
+    AND budget_hash IS NULL AND context_limit IS NULL AND output_reserve IS NULL AND safety_margin IS NULL
+    AND max_model_attempts IS NULL AND max_tool_calls IS NULL AND max_total_tokens IS NULL AND wall_clock_ms IS NULL AND tool_timeout_ms IS NULL)
+    OR (budget IS NOT NULL AND budget_hash IS NOT NULL AND context_limit IS NOT NULL AND output_reserve IS NOT NULL AND safety_margin IS NOT NULL
+      AND max_model_attempts IS NOT NULL AND max_tool_calls IS NOT NULL AND max_total_tokens IS NOT NULL
+      AND wall_clock_ms IS NOT NULL AND tool_timeout_ms IS NOT NULL AND output_reserve+safety_margin<context_limit))
 ) STRICT;
 CREATE TABLE capture_work_sources (
   job_id TEXT NOT NULL REFERENCES capture_work(job_id), ordinal INTEGER NOT NULL CHECK(ordinal>=0),
@@ -761,7 +808,8 @@ CREATE TABLE capture_work_sources (
   PRIMARY KEY(job_id,ordinal),
   UNIQUE(job_id,source_owner,source_event_id,start_offset,end_offset),
   CHECK((expanded=0 AND expanded_offset IS NULL AND expanded_limit IS NULL AND expanded_hash IS NULL)
-    OR (expanded=1 AND expanded_offset>=start_offset AND expanded_offset<end_offset
+    OR (expanded=1 AND expanded_offset IS NOT NULL AND expanded_limit IS NOT NULL
+      AND expanded_offset>=start_offset AND expanded_offset<end_offset
       AND expanded_limit>0 AND expanded_limit<=4096 AND expanded_hash IS NOT NULL))
 ) STRICT;
 CREATE TABLE provenance_refs (
@@ -823,8 +871,8 @@ CREATE TABLE memory_events (
   CHECK((comparison_job_id IS NOT NULL)=(kind='comparison')),
   CHECK((comparison_peer_index IS NOT NULL)=(kind='comparison')),
   CHECK((comparison_next_relation IS NOT NULL)=(kind='comparison')),
-  CHECK(verification_run_id IS NULL OR kind IN ('verify','comparison')),
-  CHECK(kind!='verify' OR verification_run_id IS NOT NULL),
+  CHECK(verification_run_id IS NULL OR kind IN ('verify','auto-revise','comparison')),
+  CHECK(kind NOT IN ('verify','auto-revise') OR verification_run_id IS NOT NULL),
   CHECK((comparison_relation IS NOT NULL)=(kind='comparison' AND verification_run_id IS NOT NULL)),
   CHECK((comparison_peer_id IS NOT NULL)=(kind='comparison' AND verification_run_id IS NOT NULL)),
   CHECK((comparison_peer_revision_id IS NOT NULL)=(comparison_peer_id IS NOT NULL)),
@@ -1106,10 +1154,10 @@ CREATE INDEX memory_corroboration ON provenance_refs(owner_id,source_event_id) W
 CREATE INDEX rule_file_lookup ON project_rule_publications(project_id,dev,ino);
 CREATE INDEX memory_heads_eligibility ON memory_heads(lifecycle, verification, scope_kind, scope_id, scope_resolved);
 PRAGMA user_version=${probeSchemaVersion};
-` + ['project_rule_publications','capture_scope_sources','capture_scope_resolutions','session_project_bindings','workspaces','workspace_projects','memory_discovery_projects','memory_discovery_targets','presentation_targets','activation_batches','schema_meta','sessions','execution_streams','execution_events','memory_applicability','comparison_peers','request_events','request_source_grants','request_assembly_memories','projects','project_resources','memory_scopes','conflict_sets','conflict_members','verification_evidence','verification_source_units','proposal_evidence','proposal_source_units','projection_jobs','feedback_events','source_query_receipts','store_recovery_events','store_recovered_owners'].map(table => `
+` + ['project_rule_publications','capture_scope_sources','capture_job_sources','capture_scope_resolutions','session_project_bindings','workspaces','workspace_projects','memory_discovery_projects','memory_discovery_targets','presentation_targets','activation_batches','schema_meta','sessions','execution_streams','execution_events','memory_applicability','comparison_peers','request_events','request_source_grants','request_assembly_memories','projects','project_resources','memory_scopes','conflict_sets','conflict_members','verification_evidence','verification_source_units','proposal_evidence','proposal_source_units','projection_jobs','feedback_events','source_query_receipts','store_recovery_events','store_recovered_owners'].map(table => `
 CREATE TRIGGER immutable_${table}_update BEFORE UPDATE ON ${table} ${['request_events','execution_events','execution_streams','store_recovery_events'].includes(table) ? 'WHEN euler_purge_writer()!=1 ' : ''}BEGIN SELECT RAISE(ABORT,'append-only'); END;
 CREATE TRIGGER immutable_${table}_delete BEFORE DELETE ON ${table} WHEN euler_purge_writer()!=1 BEGIN SELECT RAISE(ABORT,'append-only'); END;
-`).join('') + ['owner_policies','project_rule_publications','capture_scope_sources','intent_tasks','capture_scope_resolutions','session_project_bindings','memory_heads','intent_heads','owner_fences','host_operation_delivery','workspaces','workspace_projects','host_presentations','pending_operations','presentation_targets','activation_batches','schema_meta','sessions','intent_events','owner_activities','maintenance_residuals','execution_streams','execution_events','request_runs','request_events','request_source_grants','request_assemblies','request_assembly_memories','request_attempts','memory_records','memory_revisions','memory_events','comparison_peers','memory_applicability','capture_jobs','provenance_refs',
+`).join('') + ['owner_policies','project_rule_publications','capture_scope_sources','intent_tasks','capture_scope_resolutions','session_project_bindings','memory_heads','intent_heads','owner_fences','host_operation_delivery','workspaces','workspace_projects','host_presentations','pending_operations','presentation_targets','activation_batches','schema_meta','sessions','intent_events','owner_activities','maintenance_residuals','execution_streams','execution_events','request_runs','request_events','request_source_grants','request_assemblies','request_assembly_memories','request_attempts','memory_records','memory_revisions','memory_events','comparison_peers','memory_applicability','capture_jobs','capture_job_sources','provenance_refs',
   'verification_runs','verification_evidence','verification_source_units','proposal_evidence','proposal_source_units','projection_jobs','feedback_events','search_projection_jobs','source_projection_jobs','conflict_sets','conflict_members','evolution_proposals','memory_discovery_grants','memory_discovery_targets','source_appends','source_units','source_query_receipts','host_info_batches','capture_work','capture_work_sources','compartments','store_snapshots','store_restores','store_recovery_events','store_recovered_owners'].map(table => `
 CREATE TRIGGER owned_${table}_insert BEFORE INSERT ON ${table}
 WHEN euler_store_writer()!=1 BEGIN SELECT RAISE(ABORT,'store-owned-identity'); END;
@@ -2158,10 +2206,12 @@ export class ProbeStore {
     const facts = requestFacts(kind, parsed);
     this.#db.prepare(`INSERT INTO request_events (event_id,run_id,seq,kind,attempt_id,activity_id,created_at,payload,hash,
       agent_kind,agent_terminal,agent_route,file_observed,tool_outcome,source_owner,source_event_id,discovery_grant_id,
-      cache_epoch,guidance_only,reconciliation) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      cache_epoch,guidance_only,reconciliation,response_stop,step_phase,step_kind,step_outcome,step_claim_head_id,step_call_id,
+      step_fallback_ordinal) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
       .run(eventId, runId, seq, kind, attemptId, activityId, createdAt, payload, hash, facts.agent_kind,
         facts.agent_terminal, facts.agent_route, facts.file_observed, facts.tool_outcome, facts.source_owner,
-        facts.source_event_id, facts.discovery_grant_id, facts.cache_epoch, facts.guidance_only, facts.reconciliation);
+        facts.source_event_id, facts.discovery_grant_id, facts.cache_epoch, facts.guidance_only, facts.reconciliation, facts.response_stop ?? null,
+        facts.step_phase, facts.step_kind, facts.step_outcome, facts.step_claim_head_id, facts.step_call_id, facts.step_fallback_ordinal);
     if (facts.agent_kind === 'source-access') {
       const event = parsed.event as Extract<AgentEvent, { kind: 'source-access' }>;
       for (const [ordinal, grant] of (event.sourceGrantIds ?? []).entries())
@@ -3000,6 +3050,7 @@ export class ProbeStore {
     const owner = this.#db.prepare('SELECT stream_id,epoch FROM owner_activities WHERE id=?').get(run.activityId);
     check(stream.ownerKind === run.ownerKind && stream.ownerId === run.ownerId && stream.authorization.id === run.authorizationId
       && owner?.stream_id === run.streamId && owner.epoch === run.epoch && events[0]!.activity_id === run.activityId, 'ledger-evidence-gap');
+    const steps = new Map<string, CaptureStep>();
     for (const [index, row] of events.entries()) {
       check(row.seq === index + 1 && sha256(String(row.payload)) === row.hash, 'ledger-evidence-gap');
       const payload = JSON.parse(String(row.payload)) as Record<string, unknown>;
@@ -3015,7 +3066,22 @@ export class ProbeStore {
         check(attempt && evidence.runId === runId && evidence.attemptId === row.attempt_id
           && evidence.payloadHash === attempt.payload_hash && evidence.byteLength === attempt.byte_length, 'ledger-evidence-gap');
       }
-      if (row.kind === 'context/assembly@v1') {
+      if (row.kind === 'capture/step@v1' || row.agent_kind === 'response') {
+        const attempt = attempts.find(item => item.attempt_id === row.attempt_id);
+        check(attempt?.outcome === 'received', 'ledger-evidence-gap');
+        if (row.kind === 'capture/step@v1') {
+          const assembly = assemblies.find(item => item.assembly_id === attempt.assembly_id);
+          check(run.ownerKind === 'job' && payload.jobId === run.ownerId && payload.inputHash === attempt.payload_hash
+            && assembly && assembly.route === payload.route && assembly.claim_head_event_id === row.step_claim_head_id,
+            'ledger-evidence-gap');
+          steps.set(String(row.event_id), {
+            phase: row.step_phase as CaptureStep['phase'], kind: row.step_kind as CaptureStep['kind'],
+            outcome: row.step_outcome as CaptureStep['outcome'], claimHeadEventId: row.step_claim_head_id as string | null,
+            attemptId: String(row.attempt_id), callId: row.step_call_id as string | null, source: payload.source as SourceAck,
+            route: String(assembly.route), fallbackOrdinal: Number(row.step_fallback_ordinal),
+          });
+        }
+      } else if (row.kind === 'context/assembly@v1') {
         check(row.attempt_id === null && assemblies.some(assembly => assembly.assembly_id === payload.assemblyId), 'ledger-evidence-gap');
       } else if (row.kind === 'model/request-attempt-started@v1' || row.kind === 'model/request-attempt-finished@v1' || row.kind === 'model/request-attempt-reconciled@v1') {
         check(row.attempt_id === payload.attemptId && attempts.some(attempt => attempt.attempt_id === row.attempt_id), 'ledger-evidence-gap');
@@ -3077,7 +3143,8 @@ export class ProbeStore {
       events: events.map(row => ({ eventId: String(row.event_id), runId, seq: Number(row.seq),
         kind: String(row.kind) as RequestEventKind, attemptId: row.attempt_id ? String(row.attempt_id) : null,
         activityId: String(row.activity_id), createdAt: String(row.created_at),
-        payload: String(row.payload), hash: String(row.hash) })),
+        payload: String(row.payload), hash: String(row.hash),
+        ...(row.kind === 'capture/step@v1' ? { step: steps.get(String(row.event_id))! } : {}) })),
       assemblies: assemblies.map(row => ({ ...this.#requestAssembly(row), state: String(row.state) as RequestStatus['assemblies'][number]['state'] })),
       attempts: attempts.map(row => this.#requestAttempt(row, run)),
       revoked: run.state === 'revoked', sealed: run.state === 'sealed',
@@ -3146,7 +3213,15 @@ export class ProbeStore {
       if (event.kind === 'tool-started' || event.kind === 'file-prepared' || event.kind === 'file-approved') this.assertToolAdmission(activity, runId);
       const agentEvents = ledger.events.filter(item => item.kind === 'agent/event@v1');
       const events = agentEvents.map(item => JSON.parse(item.payload).event as AgentEvent);
-      const result = replayAgent([...events, event], ledger.attempts.length);
+      if (event.kind === 'response') {
+        const raw = this.#archiveRef(event.source);
+        check(raw.role === 'assistant', 'invalid-model-response');
+        const reply = JSON.parse(raw.text);
+        check(['end','tools','length','error'].includes(reply.stop) && Array.isArray(reply.calls)
+          && reply.calls.length === event.calls.length && (event.calls.length > 0) === (reply.stop === 'tools'), 'invalid-model-response');
+        event = { ...event, stop: reply.stop };
+      }
+      const result = replayAgent([...events, event], ledger.attempts);
       if ('source' in event) this.#validateSource(event.source);
       if (event.kind === 'opened' && event.discoveryGrantId) uuid(event.discoveryGrantId);
       if (event.kind === 'cache-epoch-opened') {
@@ -3178,8 +3253,7 @@ export class ProbeStore {
       if (event.kind === 'file-prepared') this.#validateSource(event.admission.source);
       if (event.kind === 'tool-result') this.#validateSource(event.result.source);
       if (event.kind === 'tool-result' && event.result.retrieval) this.#validateMemoryRetrieval(result, event.result);
-      if (event.kind === 'response') check(ledger.attempts.some(attempt => attempt.attemptId === event.attemptId && attempt.outcome === 'received'), 'response-not-received');
-      const recorded = this.#requestEvent(runId, 'agent/event@v1', null, JSON.stringify({ runId, event }), activity.id);
+      const recorded = this.#requestEvent(runId, 'agent/event@v1', event.kind === 'response' ? event.attemptId : null, JSON.stringify({ runId, event }), activity.id);
       const receipt = event.kind === 'tool-result' ? event.result.file : event.kind === 'file-reconciled' ? event.receipt : null;
       if (receipt && (event.kind === 'tool-result' || event.kind === 'file-reconciled')) {
         const callId = event.kind === 'tool-result' ? event.result.callId : event.callId;
@@ -3225,7 +3299,19 @@ export class ProbeStore {
 
   #readAgentLedger(ledger: RequestStatus): AgentStatus {
     return replayAgent(ledger.events.filter(item => item.kind === 'agent/event@v1')
-      .map(item => JSON.parse(item.payload).event as AgentEvent), ledger.attempts.length);
+      .map(item => JSON.parse(item.payload).event as AgentEvent), ledger.attempts);
+  }
+
+  #checkCompletedReply(ledger: RequestStatus, state: AgentStatus): void {
+    const final = state.responses.at(-1);
+    if (state.terminal === 'completed' && final) {
+      const source = this.#archiveRef(final.source);
+      const reply = JSON.parse(source.text);
+      const finished = ledger.events.find(event => event.kind === 'model/request-attempt-finished@v1' && event.attemptId === final.attemptId);
+      const reason = finished && JSON.parse(finished.payload).usage?.finishReason;
+      check(finished && (reason === undefined || reason === 'end') && source.role === 'assistant'
+        && reply.stop === 'end' && Array.isArray(reply.calls) && !reply.calls.length, 'ledger-evidence-gap');
+    }
   }
 
   bindAttempt(activity: Activity, runId: string): AttemptOwnership {
@@ -3502,15 +3588,16 @@ export class ProbeStore {
    */
   queueCaptureBoundary(activity: Activity, runId: string, attemptId?: string): CaptureJob | null {
     return this.withActivity(activity, () => {
-      const state = this.agentStatus(activity, runId);
+      const ledger = this.requestStatus(activity, runId);
+      const state = this.#readAgentLedger(ledger);
       // Shadow replies are measurements, never additional import material for the preparation.
       if (state.discoveryGrantId || this.#appId.startsWith('euler-t25-')) return null;
+      this.#checkCompletedReply(ledger, state);
       const tools = attemptId ? state.tools.filter(tool => tool.attemptId === attemptId) : state.tools;
       check((attemptId ? tools.length > 0 : state.terminal === 'completed')
         && tools.every(tool => tool.result && tool.result.outcome !== 'unknown'), 'capture-boundary-incomplete');
       const source = attemptId ? tools.at(-1)?.result?.source : state.responses.at(-1)?.source;
       check(source, 'capture-boundary-incomplete');
-      const ledger = this.requestStatus(activity, runId);
       const range: SourceAck[] = [];
       for (const event of ledger.events) if (event.kind === 'agent/event@v1') {
         const item = JSON.parse(event.payload).event as AgentEvent;
@@ -3613,9 +3700,8 @@ export class ProbeStore {
     check(ledger.run.ownerKind === 'job' && ledger.run.ownerId === job.jobId, 'historian-owner-mismatch');
     const attempt = ledger.attempts.find(item => item.attemptId === attemptId);
     check(attempt?.outcome === 'received', 'response-not-received');
-    const step = ledger.events.filter(event => event.kind === 'capture/step@v1').map(event => JSON.parse(event.payload))
-      .find(event => event.attemptId === attemptId && event.phase === 'historian' && event.outcome === 'response');
-    check(step && step.inputHash === attempt.payloadHash && step.source.eventId === attemptId, 'historian-attempt-mismatch');
+    const step = ledger.events.find(({ step }) => step?.attemptId === attemptId && step.phase === 'historian' && step.outcome === 'response')?.step;
+    check(step && step.source.eventId === attemptId, 'historian-attempt-mismatch');
     const route = JSON.parse(step.route);
     check(route.role === 'historian' && ['standard','high'].includes(route.actual.capability), 'historian-capability-insufficient');
     const response = JSON.parse(this.#archiveRef(step.source).text);
@@ -3800,7 +3886,7 @@ export class ProbeStore {
   #insertCaptureJob(jobId: string, source: SourceAck, recordId: string | null, status: 'pending' | 'complete',
     payload: string, consumer: CaptureJob['consumer'] = 'memory', taskInput: SourceAck | null = null): void {
     const task = this.#sourceCaptureTask(source)?.task ?? null;
-    const job = { ...JSON.parse(payload), taskId: task, taskInput };
+    const job = { range: [source], ...JSON.parse(payload), taskId: task, taskInput };
     const bytes = JSON.stringify(job);
     this.#db.prepare(`INSERT INTO capture_jobs (job_id,source_event_id,record_id,status,payload,payload_hash,created_at,
       source_owner,consumer,task_id,task_input_event_id,source_project_id,scope_kind,boundary_run_id,end_response,
@@ -3810,6 +3896,27 @@ export class ProbeStore {
         consumer, task, taskInput?.eventId ?? null, source.binding.projectId, job.scope?.kind ?? null, job.runId ?? null,
         job.endResponse ?? null, job.rebuild?.originalSourceIdentity ?? null, job.lane ?? null,
         job.recordId ?? recordId ?? null, job.expectedHead ?? null);
+    const insert = this.#db.prepare('INSERT INTO capture_job_sources VALUES (?,?,?,?,?,?)');
+    for (const [ordinal, ref] of (job.range as SourceAck[]).entries()) {
+      const json = JSON.stringify(ref);
+      insert.run(jobId, ordinal, ref.binding.sessionId, ref.eventId, json, this.#jobSourceDigest(jobId, ordinal, ref, json));
+    }
+  }
+
+  #jobSourceDigest(jobId: string, ordinal: number, ref: SourceAck, json: string): string {
+    return sha256(JSON.stringify([jobId, ordinal, ref.binding.sessionId, ref.eventId, json]));
+  }
+
+  #captureJobSources(jobId: string, expected: SourceAck[]): SourceAck[] {
+    const rows = this.#db.prepare('SELECT * FROM capture_job_sources WHERE job_id=? ORDER BY ordinal').all(jobId);
+    check(Array.isArray(expected) && expected.length > 0 && rows.length === expected.length, 'capture-evidence-gap');
+    return rows.map((row, ordinal) => {
+      const json = String(row.ref_json), ref = JSON.parse(json) as SourceAck;
+      check(row.ordinal === ordinal && ref?.schema === 'cli-source-ack@1' && ref.binding?.sessionId === row.source_owner
+        && ref.eventId === row.source_event_id && row.digest === this.#jobSourceDigest(jobId, ordinal, ref, json)
+        && json === JSON.stringify(expected[ordinal]), 'capture-evidence-gap');
+      return ref;
+    });
   }
 
   #coveredCaptureSource(ref: SourceAck, authority: { row: Record<string, unknown>; task: string | null; projectId: string; cut: number }, jobId: string): boolean {
@@ -3840,7 +3947,7 @@ export class ProbeStore {
     check(value.schema === 'capture-scope-resolution@1' && value.jobId === jobId && value.sessionId === row.session_id
       && value.scope.kind === 'project' && value.scope.resolved && value.scope.id === row.project_id && value.scope.id === authority.projectId
       && value.recordId === row.record_id && value.originalHeadId === row.original_head_id && value.eventId === row.resolution_event_id
-      && JSON.stringify(value.range) === JSON.stringify(payload.range ?? [payload.source])
+      && JSON.stringify(value.range) === JSON.stringify(this.#captureJobSources(jobId, payload.range))
       && value.range.length > 0 && value.range.every(ref => this.#coveredCaptureSource(ref, authority, jobId)), 'scope-resolution-evidence-gap');
     const sources = this.#db.prepare('SELECT * FROM capture_scope_sources WHERE job_id=? ORDER BY ordinal').all(jobId);
     check(sources.length === value.range.length && sources.every((source, index) => source.ordinal === index
@@ -3909,7 +4016,7 @@ export class ProbeStore {
       const jobs: CaptureJob[] = [];
       for (const candidate of eligible.all(...parameters, limit)) {
         const jobId = String(candidate.job_id), { row, payload } = this.#readCaptureJobMetadata(jobId, this.#binding);
-        if (!(payload.range ?? [payload.source]).every((ref: SourceAck) => this.#coveredCaptureSource(ref, authority, jobId))) {
+        if (!payload.range.every((ref: SourceAck) => this.#coveredCaptureSource(ref, authority, jobId))) {
           this.#db.prepare(`INSERT INTO capture_work(job_id,stage,reason,lease_until,generation,deadline)
             VALUES (?,'blocked','scope-confirmation-not-covered',0,1,0)
             ON CONFLICT(job_id) DO UPDATE SET stage='blocked',reason='scope-confirmation-not-covered'`).run(jobId);
@@ -3930,7 +4037,7 @@ export class ProbeStore {
           const after = before ? this.#withMemoryHash({ ...before, revisionId: randomUUID(), revision: before.revision + 1,
             scope, verification: 'unverified', verificationRunId: null, headEventId: randomUUID() }) : null;
           resolution = { schema: 'capture-scope-resolution@1', jobId, sessionId: this.#binding.sessionId, scope,
-            range: payload.range ?? [payload.source], recordId: before?.recordId ?? null, originalHeadId: before?.headEventId ?? null,
+            range: payload.range, recordId: before?.recordId ?? null, originalHeadId: before?.headEventId ?? null,
             revisionId: after?.revisionId ?? null, eventId: after?.headEventId ?? null };
           const json = JSON.stringify(resolution);
           this.#db.prepare('INSERT INTO capture_scope_resolutions VALUES (?,?,?,?,?,?,?,?)')
@@ -3951,7 +4058,7 @@ export class ProbeStore {
         }
         if (row.lane === 'owner-fast-lane' && this.#captureJob(jobId).record?.type !== 'fact') {
           const record = this.#readMemoryUnsafe(String(resolution.recordId));
-          const result = this.#finishOwnerCapture(activity, record, payload.range ?? [payload.source], hostInfo, jobId);
+          const result = this.#finishOwnerCapture(activity, record, payload.range, hostInfo, jobId);
           this.#db.prepare('UPDATE capture_work SET stage=?,reason=?,expected_head_id=? WHERE job_id=?')
             .run(result.record.lifecycle === 'active' ? 'complete' : 'blocked', result.reason, result.record.headEventId, jobId);
         } else if (hostInfo === 'unavailable') {
@@ -3990,6 +4097,7 @@ export class ProbeStore {
     const row = this.#db.prepare('SELECT * FROM capture_jobs WHERE job_id=?').get(jobId);
     check(row && sha256(String(row.payload)) === row.payload_hash, 'capture-evidence-gap');
     const payload = JSON.parse(String(row.payload));
+    payload.range = this.#captureJobSources(jobId, payload.range);
     check(payload.source?.binding?.projectId === row.source_project_id && (payload.scope?.kind ?? null) === row.scope_kind
       && (payload.runId ?? null) === row.boundary_run_id && (payload.endResponse ?? null) === row.end_response
       && (payload.rebuild?.originalSourceIdentity ?? null) === row.original_source_identity
@@ -4026,7 +4134,7 @@ export class ProbeStore {
     if ((work?.stage ?? row.status) !== 'complete'
       && this.#requestRecoveryStatus('job', jobId).recovery) unavailable = 'recovered_with_gap';
     return { jobId, consumer: row.consumer as CaptureJob['consumer'], ownerId: binding.ownerId, scope: structuredClone(scope), source: payload.source,
-      range: payload.range ?? [payload.source], stage: unavailable ? 'blocked' : (work?.stage ?? row.status) as CaptureJob['stage'],
+      range: payload.range, stage: unavailable ? 'blocked' : (work?.stage ?? row.status) as CaptureJob['stage'],
       reason: unavailable ?? (work ? work.reason as string | null : payload.reason ?? null), record };
   }
 
@@ -4109,7 +4217,10 @@ export class ProbeStore {
       if (job.reason === 'recovered_with_gap') return null;
       const previous = this.#db.prepare('SELECT * FROM capture_work WHERE job_id=?').get(jobId);
       if (['complete','blocked','unknown'].includes(job.stage) || previous && Number(previous.lease_until) > Date.now()) return null;
-      if (previous?.budget != null) check(JSON.stringify(this.#captureWorkBudget(previous)) === JSON.stringify(budget), 'capture-budget-mismatch');
+      if (previous?.budget != null) {
+        const fixed = this.#captureWorkBudget(previous);
+        check((Object.keys(fixed) as (keyof ProbeBudget)[]).every(key => fixed[key] === budget[key]), 'capture-budget-mismatch');
+      }
       const now = Date.now(), deadline = previous?.budget != null ? Number(previous.deadline) : now + budget.wallClockMs;
       const generation = previous ? Number(previous.generation) + 1 : 1;
       let reason: string | null = !job.scope.resolved ? 'scope-unresolved' : job.scope.kind !== 'project'
@@ -4123,17 +4234,25 @@ export class ProbeStore {
       const until = Math.min(now + leaseMs, deadline);
       const keepBudget = Boolean(holder || previous?.budget != null);
       const budgetJson = keepBudget ? JSON.stringify(budget) : null;
-      this.#db.prepare(`INSERT INTO capture_work(job_id,stage,reason,record_id,expected_head_id,lease_token,lease_activity,lease_until,generation,budget,budget_hash,max_tool_calls,max_total_tokens,deadline) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      this.#db.prepare(`INSERT INTO capture_work(job_id,stage,reason,record_id,expected_head_id,lease_token,lease_activity,lease_until,generation,
+        budget,budget_hash,context_limit,output_reserve,safety_margin,max_model_attempts,max_tool_calls,max_total_tokens,
+        wall_clock_ms,tool_timeout_ms,deadline,comparison_event_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(job_id) DO UPDATE SET stage=excluded.stage,reason=excluded.reason,lease_token=excluded.lease_token,
           lease_activity=excluded.lease_activity,lease_until=excluded.lease_until,generation=excluded.generation,
-          budget=excluded.budget,budget_hash=excluded.budget_hash,max_tool_calls=excluded.max_tool_calls,
-          max_total_tokens=excluded.max_total_tokens,deadline=excluded.deadline`)
+          budget=excluded.budget,budget_hash=excluded.budget_hash,context_limit=excluded.context_limit,
+          output_reserve=excluded.output_reserve,safety_margin=excluded.safety_margin,max_model_attempts=excluded.max_model_attempts,
+          max_tool_calls=excluded.max_tool_calls,max_total_tokens=excluded.max_total_tokens,wall_clock_ms=excluded.wall_clock_ms,
+          tool_timeout_ms=excluded.tool_timeout_ms,deadline=excluded.deadline`)
         .run(jobId, reason ? 'blocked' : job.stage === 'comparing' ? 'comparing' : job.record ? 'verifying' : 'proposing', reason,
           job.record?.recordId ?? null, previous?.expected_head_id ?? job.record?.headEventId ?? null,
           token, holder?.id ?? null, holder ? until : 0, generation,
           budgetJson, budgetJson === null ? null : sha256(budgetJson),
+          keepBudget ? budget.contextLimit : null, keepBudget ? budget.outputReserve : null,
+          keepBudget ? budget.safetyMargin : null, keepBudget ? budget.maxModelAttempts : null,
           keepBudget ? budget.maxToolCalls : null, keepBudget ? budget.maxTotalTokens : null,
-          keepBudget ? deadline : 0);
+          keepBudget ? budget.wallClockMs : null, keepBudget ? budget.toolTimeoutMs : null,
+          keepBudget ? deadline : 0, previous?.comparison_event_id ?? null);
+      if (reason && previous?.stage === 'comparing') this.#db.prepare('DELETE FROM capture_work_sources WHERE job_id=?').run(jobId);
       return holder ? { jobId, activity: holder, token: token!, generation, expiresAt: until } : null;
     });
   }
@@ -4229,8 +4348,7 @@ export class ProbeStore {
       const runtime = this.captureRuntime(lease);
       check(runtime.runId, 'capture-run-unavailable');
       const ledger = this.requestStatus(lease.activity, runtime.runId);
-      check(ledger.events.some(event => event.kind === 'capture/step@v1'
-        && sameSourceAck(JSON.parse(event.payload).source, ref)), 'capture-output-not-recorded');
+      check(ledger.events.some(({ step }) => step && sameSourceAck(step.source, ref)), 'capture-output-not-recorded');
       return this.#archiveRef(ref);
     });
   }
@@ -4238,7 +4356,7 @@ export class ProbeStore {
   captureRuntime(lease: CaptureLease): { job: CaptureJob; budget: ProbeBudget; deadline: number; runId: string | null } {
     return this.withActivity(lease.activity, () => {
       const job = this.#captureLease(lease);
-      const row = this.#db.prepare('SELECT budget,budget_hash,max_tool_calls,max_total_tokens,deadline,run_id FROM capture_work WHERE job_id=?').get(job.jobId)!;
+      const row = this.#db.prepare('SELECT * FROM capture_work WHERE job_id=?').get(job.jobId)!;
       return { job, budget: this.#captureWorkBudget(row), deadline: Number(row.deadline), runId: row.run_id as string | null };
     });
   }
@@ -4250,6 +4368,7 @@ export class ProbeStore {
       const row = this.#db.prepare('SELECT * FROM capture_work WHERE job_id=?').get(job.jobId)!;
       if (row.run_id !== null) {
         check(row.config_hash === configHash, 'capture-config-mismatch');
+        this.#captureWorkBudget(row);
         return this.#requestRun(lease.activity, String(row.run_id));
       }
       const capture = this.#db.prepare('SELECT payload_hash FROM capture_jobs WHERE job_id=?').get(job.jobId)!;
@@ -4281,7 +4400,7 @@ export class ProbeStore {
         && (input.responseHash == null || /^[a-f0-9]{64}$/.test(input.responseHash)), 'invalid-capture-transport');
       const callId = input.callId ?? null;
       check(callId === null || typeof callId === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(callId), 'invalid-tool-call');
-      this.#requestEvent(ledger.run.runId, 'capture/step@v1', null, JSON.stringify({ schema: 'capture/step@v1', runId: ledger.run.runId,
+      this.#requestEvent(ledger.run.runId, 'capture/step@v1', input.attemptId, JSON.stringify({ schema: 'capture/step@v1', runId: ledger.run.runId,
         jobId: job.jobId, phase: input.phase, kind: input.kind, source: input.source, attemptId: input.attemptId,
         route: input.route, fallbackOrdinal: input.fallbackOrdinal, configHash: input.configHash, inputHash: input.inputHash,
         outputHash: input.source.contentHash, outcome: input.outcome, callId, failureClass: input.failureClass ?? null,
@@ -4319,6 +4438,8 @@ export class ProbeStore {
       check(row && row.lease_token === lease.token && row.lease_activity === lease.activity.id
         && row.generation === lease.generation, 'capture-lease-stale');
       check(['complete','blocked','unknown'].includes(stage) && /^[a-z0-9-]{1,128}$/.test(reason), 'invalid-capture-result');
+      // An abandoned step has no verdict to which its transient discoveries could belong.
+      if (row.stage === 'comparing') this.#db.prepare('DELETE FROM capture_work_sources WHERE job_id=?').run(lease.jobId);
       this.#db.prepare('UPDATE capture_work SET stage=?,reason=?,lease_token=NULL,lease_activity=NULL WHERE job_id=?')
         .run(stage, reason, lease.jobId);
       if (row.run_id && stage !== 'unknown') this.sealRequestRun(lease.activity, String(row.run_id));
@@ -4327,12 +4448,23 @@ export class ProbeStore {
   }
 
   #captureWorkBudget(row: Record<string, unknown>): ProbeBudget {
-    check(row.budget !== null && row.budget_hash === sha256(String(row.budget))
-      && row.max_tool_calls !== null && row.max_total_tokens !== null, 'capture-evidence-gap');
-    const budget = JSON.parse(String(row.budget)) as ProbeBudget;
+    check(row.budget !== null && row.budget_hash === sha256(String(row.budget)), 'capture-evidence-gap');
+    const budget: ProbeBudget = {
+      version: 'probe-budget@1', contextLimit: Number(row.context_limit), outputReserve: Number(row.output_reserve),
+      safetyMargin: Number(row.safety_margin), maxModelAttempts: Number(row.max_model_attempts),
+      maxToolCalls: Number(row.max_tool_calls), maxTotalTokens: Number(row.max_total_tokens),
+      wallClockMs: Number(row.wall_clock_ms), toolTimeoutMs: Number(row.tool_timeout_ms),
+    };
     validateBudget(budget);
-    check(budget.maxToolCalls === Number(row.max_tool_calls)
-      && budget.maxTotalTokens === Number(row.max_total_tokens), 'capture-evidence-gap');
+    const saved = JSON.parse(String(row.budget));
+    const keys = Object.keys(budget) as (keyof ProbeBudget)[];
+    check(keys.every(key => budget[key] === saved?.[key]), 'capture-evidence-gap');
+    if (row.run_id !== null) {
+      const stream = this.#db.prepare("SELECT stream_id FROM execution_streams WHERE owner_kind='job' AND owner_id=?").get(String(row.job_id));
+      check(stream, 'request-scope-mismatch');
+      const run = this.#requestRun({ streamId: String(stream.stream_id) }, String(row.run_id));
+      check(keys.every(key => budget[key] === run.budget[key]), 'capture-evidence-gap');
+    }
     return budget;
   }
 
@@ -4346,24 +4478,15 @@ export class ProbeStore {
   }
 
   #captureAllowedRaw(lease: CaptureLease, job: CaptureJob): SourceAck[] {
-    const range = [...job.range];
-    const comparison = this.captureComparison(lease);
-    if (comparison) for (const ref of [comparison.peer.source, ...comparison.feedback])
-      if (!range.some(other => sameSourceAck(ref, other))) range.push(ref);
-    return range;
+    return this.#stepRawSources(job.range, this.captureComparison(lease));
   }
 
-  #peerFeedbackSources(recordId: string, revisionId: string): SourceAck[] {
-    const sources: SourceAck[] = [];
-    for (const row of this.#db.prepare('SELECT * FROM feedback_events WHERE record_id=? AND revision_id=? ORDER BY rowid')
-      .all(recordId, revisionId)) {
-      const receipt = this.#readFeedbackReceipt(row);
-      const evidence = receipt.evidence as { source?: SourceAck } | null;
-      if (evidence?.source?.schema === 'cli-source-ack@1' && !sources.some(ref => sameSourceAck(ref, evidence.source!))) {
-        sources.push(evidence.source);
-      }
-    }
-    return sources;
+  #stepRawSources(range: SourceAck[], comparison: Pick<MemoryComparison, 'peer' | 'feedback'> | null): SourceAck[] {
+    if (!comparison) return range;
+    const allowed = [...range];
+    for (const ref of [comparison.peer.source, ...comparison.feedback])
+      if (!allowed.some(other => sameSourceAck(ref, other))) allowed.push(ref);
+    return allowed;
   }
 
   #captureWorkSources(jobId: string, scope: MemoryScope, allowedRaw: readonly SourceAck[],
@@ -4391,6 +4514,7 @@ export class ProbeStore {
       }
       const expanded = row.expanded === 1;
       if (expanded) {
+        check(row.expanded_offset !== null && row.expanded_limit !== null, 'capture-evidence-gap');
         const offset = Number(row.expanded_offset), limit = Number(row.expanded_limit);
         check(Number.isSafeInteger(offset) && offset >= start && offset < end
           && Number.isSafeInteger(limit) && limit > 0 && limit <= 4096, 'capture-evidence-gap');
@@ -4473,7 +4597,7 @@ export class ProbeStore {
   }
 
   #captureSourceBudget(jobId: string, bytes: number): void {
-    const row = this.#db.prepare('SELECT budget,budget_hash,max_tool_calls,max_total_tokens,source_calls,source_bytes FROM capture_work WHERE job_id=?').get(jobId)!;
+    const row = this.#db.prepare('SELECT * FROM capture_work WHERE job_id=?').get(jobId)!;
     this.#captureWorkBudget(row);
     check(Number(row.source_calls) < Number(row.max_tool_calls) && Number(row.source_bytes) + bytes <= Number(row.max_total_tokens), 'capture-source-budget');
     this.#db.prepare('UPDATE capture_work SET source_calls=source_calls+1,source_bytes=source_bytes+? WHERE job_id=?').run(bytes, jobId);
@@ -4519,13 +4643,16 @@ export class ProbeStore {
           if (runRow) {
             const ledger = this.#readRequestLedger(this.#requestRun({ streamId: String(runRow.stream_id) }, boundaryRunId));
             const agentState = this.#readAgentLedger(ledger);
+            this.#checkCompletedReply(ledger, agentState);
             const hasGap = ledger.events.some(event => event.kind === 'run-recovery-gap');
             const hasUnknownTool = Boolean(this.#db.prepare(`SELECT 1 FROM request_events
               WHERE run_id=? AND kind='agent/event@v1' AND agent_kind='tool-result' AND tool_outcome='unknown' LIMIT 1`)
               .get(boundaryRunId));
-            const typedCompleted = Boolean(this.#db.prepare(`SELECT 1 FROM request_events
-              WHERE run_id=? AND kind='agent/event@v1' AND agent_kind='terminal' AND agent_terminal='completed' LIMIT 1`)
-              .get(boundaryRunId));
+            const typedCompleted = Boolean(this.#db.prepare(`SELECT 1 FROM request_events t
+              JOIN request_events e ON e.run_id=t.run_id AND e.seq<t.seq AND e.response_stop='end'
+              JOIN request_attempts a ON a.run_id=e.run_id AND a.attempt_id=e.attempt_id AND a.outcome='received'
+              WHERE t.run_id=? AND t.agent_terminal='completed' AND e.attempt_id=?`)
+              .get(boundaryRunId, agentState.responses.at(-1)?.attemptId ?? null));
             completed = typedCompleted && agentState.terminal === 'completed' && !hasGap && !hasUnknownTool;
             observed = result.evidence.some(ref => this.#db.prepare(`SELECT e.* FROM request_events e
               WHERE e.run_id=? AND e.kind='agent/event@v1'
@@ -4649,13 +4776,12 @@ export class ProbeStore {
         ? { kind: 'session', id: this.#binding.sessionId, resolved: false }
         : localScope(this.#binding);
       this.#validateScope(scope);
-      const existing = this.#db.prepare("SELECT job_id,record_id,lane,payload,payload_hash FROM capture_jobs WHERE source_owner=? AND source_event_id=? AND consumer='memory'")
+      const existing = this.#db.prepare("SELECT job_id,record_id,lane FROM capture_jobs WHERE source_owner=? AND source_event_id=? AND consumer='memory'")
         .get(input.binding.sessionId, input.eventId);
       let record: MemoryRecord;
       if (existing) {
-        const job = JSON.parse(String(existing.payload));
-        check(sha256(String(existing.payload)) === existing.payload_hash && job.schema === 'capture-job@1'
-          && job.recordId === existing.record_id && (job.lane ?? null) === existing.lane, 'capture-evidence-gap');
+        const { payload: job } = this.#readCaptureJobMetadata(String(existing.job_id), input.binding);
+        check(job.recordId === existing.record_id, 'capture-evidence-gap');
         check(existing.lane === 'owner-fast-lane' && JSON.stringify(job.range) === JSON.stringify(range), 'identity-conflict');
         // Identity is the captured claim; a later correct/revise legitimately changes the current content.
         const captured = this.#capturedSnapshot(String(existing.record_id));
@@ -6593,6 +6719,7 @@ export class ProbeStore {
     state: MemoryComparisonState;
     replacements: { recordId: string; headEventId: string }[];
     sameClaimCandidates: { recordId: string; headEventId: string; comparisonEventId: string }[];
+    lastEvaluatedPeer: MemoryRecord | null;
     continuing: boolean;
     pendingCheckpoint: boolean;
   } {
@@ -6631,6 +6758,7 @@ export class ProbeStore {
     const replacements: { recordId: string; headEventId: string }[] = [];
     const sameClaimCandidates: { recordId: string; headEventId: string; comparisonEventId: string }[] = [];
     let conflicts: string[] = [];
+    let lastEvaluatedPeer: MemoryRecord | null = null;
     let continuing = true;
     let pendingCheckpoint = false;
     let finished = false;
@@ -6648,6 +6776,7 @@ export class ProbeStore {
       const evaluatedPeerIndex = peerIndex;
       const evaluatedRelation: MemoryComparison['relation'] = relation;
       const expectedPeer = peers[evaluatedPeerIndex]!;
+      lastEvaluatedPeer = expectedPeer;
       check(event.comparison_relation === evaluatedRelation
         && event.comparison_peer_id === expectedPeer.recordId
         && event.comparison_peer_revision_id === expectedPeer.revisionId
@@ -6659,7 +6788,8 @@ export class ProbeStore {
       const input = payload.input as MemoryComparison | undefined;
       check(input?.schema === 'memory-comparison@1' && input.relation === evaluatedRelation
         && this.#snapshotBytes(input.candidate) === this.#snapshotBytes(currentHead)
-        && this.#snapshotBytes(input.peer) === this.#snapshotBytes(expectedPeer), 'comparison-evidence-gap');
+        && this.#snapshotBytes(input.peer) === this.#snapshotBytes(expectedPeer)
+        && JSON.stringify(input.feedback) === JSON.stringify(this.#unresolvedMemoryFeedback(expectedPeer)), 'comparison-evidence-gap');
       const isSameCandidate = verdictResult === 'pass' && evaluatedRelation === 'same-claim'
         && expectedPeer.lifecycle === 'candidate' && expectedPeer.verification === 'verified';
       check(event.same_claim_candidate_id === (isSameCandidate ? expectedPeer.recordId : null)
@@ -6774,6 +6904,7 @@ export class ProbeStore {
       },
       replacements,
       sameClaimCandidates,
+      lastEvaluatedPeer,
       continuing,
       pendingCheckpoint,
     };
@@ -6782,6 +6913,8 @@ export class ProbeStore {
   #memoryComparisonReplay(jobId: string) {
     const work = this.#db.prepare('SELECT stage,record_id,expected_head_id,comparison_event_id FROM capture_work WHERE job_id=?').get(jobId);
     check(work && work.record_id !== null && work.comparison_event_id !== null, 'comparison-evidence-gap');
+    const latest = this.#db.prepare("SELECT event_id FROM memory_events WHERE comparison_job_id=? AND kind='comparison' ORDER BY seq DESC LIMIT 1").get(jobId);
+    check(latest?.event_id === work.comparison_event_id, 'comparison-evidence-gap');
     const replay = this.#replayComparisonChain(String(work.record_id), String(work.comparison_event_id), jobId);
     check(!replay.pendingCheckpoint, 'comparison-evidence-gap');
     if (work.stage === 'comparing') {
@@ -7264,7 +7397,8 @@ export class ProbeStore {
       this.#insertRevision(after);
       const verificationRunId = this.#saveVerification(after, 'pass', evidence, 'synthetic-harness@1', null);
       after = this.#withMemoryHash({ ...after, verificationRunId });
-      this.#appendMemoryEvent(current, after, 'auto-revise', input.eventId, { automatic: true, synthetic: true, evidence }, request);
+      this.#appendMemoryEvent(current, after, 'auto-revise', input.eventId,
+        { automatic: true, synthetic: true, runId: verificationRunId, result: 'pass', evidence }, request);
       return { status: 'committed', record: after, eventId: after.headEventId };
     });
   }
@@ -7852,6 +7986,7 @@ export class ProbeStore {
   #verificationEvidence(row: Record<string, unknown>, reason = 'verification-evidence-gap'): SourceAck[] {
     check(sha256(String(row.evidence_json)) === row.evidence_hash, reason);
     const evidence = JSON.parse(String(row.evidence_json)) as SourceAck[];
+    check(Array.isArray(evidence) && (row.result !== 'pass' || evidence.length > 0), reason);
     this.#checkEvidenceRows('verification_evidence', 'run_id', String(row.run_id), evidence);
     return evidence;
   }
@@ -7862,6 +7997,16 @@ export class ProbeStore {
       return String(row.unit_id);
     });
   }
+  #checkVerificationEvent(row: Record<string, unknown>, sourceUnits: string[], includeComparison: boolean): void {
+    const event = this.#db.prepare(`SELECT kind,payload,payload_hash FROM memory_events
+      WHERE record_id=? AND revision_id=? AND verification_run_id=?`)
+      .get(String(row.record_id), String(row.revision_id), String(row.run_id));
+    check(event && (includeComparison || event.kind !== 'comparison')
+      && sha256(String(event.payload)) === event.payload_hash, 'verification-evidence-gap');
+    const saved = JSON.parse(String(event.payload));
+    check(saved.runId === row.run_id && saved.result === row.result && row.evidence_json === JSON.stringify(saved.evidence)
+      && JSON.stringify(saved.sourceUnits ?? []) === JSON.stringify(sourceUnits), 'verification-evidence-gap');
+  }
   #checkVerification(record: MemoryRecord, readSources = false, projects: readonly string[] = localProjects(this.#binding),
     sourceChecks?: MemorySourceCheck): void {
     if (!record.verificationRunId) { check(!['verified','conflicted'].includes(record.verification), 'verification-evidence-gap'); return; }
@@ -7870,15 +8015,7 @@ export class ProbeStore {
       && (!['verified','conflicted'].includes(record.verification) || row.result === 'pass'), 'verification-evidence-gap');
     const evidence = this.#verificationEvidence(row);
     const sourceUnits = this.#verificationSourceUnits(record.verificationRunId);
-    const event = this.#db.prepare(`SELECT payload,payload_hash FROM memory_events WHERE record_id=? AND kind='verify'
-      AND verification_run_id=?`).get(record.recordId, record.verificationRunId);
-    if (event) {
-      const saved = JSON.parse(String(event.payload));
-      check(sha256(String(event.payload)) === event.payload_hash && saved.runId === row.run_id
-        && saved.result === row.result && JSON.stringify(saved.sourceUnits ?? []) === JSON.stringify(sourceUnits), 'verification-evidence-gap');
-    } else {
-      check(sourceUnits.length === 0, 'verification-evidence-gap');
-    }
+    this.#checkVerificationEvent(row, sourceUnits, false);
     if (readSources) {
       for (const ref of evidence) this.#validateVerificationSource(ref, record.scope, sourceUnits, projects, sourceChecks?.discovery);
       this.#checkComparisonEvidence(record, projects, true, sourceChecks);
@@ -8189,7 +8326,7 @@ export class ProbeStore {
     for (const [table, column] of [
       ['source_appends','payload'], ['intent_events','snapshot'], ['request_events','payload'], ['request_assemblies','sources'],
       ['memory_events','payload'], ['memory_revisions','source_json'], ['verification_runs','evidence_json'],
-      ['capture_scope_resolutions','payload'], ['capture_jobs','payload'], ['capture_work_sources','ref_json'],
+      ['capture_scope_resolutions','payload'], ['capture_jobs','payload'], ['capture_job_sources','ref_json'], ['capture_work_sources','ref_json'],
       ['compartments','source_json'], ['source_units','payload'], ['evolution_proposals','payload'],
       ['feedback_events','payload'], ['activation_batches','payload'], ['host_presentations','payload'],
     ]) for (const row of this.#db.prepare(`SELECT ${column} AS value FROM ${table}`).all()) sources(JSON.parse(String(row.value)));
@@ -8204,34 +8341,28 @@ export class ProbeStore {
       this.sessionSource(binding);
       this.#proposalForProjects(String(row.proposal_id), projects, binding);
     }
+    const captureJobs = new Map<string, { source: SourceAck; scope: MemoryScope; range: SourceAck[] }>();
     for (const row of this.#db.prepare('SELECT job_id,payload FROM capture_jobs').all()) {
       const binding = (JSON.parse(String(row.payload)).source as SourceAck).binding;
       this.sessionSource(binding);
-      this.#readCaptureJobMetadata(String(row.job_id), binding);
+      const { payload } = this.#readCaptureJobMetadata(String(row.job_id), binding);
+      captureJobs.set(String(row.job_id), payload);
       if (this.#db.prepare('SELECT 1 FROM compartments WHERE job_id=?').get(row.job_id!)) this.#readCompartment(String(row.job_id), binding);
     }
     for (const row of this.#db.prepare('SELECT session_id,task_id FROM intent_tasks').all())
       this.#checkCaptureTask(row.task_id as string, String(row.session_id));
     for (const row of this.#db.prepare('SELECT job_id FROM capture_scope_resolutions').all()) this.#scopeResolution(String(row.job_id));
     for (const row of this.#db.prepare("SELECT payload FROM source_appends WHERE status='durable'").all()) this.#sourceCaptureTask(JSON.parse(String(row.payload)));
-    for (const row of this.#db.prepare('SELECT job_id,run_id,comparison_event_id,budget,budget_hash,max_tool_calls,max_total_tokens FROM capture_work').all()) {
-      if (row.budget !== null) this.#captureWorkBudget(row);
+    for (const row of this.#db.prepare('SELECT * FROM capture_work').all()) {
+      if (row.budget !== null || row.run_id !== null) this.#captureWorkBudget(row);
       const jobId = String(row.job_id);
-      const jobRow = this.#db.prepare('SELECT payload FROM capture_jobs WHERE job_id=?').get(jobId)!;
-      const jobPayload = JSON.parse(String(jobRow.payload));
-      const jobBinding = (jobPayload.source as SourceAck).binding;
-      const scope: MemoryScope = this.#scopeResolution(jobId)?.scope ?? jobPayload.scope;
-      const range: SourceAck[] = jobPayload.range ?? [jobPayload.source];
-      const replay = row.comparison_event_id ? this.#memoryComparisonReplay(jobId) : null;
-      const allowedRaw = replay
-        ? [...range, ...replay.state.peers.flatMap(peer => [peer.source, ...this.#peerFeedbackSources(peer.recordId, peer.revisionId)])]
-        : range;
-      this.#captureWorkSources(jobId, scope, allowedRaw, projects, jobBinding);
-      if (row.run_id) {
-        const stream = this.#db.prepare("SELECT stream_id FROM execution_streams WHERE owner_kind='job' AND owner_id=?").get(jobId);
-        check(stream, 'request-scope-mismatch');
-        this.#requestRun({ streamId: String(stream.stream_id) }, String(row.run_id));
-      }
+      const job = captureJobs.get(jobId);
+      check(job, 'capture-evidence-gap');
+      const scope = this.#scopeResolution(jobId)?.scope ?? job.scope;
+      const replay = row.stage === 'comparing' || row.comparison_event_id !== null ? this.#memoryComparisonReplay(jobId) : null;
+      const peer = replay && (row.stage === 'comparing' ? replay.state.peers[replay.state.peerIndex] : replay.lastEvaluatedPeer);
+      const allowedRaw = this.#stepRawSources(job.range, peer ? { peer, feedback: this.#unresolvedMemoryFeedback(peer) } : null);
+      this.#captureWorkSources(jobId, scope, allowedRaw, projects, job.source.binding);
     }
     this.#verifyAgentIndex();
     this.#verifyAssemblyMemories();
@@ -8241,22 +8372,15 @@ export class ProbeStore {
       check(events.every((event, index) => event.seq === index + 1), 'stream-evidence-gap');
     }
     for (const row of this.#db.prepare('SELECT run_id,stream_id FROM request_runs WHERE redacted=0').all()) {
-      this.#readRequestLedger(this.#requestRun({ streamId: String(row.stream_id) }, String(row.run_id)));
+      const ledger = this.#readRequestLedger(this.#requestRun({ streamId: String(row.stream_id) }, String(row.run_id)));
+      if (ledger.events.some(event => event.kind === 'agent/event@v1')) this.#checkCompletedReply(ledger, this.#readAgentLedger(ledger));
     }
     for (const row of this.#db.prepare('SELECT record_id FROM memory_records').all()) this.#replayMemoryHead(String(row.record_id));
     for (const row of this.#db.prepare('SELECT * FROM provenance_refs').all()) sources(this.#readProvenance(row));
     for (const row of this.#db.prepare('SELECT * FROM verification_runs').all()) {
       this.#verificationEvidence(row);
       const sourceUnits = this.#verificationSourceUnits(String(row.run_id));
-      const event = this.#db.prepare("SELECT payload,payload_hash FROM memory_events WHERE verification_run_id=? AND kind IN ('verify','comparison')")
-        .get(row.run_id!);
-      if (event) {
-        check(sha256(String(event.payload)) === event.payload_hash, 'verification-evidence-gap');
-        const saved = JSON.parse(String(event.payload));
-        check(JSON.stringify(saved.sourceUnits ?? []) === JSON.stringify(sourceUnits), 'verification-evidence-gap');
-      } else {
-        check(sourceUnits.length === 0, 'verification-evidence-gap');
-      }
+      this.#checkVerificationEvent(row, sourceUnits, true);
     }
     for (const row of this.#db.prepare("SELECT after_snapshot FROM memory_events WHERE kind='comparison' AND record_id IS NOT NULL").all())
       this.#checkComparisonEvidence(this.#parseMemorySnapshot(String(row.after_snapshot)), projects, false);
@@ -9606,7 +9730,9 @@ export class ProbeStore {
       run.events.push(JSON.parse(String(row.payload)).event as AgentEvent); runs.set(runId, run);
     }
     const files: ControlledFile[] = [...runs].flatMap(([runId, run]) => {
-      const state = replayAgent(run.events, 0);
+      if (!run.events.some(event => event.kind === 'file-prepared')) return [];
+      const attempts = database.prepare('SELECT attempt_id,outcome FROM request_attempts WHERE run_id=? ORDER BY rowid').all(runId);
+      const state = replayAgent(run.events, attempts.map(row => ({ attemptId: String(row.attempt_id), outcome: String(row.outcome) })));
       return state.files.filter(file => file.admission.operation === 'file.write' && !(file.admission.ruleHash
         && (file.reconciled || state.tools.find(t => t.callId === file.admission.callId)?.result?.file))).map(file => {
         const tool = state.tools.find(tool => tool.callId === file.admission.callId)!;

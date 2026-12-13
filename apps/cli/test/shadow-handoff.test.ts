@@ -11,6 +11,35 @@ import { rebuildShadow } from '../src/shadow-rebuild.ts';
 import { sha256 } from '@euler/core';
 import { consumePreparation, sealPreparation, tableInventory, verifyPreparation } from '../../../scripts/shadow-receipt.ts';
 
+for (const field of ['ordinal', 'digest', 'expanded_hash', 'job source', 'lane', 'original_source_identity', 'source_project_id'] as const)
+  test(`shadow sealing independently rejects a mismatched ${field}`, async () => {
+    const layout = createShadowLayout();
+    try {
+      createShadowSources(layout.source); const source = freezeShadowSources(layout.source);
+      prepareShadow(layout, source.snapshotDigest, source.mappingPolicyDigest);
+      await rebuildShadow(layout, source);
+      const db = new DatabaseSync(join(layout.stage, 'store.sqlite3'));
+      try {
+        db.function('euler_store_writer', () => 1);
+        if (field === 'job source') {
+          db.exec("DROP TRIGGER immutable_capture_job_sources_update; UPDATE capture_job_sources SET digest='broken'");
+        } else if (field === 'original_source_identity' || field === 'source_project_id') {
+          db.exec(`DROP TRIGGER immutable_capture_jobs_update; UPDATE capture_jobs SET ${field}=NULL`);
+        } else if (field === 'lane') {
+          db.exec('DROP TRIGGER immutable_capture_jobs_update');
+          for (const job of db.prepare('SELECT job_id,payload FROM capture_jobs').all()) {
+            const payload = JSON.stringify({ ...JSON.parse(String(job.payload)), lane: 'normal-capture' });
+            db.prepare('UPDATE capture_jobs SET payload=?,payload_hash=? WHERE job_id=?').run(payload, sha256(payload), job.job_id!);
+          }
+        } else {
+          const value = field === 'ordinal' ? 'ordinal+100' : "'broken'";
+          assert.ok(db.prepare(`UPDATE capture_work_sources SET ${field}=${value} WHERE expanded=1`).run().changes);
+        }
+      } finally { db.close(); }
+      assert.throws(() => sealPreparation(layout, source), /shadow-(verifier-scope|range-mismatch|import-binding)/);
+    } finally { rmSync(layout.root, { recursive: true, force: true }); }
+  });
+
 test('T26 reads the same closed DB and exact archive carriers; relabelled or stale receipts do not grant eligibility', async () => {
   const layout = createShadowLayout();
   try {

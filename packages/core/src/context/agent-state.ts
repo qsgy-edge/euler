@@ -25,7 +25,7 @@ export type AgentEvent =
   | { kind: 'input'; source: SourceAck; mode: 'steer' | 'follow-up' | 'queue' }
   | { kind: 'admitted'; eventIds: string[] }
   | { kind: 'bound'; assemblyId: string; eventIds: string[] }
-  | { kind: 'response'; attemptId: string; source: SourceAck; calls: { callId: string; name: string; argumentsHash: string }[] }
+  | { kind: 'response'; attemptId: string; source: SourceAck; stop?: ModelReply['stop']; calls: { callId: string; name: string; argumentsHash: string }[] }
   | { kind: 'project-rule'; source: SourceAck; callId: string; argumentsHash: string }
   | { kind: 'file-prepared'; admission: FileAdmission }
   | { kind: 'file-approved'; callId: string; presentationId: string; source: SourceAck }
@@ -56,9 +56,10 @@ export function responseInputIds(ledger: RequestStatus, attemptId: string): stri
   return bound.eventIds;
 }
 
-export function replayAgent(events: AgentEvent[], attempts: number): AgentStatus {
-  const state: AgentStatus = { terminal: null, attempts, discoveryGrantId: null, guidanceRunId: null, windows: [], cacheEpoch: null, invalidEpochs: [], inputs: [], responses: [], tools: [], files: [] };
+export function replayAgent(events: AgentEvent[], attempts: readonly { attemptId: string; outcome: string }[]): AgentStatus {
+  const state: AgentStatus = { terminal: null, attempts: attempts.length, discoveryGrantId: null, guidanceRunId: null, windows: [], cacheEpoch: null, invalidEpochs: [], inputs: [], responses: [], tools: [], files: [] };
   check(events[0]?.kind === 'opened', 'agent-evidence-gap');
+  let finalReply = false;
   for (const [index, event] of events.entries()) {
     check(!state.terminal || event.kind === 'file-reconciled' || event.kind === 'source-access', 'agent-event-after-terminal');
     switch (event.kind) {
@@ -98,6 +99,8 @@ export function replayAgent(events: AgentEvent[], attempts: number): AgentStatus
         break;
       case 'response':
         check(!state.responses.some(response => response.attemptId === event.attemptId), 'response-already-settled');
+        check(attempts.some(item => item.attemptId === event.attemptId && item.outcome === 'received'), 'response-not-received');
+        finalReply = event.stop === 'end' && event.calls.length === 0 && state.tools.every(tool => tool.result);
         state.responses.push({ attemptId: event.attemptId, source: event.source });
         for (const call of event.calls) {
           check(!state.tools.some(tool => tool.callId === call.callId), 'duplicate-tool-call');
@@ -146,7 +149,15 @@ export function replayAgent(events: AgentEvent[], attempts: number): AgentStatus
       case 'terminal':
         check(runTerminals.includes(event.terminal), 'invalid-run-terminal');
         check(state.tools.every(tool => tool.result), 'unsettled-tool-batch');
-        if (event.terminal === 'completed') check(!state.tools.some(tool => tool.result?.outcome === 'unknown'), 'unknown-tool');
+        if (event.terminal === 'completed') {
+          check(!state.tools.some(tool => tool.result?.outcome === 'unknown'), 'unknown-tool');
+          if (events[0].route.route === 'owner-project-rule') {
+            const [tool] = state.tools, [file] = state.files;
+            check(!attempts.length && state.tools.length === 1 && tool?.attemptId === null
+              && file?.approved && file.admission.callId === tool.callId && file.admission.ruleHash
+              && tool.result?.outcome === 'success' && tool.result.file, 'project-rule-not-settled');
+          } else check(finalReply && state.responses.at(-1)?.attemptId === attempts.at(-1)?.attemptId, 'final-response-required');
+        }
         state.terminal = event.terminal; break;
     }
   }

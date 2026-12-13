@@ -1,16 +1,39 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { rmSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { CaptureRun, DEFAULT_BUDGET } from '@euler/core';
+import { CaptureRun, DEFAULT_BUDGET, sha256 } from '@euler/core';
 import type { ModelReply } from '@euler/core';
-import { createSandbox, createSandboxSession, bindingOf } from '../src/sandbox.ts';
+import { createSandbox, createSandboxSession, bindingOf, resourcesOf } from '../src/sandbox.ts';
 import { drainCaptures } from '../src/capture.ts';
 import { openProbe } from '../src/probe.ts';
 
 const route = { provider: 'synthetic', model: 'capture-fixture', route: 'synthetic-capture', authNamespace: 'synthetic', capability: 'standard' as const };
 
-test('the background run records real job attempts and gives the Verifier a fresh source-tool context', () => {
+test('a started capture cannot lose or replace its authorized budget', () => {
+  const sandbox = createSandbox(), probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+  try {
+    const job = probe.store.queueOwnerCapture(probe.activity, probe.archive.append(randomUUID(), '记住：须保留日志'));
+    const lease = probe.store.claimCaptureJob(probe.activity, job.jobId, DEFAULT_BUDGET, 30000)!;
+    probe.store.startCaptureRun(lease, sha256('capture-config'));
+    const db = new DatabaseSync(resourcesOf(sandbox).store.path);
+    try {
+      db.exec('DROP TRIGGER owned_capture_work_update');
+      assert.throws(() => db.prepare(`UPDATE capture_work SET budget=NULL,budget_hash=NULL,context_limit=NULL,output_reserve=NULL,
+        safety_margin=NULL,max_model_attempts=NULL,max_tool_calls=NULL,max_total_tokens=NULL,wall_clock_ms=NULL,tool_timeout_ms=NULL
+        WHERE job_id=?`).run(job.jobId), /CHECK/);
+      const changed = JSON.stringify({ ...DEFAULT_BUDGET, wallClockMs: DEFAULT_BUDGET.wallClockMs + 1 });
+      db.prepare('UPDATE capture_work SET budget=?,budget_hash=?,wall_clock_ms=wall_clock_ms+1 WHERE job_id=?')
+        .run(changed, sha256(changed), job.jobId);
+      assert.throws(() => probe.store.captureRuntime(lease), /capture-evidence-gap/);
+      assert.throws(() => probe.store.auditStore(probe.activity), /capture-evidence-gap/);
+    } finally { db.close(); }
+  } finally { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
+});
+
+for (const tamperPayload of [false, true])
+test(`the background run records real job attempts and rejects a changed tool identity (payload=${tamperPayload})`, () => {
   const sandbox = createSandbox();
   const probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
   try {
@@ -55,6 +78,22 @@ test('the background run records real job attempts and gives the Verifier a fres
     assert.equal(probe.transport.count, 4);
     assert.doesNotMatch(JSON.stringify(ledger.events), /项目测试应保留完整原始日志/);
     assert.equal(probe.store.registerHostInfo(probe.activity).pending.length, 1);
+    const db = new DatabaseSync(resourcesOf(sandbox).store.path);
+    try {
+      db.exec('DROP TRIGGER immutable_request_events_update');
+      const tool = db.prepare("SELECT * FROM request_events WHERE run_id=? AND step_kind='tool' ORDER BY seq LIMIT 1").get(run.runId)!;
+      assert.equal(tool.attempt_id, ledger.attempts[1]!.attemptId);
+      assert.equal(tool.step_call_id, 'find');
+      for (const field of ['attempt_id','step_phase','step_kind','step_outcome','step_claim_head_id','step_call_id'])
+        assert.throws(() => db.prepare(`UPDATE request_events SET ${field}=NULL WHERE event_id=?`).run(tool.event_id!), /CHECK/);
+      db.prepare("UPDATE request_events SET step_call_id='other' WHERE event_id=?").run(tool.event_id!);
+      if (tamperPayload) {
+        const payload = JSON.stringify({ ...JSON.parse(String(tool.payload)), callId: 'other' });
+        db.prepare('UPDATE request_events SET payload=?,hash=? WHERE event_id=?').run(payload, sha256(payload), tool.event_id!);
+      }
+      assert.throws(() => probe.store.requestStatus(lease.activity, run.runId), /ledger-evidence-gap/);
+      assert.throws(() => probe.store.auditStore(probe.activity), /ledger-evidence-gap/);
+    } finally { db.close(); }
   } finally { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
 });
 

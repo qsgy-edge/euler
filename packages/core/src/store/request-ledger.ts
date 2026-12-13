@@ -68,7 +68,18 @@ export interface RequestAttempt extends AttemptOwnership {
   encoding: 'utf8-json@1'; hashAlgorithm: 'sha256'; adapterVersion: string;
   startedAt: string; finishedAt: string | null; outcome: RequestAttemptOutcome;
 }
+export function captureToolEventId(attemptId: string, callId: string): string {
+  const hash = sha256(`${attemptId}/${callId}`);
+  return `${hash.slice(0,8)}-${hash.slice(8,12)}-4${hash.slice(13,16)}-8${hash.slice(17,20)}-${hash.slice(20,32)}`;
+}
+
+export interface CaptureStep {
+  phase: 'proposer' | 'verifier' | 'historian'; kind: 'response' | 'tool'; source: SourceAck;
+  attemptId: string; route: string; fallbackOrdinal: number; outcome: 'response' | 'protocol' | 'temporary-unavailable';
+  callId: string | null; claimHeadEventId: string | null;
+}
 export interface RequestEvent {
+  step?: CaptureStep;
   eventId: string; runId: string; seq: number; kind: RequestEventKind;
   attemptId: string | null; activityId: string; createdAt: string;
   payload: string; hash: string;

@@ -6,6 +6,7 @@ import test from 'node:test';
 import { API_VERSION, DEFAULT_BUDGET, ProbeSession, sha256 } from '@euler/core';
 import { createSandbox, createSandboxSession, bindingOf, resourcesOf } from '../src/sandbox.ts';
 import { openProbe } from '../src/probe.ts';
+import { completeToolRun } from './support/memory-evolution.ts';
 import { approvedSourceUnit } from './support/source-publication.ts';
 
 test('a verifier can use only the section published to its project, retaining the original source across restart', () => {
@@ -147,9 +148,13 @@ test('tampered capture job lane, budget columns, or episode boundary facts are r
     const db = new DatabaseSync(resourcesOf(sandbox).store.path);
     try {
       db.exec('DROP TRIGGER owned_capture_work_update; DROP TRIGGER immutable_capture_jobs_update');
-      db.prepare('UPDATE capture_work SET max_tool_calls=max_tool_calls+1 WHERE job_id=?').run(queued.jobId);
-      assert.throws(() => probe.store.searchCaptureSources(lease, '原始日志'), /capture-evidence-gap/);
-      db.prepare('UPDATE capture_work SET max_tool_calls=? WHERE job_id=?').run(DEFAULT_BUDGET.maxToolCalls, queued.jobId);
+      for (const column of ['context_limit','output_reserve','safety_margin','max_model_attempts',
+        'max_tool_calls','max_total_tokens','wall_clock_ms','tool_timeout_ms']) {
+        db.prepare(`UPDATE capture_work SET ${column}=${column}+1 WHERE job_id=?`).run(queued.jobId);
+        assert.throws(() => probe.store.captureRuntime(lease), /capture-evidence-gap/);
+        assert.throws(() => probe.store.searchCaptureSources(lease, '原始日志'), /capture-evidence-gap/);
+        db.prepare(`UPDATE capture_work SET ${column}=${column}-1 WHERE job_id=?`).run(queued.jobId);
+      }
       probe.store.searchCaptureSources(lease, '原始日志');
       probe.store.expandCaptureSource(lease, { ref: source, offset: 0, limit: 4096 });
       db.prepare("UPDATE capture_jobs SET lane='normal-capture' WHERE job_id=?").run(queued.jobId);
@@ -157,6 +162,33 @@ test('tampered capture job lane, budget columns, or episode boundary facts are r
       db.prepare("UPDATE capture_jobs SET lane='owner-untyped' WHERE job_id=?").run(queued.jobId);
     } finally { db.close(); }
     assert.equal(probe.store.completeCaptureVerification(lease, { result: 'pass', evidence: [source] }).stage, 'complete');
+    const damaged = new DatabaseSync(resourcesOf(sandbox).store.path);
+    try { damaged.prepare('UPDATE capture_work SET wall_clock_ms=wall_clock_ms+1 WHERE job_id=?').run(queued.jobId); }
+    finally { damaged.close(); }
+    assert.throws(() => probe.store.auditStore(probe.activity), /capture-evidence-gap/);
+  } finally { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
+});
+
+test('a successful tool alone cannot use the no-model project rule completion exception', () => {
+  const sandbox = createSandbox();
+  const probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+  try {
+    const session = new ProbeSession(probe.store, probe.activity,
+      { version: API_VERSION, binding: bindingOf(sandbox), source: probe.archive, transport: probe.transport }, DEFAULT_BUDGET);
+    try {
+      const prepared = session.prepare(randomUUID(), '设为项目规则：检查日志');
+      const event = (value: Parameters<typeof probe.store.appendAgentEvent>[2]) => probe.store.appendAgentEvent(probe.activity, session.runId, value);
+      event({ kind: 'opened', route: { provider: 'synthetic', model: 'none', route: 'owner-project-rule', authNamespace: 'synthetic' } });
+      event({ kind: 'input', source: prepared.input, mode: 'steer' });
+      event({ kind: 'admitted', eventIds: [prepared.input.eventId] });
+      event({ kind: 'bound', assemblyId: prepared.assemblyId, eventIds: [prepared.input.eventId] });
+      const callId = randomUUID(), argumentsHash = sha256('{}');
+      event({ kind: 'project-rule', source: prepared.input, callId, argumentsHash });
+      event({ kind: 'tool-started', callId });
+      const source = probe.archive.append(randomUUID(), 'ok', 'tool');
+      event({ kind: 'tool-result', result: { callId, argumentsHash, executionState: 'started', outcome: 'success', errorClass: null, source } });
+      assert.throws(() => event({ kind: 'terminal', terminal: 'completed' }), /project-rule-not-settled/);
+    } finally { session.close(); }
   } finally { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
 });
 
@@ -164,7 +196,7 @@ test('episode verification enforces typed run terminal and successful tool outco
   const sandbox = createSandbox();
   const probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
   try {
-    const budget = { ...DEFAULT_BUDGET, maxToolCalls: 16, maxTotalTokens: 65536, contextLimit: 32768 };
+    const budget = { ...DEFAULT_BUDGET, maxModelAttempts: 2, maxToolCalls: 16, maxTotalTokens: 65536, contextLimit: 32768 };
     const session = new ProbeSession(probe.store, probe.activity,
       { version: API_VERSION, binding: bindingOf(sandbox), source: probe.archive, transport: probe.transport }, budget);
     let toolSource!: ReturnType<typeof probe.archive.append>;
@@ -181,7 +213,8 @@ test('episode verification enforces typed run terminal and successful tool outco
       event({ kind: 'tool-started', callId });
       toolSource = probe.archive.append(randomUUID(), JSON.stringify({ callId, outcome: 'success', modelResult: 'build-ok' }), 'tool');
       event({ kind: 'tool-result', result: { callId, argumentsHash, executionState: 'started', outcome: 'success', errorClass: null, source: toolSource } });
-      event({ kind: 'terminal', terminal: 'completed' });
+      assert.throws(() => event({ kind: 'terminal', terminal: 'completed' }), /final-response-required/);
+      completeToolRun(probe, session);
     } finally { session.close(); }
     const job = probe.store.queueCaptureBoundary(probe.activity, session.runId)!;
     let lease = probe.store.claimCaptureJob(probe.activity, job.jobId, budget, 30000)!;
@@ -205,52 +238,70 @@ test('episode verification enforces typed run terminal and successful tool outco
   } finally { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
 });
 
-test('episode verification rejects a corrupted transcript with completed terminal and unknown tool outcome', () => {
-  const sandbox = createSandbox();
-  const probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
-  try {
-    const budget = { ...DEFAULT_BUDGET, maxToolCalls: 16, maxTotalTokens: 65536, contextLimit: 32768 };
-    const session = new ProbeSession(probe.store, probe.activity,
-      { version: API_VERSION, binding: bindingOf(sandbox), source: probe.archive, transport: probe.transport }, budget);
-    let toolSource!: ReturnType<typeof probe.archive.append>;
+for (const fault of ['unknown tool outcome', 'missing final reply', 'truncated reply', 'contradictory finish reason'] as const)
+  test(`episode verification rejects a corrupted transcript with completed terminal and ${fault}`, () => {
+    const sandbox = createSandbox();
+    const probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
     try {
-      const prepared = session.prepare(randomUUID(), '执行构建并记录观察结果');
-      const event = (value: Parameters<typeof probe.store.appendAgentEvent>[2]) => probe.store.appendAgentEvent(probe.activity, session.runId, value);
-      event({ kind: 'opened', route: { provider: 'synthetic', model: 'none', route: 'local-counting', authNamespace: 'synthetic' } });
-      event({ kind: 'input', source: prepared.input, mode: 'steer' });
-      event({ kind: 'admitted', eventIds: [prepared.input.eventId] });
-      event({ kind: 'bound', assemblyId: prepared.assemblyId, eventIds: [prepared.input.eventId] });
-      const receipt = session.dispatch(prepared), okCall = randomUUID(), unknownCall = randomUUID(), argumentsHash = sha256(JSON.stringify({ query: 'logs' }));
-      const response = probe.archive.append(randomUUID(), JSON.stringify({
-        text: '', calls: [{ callId: okCall, name: 'source.search', argumentsHash }, { callId: unknownCall, name: 'source.search', argumentsHash }], stop: 'tools',
-      }), 'assistant');
-      event({ kind: 'response', attemptId: receipt.attemptId, source: response,
-        calls: [{ callId: okCall, name: 'source.search', argumentsHash }, { callId: unknownCall, name: 'source.search', argumentsHash }] });
-      event({ kind: 'tool-started', callId: okCall });
-      toolSource = probe.archive.append(randomUUID(), JSON.stringify({ callId: okCall, outcome: 'success', modelResult: 'build-ok' }), 'tool');
-      event({ kind: 'tool-result', result: { callId: okCall, argumentsHash, executionState: 'started', outcome: 'success', errorClass: null, source: toolSource } });
-      event({ kind: 'tool-started', callId: unknownCall });
-      const secondSource = probe.archive.append(randomUUID(), JSON.stringify({ callId: unknownCall, outcome: 'success', modelResult: 'step-2' }), 'tool');
-      event({ kind: 'tool-result', result: { callId: unknownCall, argumentsHash, executionState: 'started', outcome: 'success', errorClass: null, source: secondSource } });
-      event({ kind: 'terminal', terminal: 'completed' });
-    } finally { session.close(); }
-    const job = probe.store.queueCaptureBoundary(probe.activity, session.runId)!;
-    let lease = probe.store.claimCaptureJob(probe.activity, job.jobId, budget, 30000)!;
-    probe.store.captureProposedMemory(lease, { type: 'episode', content: '本轮构建观察通过' });
-    lease = probe.store.claimCaptureJob(probe.activity, job.jobId, budget, 30000)!;
-    probe.store.searchCaptureSources(lease, 'build-ok');
-    probe.store.expandCaptureSource(lease, { ref: toolSource, offset: 0, limit: 4096 });
-    const db = new DatabaseSync(resourcesOf(sandbox).store.path);
-    try {
-      db.exec('DROP TRIGGER immutable_request_events_update');
-      const rows = db.prepare("SELECT event_id,payload FROM request_events WHERE run_id=? AND agent_kind='tool-result' ORDER BY seq").all(session.runId);
-      const second = rows[1]!;
-      const forged = JSON.parse(String(second.payload));
-      forged.event.result.outcome = 'unknown';
-      const payload = JSON.stringify(forged);
-      db.prepare("UPDATE request_events SET tool_outcome='unknown',payload=?,hash=? WHERE event_id=?")
-        .run(payload, sha256(payload), second.event_id!);
-    } finally { db.close(); }
-    assert.throws(() => probe.store.completeCaptureVerification(lease, { result: 'pass', evidence: [toolSource] }), /unknown-tool/);
-  } finally { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
-});
+      const budget = { ...DEFAULT_BUDGET, maxModelAttempts: 2, maxToolCalls: 16, maxTotalTokens: 65536, contextLimit: 32768 };
+      const session = new ProbeSession(probe.store, probe.activity,
+        { version: API_VERSION, binding: bindingOf(sandbox), source: probe.archive, transport: probe.transport }, budget);
+      let toolSource!: ReturnType<typeof probe.archive.append>;
+      let attemptId!: string;
+      try {
+        const prepared = session.prepare(randomUUID(), '执行构建并记录观察结果');
+        const event = (value: Parameters<typeof probe.store.appendAgentEvent>[2]) => probe.store.appendAgentEvent(probe.activity, session.runId, value);
+        event({ kind: 'opened', route: { provider: 'synthetic', model: 'none', route: 'local-counting', authNamespace: 'synthetic' } });
+        event({ kind: 'input', source: prepared.input, mode: 'steer' });
+        event({ kind: 'admitted', eventIds: [prepared.input.eventId] });
+        event({ kind: 'bound', assemblyId: prepared.assemblyId, eventIds: [prepared.input.eventId] });
+        const receipt = session.dispatch(prepared), okCall = randomUUID(), unknownCall = randomUUID(), argumentsHash = sha256(JSON.stringify({ query: 'logs' }));
+        attemptId = receipt.attemptId;
+        const response = probe.archive.append(randomUUID(), JSON.stringify({
+          text: '', calls: [{ callId: okCall, name: 'source.search', argumentsHash }, { callId: unknownCall, name: 'source.search', argumentsHash }], stop: 'tools',
+        }), 'assistant');
+        event({ kind: 'response', attemptId: receipt.attemptId, source: response,
+          calls: [{ callId: okCall, name: 'source.search', argumentsHash }, { callId: unknownCall, name: 'source.search', argumentsHash }] });
+        event({ kind: 'tool-started', callId: okCall });
+        toolSource = probe.archive.append(randomUUID(), JSON.stringify({ callId: okCall, outcome: 'success', modelResult: 'build-ok' }), 'tool');
+        event({ kind: 'tool-result', result: { callId: okCall, argumentsHash, executionState: 'started', outcome: 'success', errorClass: null, source: toolSource } });
+        event({ kind: 'tool-started', callId: unknownCall });
+        const secondSource = probe.archive.append(randomUUID(), JSON.stringify({ callId: unknownCall, outcome: 'success', modelResult: 'step-2' }), 'tool');
+        event({ kind: 'tool-result', result: { callId: unknownCall, argumentsHash, executionState: 'started', outcome: 'success', errorClass: null, source: secondSource } });
+        if (fault === 'missing final reply') event({ kind: 'terminal', terminal: 'failed' });
+        else if (fault === 'truncated reply') {
+          const final = session.dispatch(session.prepare(randomUUID(), '总结本轮工具结果'));
+          const source = probe.archive.append(randomUUID(), JSON.stringify({ text: '未完', calls: [], stop: 'length' }), 'assistant');
+          event({ kind: 'response', attemptId: final.attemptId, source, calls: [] });
+          event({ kind: 'terminal', terminal: 'needs-input' });
+        } else completeToolRun(probe, session);
+      } finally { session.close(); }
+      const job = probe.store.queueCaptureBoundary(probe.activity, session.runId, attemptId)!;
+      let lease = probe.store.claimCaptureJob(probe.activity, job.jobId, budget, 30000)!;
+      probe.store.captureProposedMemory(lease, { type: 'episode', content: '本轮构建观察通过' });
+      lease = probe.store.claimCaptureJob(probe.activity, job.jobId, budget, 30000)!;
+      probe.store.searchCaptureSources(lease, 'build-ok');
+      probe.store.expandCaptureSource(lease, { ref: toolSource, offset: 0, limit: 4096 });
+      const db = new DatabaseSync(resourcesOf(sandbox).store.path);
+      try {
+        db.exec('DROP TRIGGER immutable_request_events_update');
+        const forge = (where: string, change: string) => {
+          const row = db.prepare(`SELECT event_id FROM request_events WHERE run_id=? AND ${where} ORDER BY seq DESC LIMIT 1`).get(session.runId)!;
+          const { payload } = db.prepare(`UPDATE request_events SET ${change} WHERE event_id=? RETURNING payload`).get(row.event_id!)!;
+          db.prepare('UPDATE request_events SET hash=? WHERE event_id=?').run(sha256(String(payload)), row.event_id!);
+        };
+        if (fault === 'unknown tool outcome')
+          forge("agent_kind='tool-result'", "tool_outcome='unknown',payload=json_set(payload,'$.event.result.outcome','unknown')");
+        else if (fault === 'contradictory finish reason')
+          forge("kind='model/request-attempt-finished@v1'", "payload=json_set(payload,'$.usage',json_object('count',1,'finishReason','length'))");
+        else {
+          if (fault === 'truncated reply') forge("agent_kind='response'", "response_stop='end',payload=json_set(payload,'$.event.stop','end')");
+          forge("agent_kind='terminal'", "agent_terminal='completed',payload=json_set(payload,'$.event.terminal','completed')");
+        }
+      } finally { db.close(); }
+      const error = fault === 'missing final reply' ? /final-response-required/ : fault === 'unknown tool outcome' ? /unknown-tool/ : /ledger-evidence-gap/;
+      assert.throws(() => probe.store.completeCaptureVerification(lease, { result: 'pass', evidence: [toolSource] }), error);
+      assert.throws(() => probe.store.queueCaptureBoundary(probe.activity, session.runId), error);
+      assert.throws(() => probe.store.auditStore(probe.activity), error);
+    } finally { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
+  });

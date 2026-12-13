@@ -9,7 +9,7 @@ import { createSandbox, createSandboxSession, bindingOf } from '../src/sandbox.t
 import { openProbe } from '../src/probe.ts';
 import { backupSandbox } from '../src/backup.ts';
 import { runBackupCli } from './support/backup-cli.ts';
-import { compareCandidate, evolutionBudget, verifiedCandidate } from './support/memory-evolution.ts';
+import { compareCandidate, evolutionBudget, observedTask, verifiedCandidate } from './support/memory-evolution.ts';
 import { approvedSourceUnit, saveApprovedProposal } from './support/source-publication.ts';
 
 const evidence = new Map<string, string>();
@@ -102,6 +102,50 @@ test('a comparison cannot be moved to a different head of the same claim', t => 
   } finally { probe.store.close(); discardFixture(sandbox.root); }
 });
 
+test('file inventory remains available for recovery when a non-file run loses its received attempt', t => {
+  const sandbox = fixture(t.name), probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+  try {
+    const task = observedTask(probe, sandbox, [], 'completed');
+    damage(sandbox.root, 'request_attempts', db => {
+      assert.equal(db.prepare("UPDATE request_attempts SET outcome='unknown-sent' WHERE run_id=?").run(task.runId).changes, 1);
+    });
+    assert.deepEqual(probe.store.maintenanceStatus().controlledFiles, []);
+    assert.throws(() => probe.store.auditStore(probe.activity), /ledger-evidence-gap/);
+  } finally { probe.store.close(); discardFixture(sandbox.root); }
+});
+
+test('a fast-lane retry cannot activate after losing its typed job range', t => {
+  const sandbox = fixture(t.name), probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+  try {
+    const input = probe.archive.append(randomUUID(), '记住决定：运行时固定为 Node 24');
+    assert.equal(probe.store.rememberMemory(probe.activity, { input, hostInfo: 'unavailable' }).reason, 'host-info-unavailable');
+    damage(sandbox.root, 'capture_job_sources', db => {
+      db.exec('DROP TRIGGER immutable_capture_job_sources_delete');
+      assert.equal(db.prepare('DELETE FROM capture_job_sources WHERE source_event_id=?').run(input.eventId).changes, 1);
+    });
+    assert.throws(() => probe.store.rememberMemory(probe.activity, { input, hostInfo: 'durable' }), /capture-evidence-gap/);
+  } finally { probe.store.close(); discardFixture(sandbox.root); }
+});
+
+test('audit rejects a completed comparison rewound to the previous peer', t => {
+  const sandbox = fixture(t.name), probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+  try {
+    verifiedCandidate(probe, '本项目保留原始日志');
+    verifiedCandidate(probe, '本项目记录结构化日志');
+    const job = verifiedCandidate(probe, '本项目保存原始日志');
+    probe.store.promoteMemory(probe.activity, job.record!.recordId, job.record!);
+    const previous = compareCandidate(probe, job.jobId, 'distinct');
+    assert.equal(previous.stage, 'comparing');
+    const lease = probe.store.claimCaptureJob(probe.activity, job.jobId, evolutionBudget, 30000)!;
+    assert.equal(probe.store.completeCaptureVerification(lease, { result: 'evidence-gap', evidence: [] }).stage, 'blocked');
+    probe.store.auditStore(probe.activity);
+    damage(sandbox.root, 'capture_work', db => {
+      assert.equal(db.prepare('UPDATE capture_work SET comparison_event_id=? WHERE job_id=?').run(previous.record!.headEventId, job.jobId).changes, 1);
+    });
+    assert.throws(() => probe.store.auditStore(probe.activity), /comparison-evidence-gap/);
+  } finally { probe.store.close(); discardFixture(sandbox.root); }
+});
+
 test('audit rejects a capture work comparison linked to an unrelated event', t => {
   const sandbox = fixture(t.name), probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
   try {
@@ -110,12 +154,73 @@ test('audit rejects a capture work comparison linked to an unrelated event', t =
     const second = verifiedCandidate(probe, '本项目保存原始日志');
     probe.store.promoteMemory(probe.activity, second.record!.recordId, second.record!);
     damage(sandbox.root, 'capture_work', db => {
+      for (const column of ['comparison_event_id', 'expected_head_id', 'record_id'])
+        assert.throws(() => db.prepare(`UPDATE capture_work SET ${column}=NULL WHERE job_id=?`).run(second.jobId), /CHECK/);
       const event = db.prepare("SELECT event_id FROM memory_events WHERE record_id=? AND kind='capture'").get(second.record!.recordId)!;
       assert.equal(db.prepare("UPDATE capture_work SET comparison_event_id=? WHERE job_id=? AND stage='comparing'").run(event.event_id!, second.jobId).changes, 1);
     });
     assert.throws(() => probe.store.auditStore(probe.activity), /comparison-evidence-gap/);
   } finally { probe.store.close(); discardFixture(sandbox.root); }
 });
+
+for (const field of ['record_id','expanded_offset','expanded_limit','coordinator_pid'] as const)
+  test(`SQLite rejects a missing capture or fence counterpart: ${field}`, t => {
+    const sandbox = fixture(t.name), probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+    try {
+      const job = verifiedCandidate(probe, '本项目保留原始日志');
+      const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'));
+      try {
+        db.function('euler_store_writer', () => 1);
+        if (field === 'coordinator_pid') {
+          assert.throws(() => db.prepare(`UPDATE owner_fences SET state='closing',coordinator='c',coordinator_pid=NULL,
+            coordinator_incarnation='i',coordinator_started_at='t',coordinator_stream=?,coordinator_activity=?`)
+            .run(probe.activity.streamId, probe.activity.id), /CHECK/);
+        } else if (field === 'record_id') {
+          db.exec('DROP TRIGGER immutable_capture_jobs_update');
+          assert.throws(() => db.prepare("UPDATE capture_jobs SET status='captured',record_id=?,target_record_id=NULL WHERE job_id=?")
+            .run(job.record!.recordId, job.jobId), /CHECK/);
+        } else {
+          assert.throws(() => db.prepare(`UPDATE capture_work_sources SET ${field}=NULL WHERE job_id=? AND expanded=1`).run(job.jobId), /CHECK/);
+        }
+      } finally { db.close(); }
+    } finally { probe.close(); discardFixture(sandbox.root); }
+  });
+
+test('audit and read reject a missing typed job range even before claiming work', t => {
+  const sandbox = fixture(t.name), probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+  try {
+    const job = probe.store.queueOwnerCapture(probe.activity, probe.archive.append(randomUUID(), '记住：保留日志'));
+    damage(sandbox.root, 'capture_job_sources', db => {
+      db.exec('DROP TRIGGER immutable_capture_job_sources_delete');
+      assert.equal(db.prepare('DELETE FROM capture_job_sources WHERE job_id=?').run(job.jobId).changes, 1);
+    });
+    assert.throws(() => probe.store.readCaptureJob(probe.activity, job.jobId), /capture-evidence-gap/);
+    assert.throws(() => probe.store.auditStore(probe.activity), /capture-evidence-gap/);
+  } finally { probe.store.close(); discardFixture(sandbox.root); }
+});
+
+for (const fault of ['event', 'run', 'both', 'missing event'] as const)
+  test(`ordinary verification rejects invalid pass evidence: ${fault}`, t => {
+    const sandbox = fixture(t.name), probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+    try {
+      const record = verifiedCandidate(probe, '本项目保留原始日志').record!;
+      damage(sandbox.root, 'memory_events', db => {
+        if (fault === 'missing event') {
+          rewriteMemoryEventPayload(db, record.headEventId, payload => { payload.kind = 'capture'; }, ",kind='capture',verification_run_id=NULL");
+          return;
+        }
+        if (fault !== 'run') rewriteMemoryEventPayload(db, record.headEventId, payload => { payload.evidence = []; });
+        if (fault !== 'event') {
+          db.exec('DROP TRIGGER immutable_verification_runs_update; DROP TRIGGER immutable_verification_evidence_delete');
+          assert.equal(db.prepare("UPDATE verification_runs SET evidence_json='[]',evidence_hash=? WHERE run_id=?")
+            .run(createHash('sha256').update('[]').digest('hex'), record.verificationRunId).changes, 1);
+          assert.equal(db.prepare('DELETE FROM verification_evidence WHERE run_id=?').run(record.verificationRunId).changes, 1);
+        }
+      });
+      assert.throws(() => probe.store.readMemory(probe.activity, record.recordId), /verification-evidence-gap/);
+      assert.throws(() => probe.store.auditStore(probe.activity), /verification-evidence-gap/);
+    } finally { probe.store.close(); discardFixture(sandbox.root); }
+  });
 
 test('audit rejects workspace membership whose owner disagrees with its project', t => {
   const sandbox = fixture(t.name), probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
@@ -456,24 +561,27 @@ test('flipping a request_events row kind to run-sealed with nulled facts fails c
   } finally { probe.store.close(); discardFixture(sandbox.root); }
 });
 
-test('audit rejects a foreign raw source in capture_work_sources on a comparing job', t => {
-  const sandbox = fixture(t.name), probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
-  try {
-    const first = verifiedCandidate(probe, '本项目保留原始日志').record!;
-    probe.store.promoteMemory(probe.activity, first.recordId, first);
-    const second = verifiedCandidate(probe, '本项目保存原始日志');
-    probe.store.promoteMemory(probe.activity, second.record!.recordId, second.record!);
-    const foreign = probe.archive.append(randomUUID(), '不属于本次比较的无关原始记录');
-    const refJson = JSON.stringify(foreign);
-    const len = Array.from('不属于本次比较的无关原始记录').length;
-    const digest = createHash('sha256').update(JSON.stringify([second.jobId, 0, foreign.binding.sessionId, foreign.eventId, null, 0, len, refJson])).digest('hex');
-    damage(sandbox.root, 'capture_work_sources', db => {
-      db.prepare('INSERT INTO capture_work_sources VALUES (?,?,?,?,?,?,?,0,NULL,NULL,?,?,NULL)')
-        .run(second.jobId, 0, foreign.binding.sessionId, foreign.eventId, null, 0, len, refJson, digest);
-    });
-    assert.throws(() => probe.store.auditStore(probe.activity), /capture-evidence-gap/);
-  } finally { probe.store.close(); discardFixture(sandbox.root); }
-});
+for (const origin of ['foreign','non-current peer'] as const)
+  test(`audit rejects a ${origin} raw source in capture_work_sources on a comparing job`, t => {
+    const sandbox = fixture(t.name), probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+    try {
+      const peers = [verifiedCandidate(probe, '本项目保留原始日志'), verifiedCandidate(probe, '本项目记录结构化日志')];
+      const second = verifiedCandidate(probe, '本项目保存原始日志');
+      probe.store.promoteMemory(probe.activity, second.record!.recordId, second.record!);
+      const lease = probe.store.claimCaptureJob(probe.activity, second.jobId, evolutionBudget, 30000)!;
+      const current = probe.store.captureComparison(lease)!.peer;
+      const foreign = origin === 'foreign' ? probe.archive.append(randomUUID(), '无关记录')
+        : peers.find(peer => peer.record!.recordId !== current.recordId)!.source;
+      const refJson = JSON.stringify(foreign);
+      const len = Array.from(probe.archive.read(foreign).text).length;
+      const digest = createHash('sha256').update(JSON.stringify([second.jobId, 0, foreign.binding.sessionId, foreign.eventId, null, 0, len, refJson])).digest('hex');
+      damage(sandbox.root, 'capture_work_sources', db => {
+        db.prepare('INSERT INTO capture_work_sources VALUES (?,?,?,?,?,?,?,0,NULL,NULL,?,?,NULL)')
+          .run(second.jobId, 0, foreign.binding.sessionId, foreign.eventId, null, 0, len, refJson, digest);
+      });
+      assert.throws(() => probe.store.auditStore(probe.activity), /capture-evidence-gap/);
+    } finally { probe.store.close(); discardFixture(sandbox.root); }
+  });
 
 test('dropping a corroboration source from forget suppression payload JSON cannot bypass typed suppression', t => {
   const sandbox = fixture(t.name);

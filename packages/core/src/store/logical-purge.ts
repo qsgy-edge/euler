@@ -21,7 +21,7 @@ export const PURGE_DATABASE_INVENTORY = {
     'store_recovery_events', 'store_recovery_sessions', 'store_recovery_reads', 'store_recovered_owners', 'store_recovery_owner_seals', 'store_owner_issues', 'execution_streams', 'execution_events', 'controlled_file_writes', 'file_versions', 'file_version_reads'],
   content: ['owner_policies', 'project_rule_publications', 'session_project_bindings', 'intent_events', 'intent_heads', 'memory_discovery_grants', 'memory_discovery_projects',
     'memory_discovery_targets', 'request_source_grants', 'request_assembly_memories', 'source_query_receipts', 'memory_records', 'memory_revisions', 'memory_applicability',
-    'capture_scope_sources', 'capture_scope_resolutions', 'capture_jobs', 'compartments', 'capture_work_sources', 'capture_work', 'provenance_refs', 'memory_heads', 'comparison_peers', 'memory_events',
+    'capture_scope_sources', 'capture_scope_resolutions', 'capture_jobs', 'capture_job_sources', 'compartments', 'capture_work_sources', 'capture_work', 'provenance_refs', 'memory_heads', 'comparison_peers', 'memory_events',
     'host_presentations', 'presentation_targets', 'pending_operations', 'host_operation_delivery', 'activation_batches',
     'projection_jobs', 'host_info_batches', 'source_appends', 'source_units', 'source_projection_jobs', 'search_documents',
     'search_projection_jobs', 'feedback_events', 'verification_runs', 'conflict_sets', 'conflict_members',
@@ -34,7 +34,7 @@ const identities: Record<string, readonly string[]> = {
   project_rule_publications: ['publication_id'], intent_events: ['event_id'], intent_heads: [],
   memory_discovery_grants: ['grant_id'], memory_discovery_projects: [], memory_discovery_targets: [],
   request_source_grants: ['event_id'], request_assembly_memories: ['assembly_id'], source_query_receipts: ['query_id'], memory_records: ['record_id'],
-  memory_revisions: ['record_id', 'revision_id'], memory_applicability: [], capture_jobs: ['job_id'],
+  memory_revisions: ['record_id', 'revision_id'], memory_applicability: [], capture_jobs: ['job_id'], capture_job_sources: ['job_id'],
   capture_scope_sources: ['job_id'], capture_scope_resolutions: ['job_id'], compartments: ['job_id'], capture_work_sources: ['job_id'], capture_work: ['job_id'], provenance_refs: ['ref_id'], memory_heads: ['record_id'],
   memory_events: ['event_id', 'record_id'], comparison_peers: [], host_presentations: ['presentation_id', 'operation_id', 'token'],
   presentation_targets: ['presentation_id', 'update_event_id'], pending_operations: ['operation_id'],
@@ -886,7 +886,7 @@ function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected:
     }
     for (const row of runs.values()) if (ownedIntents.has(row.intent_event_id)) ledgerRuns.add(String(row.run_id));
     for (const row of rows.get('capture_jobs')!) {
-      const job = JSON.parse(String(row.payload)), assignment = work.get(row.job_id), run = runs.get(assignment?.run_id);
+      const job = JSON.parse(String(row.payload)), assignment = work.get(row.job_id), run = assignment && runs.get(assignment.run_id);
       if (run?.owner_kind === 'job' && run.owner_id === row.job_id && (recordIds.has(assignment!.record_id!)
         || attributed(job.source) || job.range?.some(attributed))) ledgerRuns.add(String(run.run_id));
     }
@@ -1117,7 +1117,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
   for (const [table, tableRows] of rows) for (const column of identities[table] ?? []) {
     // Job and attempt IDs deliberately name their archived output. Other object
     // kinds cannot acquire a source event merely by sharing its UUID.
-    if (column === 'job_id' && ['capture_jobs', 'capture_work', 'capture_work_sources', 'compartments'].includes(table)
+    if (column === 'job_id' && ['capture_jobs', 'capture_job_sources', 'capture_work', 'capture_work_sources', 'compartments'].includes(table)
       || table === 'request_attempts' && column === 'attempt_id') continue;
     for (const row of tableRows) if (typeof row[column] === 'string' && allSources.has(row[column] as string))
       qualifiedSources.set(row[column] as string, allSources.get(row[column] as string)!);
@@ -1796,7 +1796,10 @@ export function applyLogicalPurge(db: DatabaseSync, plan: PurgePlan): void {
     }
   }
   for (const run of plan.selected.get('request_runs') ?? []) {
-    db.prepare(`UPDATE request_events SET payload=NULL,hash=NULL,agent_kind=NULL,agent_terminal=NULL,
+    // Keep the model ledger link for subsequent attempt rotation, not the response or capture output links.
+    db.prepare(`UPDATE request_events SET payload=NULL,hash=NULL,attempt_id=CASE WHEN kind IN ('agent/event@v1','capture/step@v1') THEN NULL ELSE attempt_id END,
+      agent_kind=NULL,agent_terminal=NULL,response_stop=NULL,
+      step_phase=NULL,step_kind=NULL,step_outcome=NULL,step_claim_head_id=NULL,step_call_id=NULL,step_fallback_ordinal=NULL,
       agent_route=NULL,file_observed=NULL,tool_outcome=NULL,source_owner=NULL,
       source_event_id=NULL,discovery_grant_id=NULL,cache_epoch=NULL,guidance_only=NULL,reconciliation=NULL WHERE run_id=?`).run(run.run_id!);
     db.prepare(`UPDATE request_assemblies SET route=NULL,model=NULL,policy_hash=NULL,estimator=NULL,identity_hash=NULL,

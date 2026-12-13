@@ -147,5 +147,7 @@ try {
   const unrelated = archive.append(randomUUID(), JSON.stringify({ id: 'mem-13', text: `prefix-${target.recordId}-suffix` }));
   store.drainSearchProjection(activity);
   deliverMemoryInfo(sandbox, probe);
-  console.log(JSON.stringify({ recordId: target.recordId, otherId: records[1]!.recordId, target, related, unrelated, unrelatedBinding, receipts, documents }));
+  if (scenario === 'budget') probe.session.prepare(randomUUID(), 'Use the selected memory.', [target]);
+  const targetRunId = scenario === 'budget' ? probe.session.runId : undefined;
+  console.log(JSON.stringify({ recordId: target.recordId, targetRunId, otherId: records[1]!.recordId, target, related, unrelated, unrelatedBinding, receipts, documents }));
 } finally { probe.close(); }

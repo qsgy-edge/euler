@@ -17,7 +17,7 @@ function setup(scenario: string) {
     const historian = spawnSync(process.execPath, ['apps/cli/src/main.ts', 'historian', '--sandbox', sandbox.root], { encoding: 'utf8' });
     assert.equal(historian.status, 0, historian.stderr);
   }
-  if (scenario === 'integrity') {
+  if (scenario === 'integrity' || scenario === 'budget') {
     const run = spawnSync(process.execPath, ['apps/cli/src/main.ts', 'run', '--sandbox', sandbox.root], { encoding: 'utf8' });
     assert.equal(run.status, 0, run.stderr);
   }
@@ -254,16 +254,26 @@ test('a normal runtime explains the independent maintenance entry without openin
 });
 
 test('shared budget_hash does not pull an unrelated request_run into purge closure', () => {
-  const { sandbox, fixture, store, coordinator } = setup('integrity');
+  const { sandbox, fixture, store, coordinator } = setup('budget');
   const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'));
   try {
-    const runsBefore = db.prepare('SELECT run_id,budget_hash,redacted FROM request_runs ORDER BY rowid').all();
-    assert.ok(runsBefore.length >= 2);
-    assert.ok(runsBefore.some((a, i) => runsBefore.some((b, j) => i !== j && a.budget_hash === b.budget_hash)));
-    const carriers = () => readPurgeCarriers(sandbox, store, coordinator);
-    const preview = store.previewPurge(coordinator, fixture.recordId, carriers());
-    const selectedRuns = preview.manifest.database.find(item => item.table === 'request_runs')?.count ?? 0;
-    assert.ok(selectedRuns < runsBefore.length, `expected unrelated run excluded, got ${selectedRuns}/${runsBefore.length}`);
-    store.cancelPurge(coordinator);
+    const run = db.prepare('SELECT rowid,run_id,budget_hash,redacted FROM request_runs WHERE run_id=?');
+    const target = fixture.targetRunId;
+    const dispatched = db.prepare('SELECT DISTINCT run_id FROM request_attempts').all();
+    assert.equal(dispatched.length, 1);
+    const unrelated = dispatched[0]!.run_id!;
+    const before = run.get(target)!, other = run.get(unrelated)!;
+    assert.notEqual(target, unrelated);
+    assert.equal(before.redacted, 0);
+    assert.equal(other.redacted, 0);
+    assert.ok(before.budget_hash && before.budget_hash === other.budget_hash);
+    const carriers = readPurgeCarriers(sandbox, store, coordinator);
+    const preview = store.previewPurge(coordinator, fixture.recordId, carriers);
+    const selected = preview.manifest.database.find(item => item.table === 'request_runs')!.rows;
+    assert.deepEqual(selected.map(row => [row.rowid, row.action]), [[before.rowid, 'redact-ledger']]);
+    store.acknowledgePurgePresentation(coordinator, preview.token, preview.digest);
+    assert.equal(store.commitPurge(coordinator, store.receivePurgeInput(coordinator, preview.phrase), preview.token, carriers).status, 'logical-commit');
+    assert.equal(run.get(target)?.redacted, 1);
+    assert.deepEqual(run.get(unrelated), other);
   } finally { db.close(); store.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
 });
