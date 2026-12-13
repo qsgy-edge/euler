@@ -4773,29 +4773,50 @@ export class ProbeStore {
         .run(now + leaseMs, token, activity.id, this.#storeId, activity.epoch);
       check(claim.changes === 1, 'projection-lease-busy');
     });
-    return this.withActivity(activity, () => {
-      check(this.#db.prepare('SELECT 1 FROM owner_activities WHERE id=? AND projection_token=? AND projection_until>?')
-        .get(activity.id, token, Date.now()), 'projection-lease-stale');
-      const result = apply();
-      const release = this.#db.prepare(`UPDATE owner_activities SET projection_until=NULL,projection_token=NULL
-        WHERE id=? AND projection_token=? AND projection_until>?`).run(activity.id, token, Date.now());
-      check(release.changes === 1, 'projection-lease-stale');
-      return result;
+    // A live worker rolls its writes back to a savepoint and gives up just its
+    // own token. Process death leaves the durable claim for expiry/takeover.
+    const outcome = this.withActivity(activity, () => {
+      const claim = this.#db.prepare('SELECT projection_until FROM owner_activities WHERE id=? AND projection_token=?')
+        .get(activity.id, token);
+      check(claim, 'projection-lease-stale');
+      const until = Number(claim.projection_until);
+      try {
+        const value = this.#transaction(() => {
+          check(Date.now() < until, 'projection-lease-stale');
+          const result = apply();
+          check(Date.now() < until, 'projection-lease-stale');
+          return result;
+        });
+        return { ok: true as const, value };
+      } catch (error) {
+        return { ok: false as const, error };
+      } finally {
+        check(this.#db.prepare(`UPDATE owner_activities SET projection_until=NULL,projection_token=NULL
+          WHERE id=? AND projection_token=?`).run(activity.id, token).changes === 1, 'projection-lease-stale');
+      }
     });
+    if (!outcome.ok) throw outcome.error;
+    return outcome.value;
+  }
+
+  #searchGeneration(record: MemoryRecord): number {
+    const event = this.#db.prepare('SELECT seq FROM memory_events WHERE event_id=? AND record_id=?')
+      .get(record.headEventId, record.recordId);
+    check(event, 'memory-head-evidence-gap');
+    return Number(event.seq);
   }
 
   drainSearchProjection(activity: Activity, limit = 32, leaseMs = 30000): SearchProjectionReceipt[] {
     return this.#projectBatch(activity, limit, leaseMs, () => {
-      const jobs = this.#db.prepare(`SELECT j.*, j.rowid AS projection_rowid FROM projection_jobs j
+      const jobs = this.#db.prepare(`SELECT j.*, e.record_id FROM projection_jobs j JOIN memory_events e ON e.event_id=j.event_id
         LEFT JOIN search_projection_jobs p ON p.job_id=j.job_id
         WHERE j.kind='search' AND p.job_id IS NULL AND j.owner_id=? AND ${this.#visibleScopeSql('j')}
         ORDER BY j.rowid LIMIT ?`).all(this.#binding.ownerId, ...this.#scopeParameters(), limit);
       const receipts: SearchProjectionReceipt[] = [];
       for (const job of jobs) {
         this.#validateMemoryOutbox(job);
-        const event = JSON.parse(String(job.payload)).events[0] as { recordId: string };
-        const record = this.#readMemoryHead(event.recordId);
-        const generation = Number(job.projection_rowid);
+        const record = this.#readMemoryHead(String(job.record_id));
+        const generation = this.#searchGeneration(record);
         const exposure = memoryProjectionExposure(record);
         if (exposure === 'normal') this.#validateMemorySources(record);
         const old = this.#db.prepare('SELECT rowid FROM search_documents WHERE unit_id=?').get(record.recordId);
@@ -4833,7 +4854,7 @@ export class ProbeStore {
         if (!exposure) continue;
         if (exposure === 'normal') this.#validateMemorySources(record);
         const indexed = indexedMemoryText(record.content);
-        const generation = record.revision;
+        const generation = this.#searchGeneration(record);
         this.#db.prepare(`INSERT INTO search_documents VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(record.recordId, this.#binding.ownerId,
           record.recordId, record.revisionId, this.#memoryProject(record), record.scope.kind, record.scope.id, record.lifecycle,
           record.verification, exposure, indexed, record.contentHash, record.revision, 'latin-cjk@3', generation, 'memory');
@@ -4918,6 +4939,7 @@ export class ProbeStore {
           .run(new Date().toISOString(), proposalId, canonical.version, canonical.hash);
       }
       this.#replaceSearchIndex();
+      check(this.#sourceProjectionHealthy(projectId), 'source-projection-rebuild-incomplete');
       this.#db.prepare('INSERT OR REPLACE INTO source_projection_health VALUES (?,0)').run(projectId);
       return sources.length + proposals.length;
     });
@@ -4976,10 +4998,13 @@ export class ProbeStore {
     return this.#projectBatch(activity, limit, leaseMs, () => {
       const jobs = this.#db.prepare(`SELECT * FROM source_projection_jobs
         WHERE status='pending' ORDER BY rowid LIMIT ?`).all(limit);
-      const projects = new Set<string>();
+      // Document triggers also see this worker's writes. A batch may clear
+      // only its own dirty marks; prior damage requires a verified rebuild.
+      const clean = new Set<string>();
       for (const job of jobs) {
         const projectId = String(job.project_id);
-        projects.add(projectId);
+        if (!this.#db.prepare('SELECT 1 FROM source_projection_health WHERE project_id=? AND dirty=1').get(projectId))
+          clean.add(projectId);
         try {
           if (job.owner_kind === 'session') {
             const canonical = this.#sourceUnit(String(job.unit_id)).unit;
@@ -5006,12 +5031,7 @@ export class ProbeStore {
           'source-projection-job-race');
         }
       }
-      for (const projectId of projects) {
-        const pending = this.#db.prepare("SELECT 1 FROM source_projection_jobs WHERE project_id=? AND status!='done' LIMIT 1").get(projectId);
-        if (!pending && this.#sourceProjectionHealthy(projectId)) {
-          this.#db.prepare('UPDATE source_projection_health SET dirty=0 WHERE project_id=?').run(projectId);
-        }
-      }
+      for (const projectId of clean) this.#db.prepare('UPDATE source_projection_health SET dirty=0 WHERE project_id=?').run(projectId);
       return jobs.length;
     });
   }
@@ -5338,6 +5358,7 @@ export class ProbeStore {
             OR d.project_id!=(CASE WHEN h.scope_kind='project' THEN h.scope_id ELSE v.source_project_id END)
             OR d.scope_kind!=h.scope_kind OR d.scope_id!=h.scope_id OR d.content_hash!=v.content_hash
             OR d.tokenizer_version!='latin-cjk@3' OR d.source_seq!=v.revision
+            OR d.projection_generation IS NOT (SELECT seq FROM memory_events WHERE event_id=h.head_event_id)
             OR d.exposure_mode!=CASE WHEN h.verification='verified' AND h.conflict_set_id IS NULL THEN 'normal' ELSE 'status_only' END
             OR d.revision_id!=h.revision_id OR d.lifecycle!=h.lifecycle OR d.verification!=h.verification`;
       const checkIndex = (): SearchPage | null => {

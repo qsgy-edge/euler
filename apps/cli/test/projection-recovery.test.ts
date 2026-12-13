@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { rmSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
+import { sha256 } from '@euler/core';
 import test from 'node:test';
 import { openProbe } from '../src/probe.ts';
 import { createSandbox, resourcesOf } from '../src/sandbox.ts';
@@ -58,6 +59,32 @@ test('tokenizer upgrade verifies the replacement before switching either lane of
   assert.equal(db.prepare("SELECT 1 FROM sqlite_schema WHERE name LIKE 'search_fts_next%'").get(), undefined);
 });
 
+test('batch errors release the shared lease; ordinary draining does not rescan the full shared FTS', t => {
+  const sandbox = createSandbox(), probe = openProbe(sandbox);
+  const { activity, archive, store } = probe;
+  const exec = DatabaseSync.prototype.exec;
+  t.after(() => { DatabaseSync.prototype.exec = exec; probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); });
+  const text = 'Atlas', ref = archive.append(randomUUID(), text);
+  store.publishSourceUnit(activity, approvedSourceUnit(probe, {
+    ref, projectId: sandbox.fixture.projectId, kind: 'source', offset: 0, length: text.length,
+  }));
+  const prepare = DatabaseSync.prototype.prepare;
+  try {
+    DatabaseSync.prototype.prepare = function (sql) {
+      if (sql.includes('LEFT JOIN search_projection_jobs')) throw new Error('worker-interrupted');
+      return prepare.call(this, sql);
+    };
+    assert.throws(() => store.drainSearchProjection(activity), /worker-interrupted/);
+  } finally { DatabaseSync.prototype.prepare = prepare; }
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  DatabaseSync.prototype.exec = function (sql) {
+    if (sql.includes('integrity-check')) t.mock.timers.tick(31000);
+    exec.call(this, sql);
+  };
+  assert.equal(store.drainSourceProjection(activity, 1), 1);
+  assert.equal(store.searchSources(activity, { query: text }).status, 'ready');
+});
+
 test('a late worker cannot overwrite a newer head or consume the successor’s outbox', t => {
   const sandbox = createSandbox();
   const first = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
@@ -109,7 +136,10 @@ test(`${lane} search takes over an expired lease after a crash at ${point}`, t =
     unitId = store.publishSourceUnit(activity, input).unitId;
   }
   const worker = spawnSync(process.execPath, ['apps/cli/test/support/projection-worker.ts', sandbox.root, lane, point], { encoding: 'utf8' });
-  assert.notEqual(worker.status, 0);
+  assert.equal(worker.error, undefined);
+  assert.doesNotMatch(worker.stderr, /Error:|ERR_/);
+  if (process.platform === 'win32') assert.equal(worker.status, 1);
+  else assert.equal(worker.signal, 'SIGKILL');
   assert.ok(worker.stdout.trim(), worker.stderr);
   const proof = JSON.parse(worker.stdout);
   assert.deepEqual(proof, { lane, point, pid: worker.pid, activity: proof.activity });
@@ -127,4 +157,17 @@ test(`${lane} search takes over an expired lease after a crash at ${point}`, t =
   assert.equal(drain(), 0);
   assert.equal(search().status, 'ready');
   assert.deepEqual(search().results.map(hit => hit.unitId), [unitId]);
+  const canonical = lane === 'memory'
+    ? 'SELECT h.record_id,h.revision_id,e.seq,r.content_hash FROM memory_heads h JOIN memory_revisions r USING(revision_id) JOIN memory_events e ON e.event_id=h.head_event_id'
+    : 'SELECT unit_id,unit_id,version,content_hash FROM source_units';
+  const projected = 'SELECT unit_id,revision_id,projection_generation,content_hash FROM search_documents';
+  const compare = () => {
+    assert.deepEqual(db.prepare(`${canonical} EXCEPT ${projected}`).all(), []);
+    assert.deepEqual(db.prepare(`${projected} EXCEPT ${canonical}`).all(), []);
+    return sha256(JSON.stringify(search().results));
+  };
+  const before = compare();
+  if (lane === 'memory') store.rebuildSearchProjection(activity);
+  else store.rebuildSourceProjection(activity);
+  assert.equal(compare(), before);
 });
