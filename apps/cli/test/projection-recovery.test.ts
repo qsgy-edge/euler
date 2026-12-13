@@ -241,3 +241,44 @@ test(`${lane} search takes over an expired lease after a crash at ${point}`, t =
   else store.rebuildSourceProjection(activity);
   assert.equal(compare(), before);
 });
+
+test('source rebuild rejects mismatched exposure mode or lifecycle before clearing dirty state', t => {
+  const sandbox = createSandbox(), probe = openProbe(sandbox);
+  const { activity, archive, store } = probe;
+  const db = new DatabaseSync(resourcesOf(sandbox).store.path);
+  t.after(() => { db.close(); probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); });
+  const text = 'Atlas 榆桥';
+  store.publishSourceUnit(activity, approvedSourceUnit(probe, {
+    ref: archive.append(randomUUID(), text), projectId: sandbox.fixture.projectId, kind: 'source', offset: 0, length: text.length,
+  }));
+  db.exec(`CREATE TRIGGER force_status_only AFTER INSERT ON search_documents WHEN NEW.owner_kind='session' BEGIN
+    UPDATE search_documents SET exposure_mode='status_only' WHERE unit_id=NEW.unit_id;
+  END`);
+  assert.throws(() => store.rebuildSourceProjection(activity), /source-projection-rebuild-incomplete/);
+  assert.equal(store.searchSources(activity, { query: '榆桥' }).status, 'dirty');
+  db.exec('DROP TRIGGER force_status_only');
+  assert.equal(store.rebuildSourceProjection(activity), 1);
+  assert.equal(store.searchSources(activity, { query: '榆桥' }).status, 'ready');
+});
+
+test('a write-lock failure on the second projection transaction releases the claimed lease', t => {
+  const sandbox = createSandbox(), probe = openProbe(sandbox);
+  const { activity, archive, store } = probe;
+  const exec = DatabaseSync.prototype.exec;
+  t.after(() => { DatabaseSync.prototype.exec = exec; probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); });
+  const text = 'Atlas';
+  store.publishSourceUnit(activity, approvedSourceUnit(probe, {
+    ref: archive.append(randomUUID(), text), projectId: sandbox.fixture.projectId, kind: 'source', offset: 0, length: text.length,
+  }));
+  let begins = 0;
+  DatabaseSync.prototype.exec = function (sql) {
+    if (sql === 'BEGIN IMMEDIATE' && ++begins === 2) {
+      DatabaseSync.prototype.exec = exec;
+      throw new Error('database is locked');
+    }
+    exec.call(this, sql);
+  };
+  assert.throws(() => store.drainSourceProjection(activity), /database is locked/);
+  assert.equal(store.drainSourceProjection(activity), 1);
+  assert.equal(store.searchSources(activity, { query: text }).status, 'ready');
+});

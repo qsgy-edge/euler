@@ -4914,29 +4914,45 @@ export class ProbeStore {
     });
     // A live worker rolls its writes back to a savepoint and gives up just its
     // own token. Process death leaves the durable claim for expiry/takeover.
-    const outcome = this.withActivity(activity, () => {
-      const claim = this.#db.prepare('SELECT projection_until FROM owner_activities WHERE id=? AND projection_token=?')
-        .get(activity.id, token);
-      check(claim, 'projection-lease-stale');
-      const until = Number(claim.projection_until);
-      try {
-        const value = this.#transaction(() => {
-          check(Date.now() < until, 'projection-lease-stale');
-          const result = apply();
-          check(Date.now() < until, 'projection-lease-stale');
-          return result;
-        });
-        return { ok: true as const, value };
-      } catch (error) {
-        return { ok: false as const, error };
-      } finally {
-        // An SQLite-wide rollback leaves the durable claim for expiry, never write in autocommit.
-        if (this.#db.isTransaction) check(this.#db.prepare(`UPDATE owner_activities SET projection_until=NULL,projection_token=NULL
-          WHERE id=? AND projection_token=?`).run(activity.id, token).changes === 1, 'projection-lease-stale');
+    let released = false;
+    try {
+      const outcome = this.withActivity(activity, () => {
+        const claim = this.#db.prepare('SELECT projection_until FROM owner_activities WHERE id=? AND projection_token=?')
+          .get(activity.id, token);
+        check(claim, 'projection-lease-stale');
+        const until = Number(claim.projection_until);
+        try {
+          const value = this.#transaction(() => {
+            check(Date.now() < until, 'projection-lease-stale');
+            const result = apply();
+            check(Date.now() < until, 'projection-lease-stale');
+            return result;
+          });
+          return { ok: true as const, value };
+        } catch (error) {
+          return { ok: false as const, error };
+        } finally {
+          // An SQLite-wide rollback leaves the durable claim for expiry, never write in autocommit.
+          if (this.#db.isTransaction) {
+            check(this.#db.prepare(`UPDATE owner_activities SET projection_until=NULL,projection_token=NULL
+              WHERE id=? AND projection_token=?`).run(activity.id, token).changes === 1, 'projection-lease-stale');
+            released = true;
+          }
+        }
+      });
+      if (!outcome.ok) throw outcome.error;
+      return outcome.value;
+    } catch (error) {
+      if (!released) {
+        try {
+          this.withActivity(activity, () => {
+            this.#db.prepare(`UPDATE owner_activities SET projection_until=NULL,projection_token=NULL
+              WHERE id=? AND projection_token=?`).run(activity.id, token);
+          });
+        } catch { /* Another writer or closed fence still owns the store; lease expires naturally. */ }
       }
-    });
-    if (!outcome.ok) throw outcome.error;
-    return outcome.value;
+      throw error;
+    }
   }
 
   #searchGeneration(record: MemoryRecord): number {
@@ -5099,6 +5115,7 @@ export class ProbeStore {
       WHERE s.owner_id=? AND s.project_id=? AND (d.unit_id IS NULL OR d.owner_kind!='session'
         OR d.owner_id!=s.source_owner OR d.project_id!=s.project_id OR d.scope_kind!='project'
         OR d.scope_id!=s.project_id OR d.revision_id!=s.unit_id OR d.record_id!=s.unit_id
+        OR d.lifecycle!='published' OR d.verification!='unverified' OR d.exposure_mode!='normal'
         OR d.content_hash!=s.content_hash OR d.source_seq!=s.version
         OR d.projection_generation!=s.version OR d.tokenizer_version!='latin-cjk@3') LIMIT 1`)
       .get(this.#binding.ownerId, projectId);
@@ -5109,7 +5126,9 @@ export class ProbeStore {
     const missingProposal = this.#db.prepare(`SELECT 1 FROM evolution_proposals p LEFT JOIN search_documents d ON d.unit_id=p.proposal_id
       WHERE p.owner=? AND p.scope_kind='project' AND p.scope_id=?
         AND (d.unit_id IS NULL OR d.owner_kind!='proposal' OR d.owner_id!=p.proposal_id
-          OR d.project_id!=p.scope_id OR d.scope_id!=p.scope_id OR d.revision_id!=p.proposal_id
+          OR d.project_id!=p.scope_id OR d.scope_kind!='project' OR d.scope_id!=p.scope_id
+          OR d.revision_id!=p.proposal_id OR d.record_id!=p.proposal_id
+          OR d.lifecycle!='published' OR d.verification!='unverified' OR d.exposure_mode!='normal'
           OR d.content_hash!=p.payload_hash OR d.source_seq!=p.version
           OR d.projection_generation!=p.version OR d.tokenizer_version!='latin-cjk@3') LIMIT 1`)
       .get(this.#binding.ownerId, projectId);
