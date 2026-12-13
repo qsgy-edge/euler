@@ -20,7 +20,7 @@ export const PURGE_DATABASE_INVENTORY = {
     'project_resources', 'workspaces', 'workspace_projects', 'memory_scopes', 'source_projection_health',
     'store_recovery_events', 'store_recovery_sessions', 'store_recovery_reads', 'store_recovered_owners', 'store_recovery_owner_seals', 'store_owner_issues', 'execution_streams', 'execution_events', 'controlled_file_writes', 'file_versions', 'file_version_reads'],
   content: ['owner_policies', 'project_rule_publications', 'session_project_bindings', 'intent_events', 'intent_heads', 'memory_discovery_grants', 'memory_discovery_projects',
-    'memory_discovery_targets', 'source_query_receipts', 'memory_records', 'memory_revisions', 'memory_applicability',
+    'memory_discovery_targets', 'request_source_grants', 'source_query_receipts', 'memory_records', 'memory_revisions', 'memory_applicability',
     'capture_scope_sources', 'capture_scope_resolutions', 'capture_jobs', 'compartments', 'capture_work', 'provenance_refs', 'memory_heads', 'memory_events',
     'host_presentations', 'presentation_targets', 'pending_operations', 'host_operation_delivery', 'activation_batches',
     'projection_jobs', 'host_info_batches', 'source_appends', 'source_units', 'source_projection_jobs', 'search_documents',
@@ -33,7 +33,7 @@ export const PURGE_DATABASE_INVENTORY = {
 const identities: Record<string, readonly string[]> = {
   project_rule_publications: ['publication_id'], intent_events: ['event_id'], intent_heads: [],
   memory_discovery_grants: ['grant_id'], memory_discovery_projects: [], memory_discovery_targets: [],
-  source_query_receipts: ['query_id'], memory_records: ['record_id'],
+  request_source_grants: ['event_id'], source_query_receipts: ['query_id'], memory_records: ['record_id'],
   memory_revisions: ['record_id', 'revision_id'], memory_applicability: [], capture_jobs: ['job_id'],
   capture_scope_sources: ['job_id'], capture_scope_resolutions: ['job_id'], compartments: ['job_id'], capture_work: ['job_id'], provenance_refs: ['ref_id'], memory_heads: ['record_id'],
   memory_events: ['event_id', 'record_id'], host_presentations: ['presentation_id', 'operation_id', 'token'],
@@ -1788,7 +1788,8 @@ export function applyLogicalPurge(db: DatabaseSync, plan: PurgePlan): void {
     }
   }
   for (const run of plan.selected.get('request_runs') ?? []) {
-    db.prepare(`UPDATE request_events SET payload=NULL,hash=NULL,agent_kind=NULL,tool_outcome=NULL,source_owner=NULL,
+    db.prepare(`UPDATE request_events SET payload=NULL,hash=NULL,agent_kind=NULL,agent_terminal=NULL,
+      agent_route=NULL,file_observed=NULL,tool_outcome=NULL,source_owner=NULL,
       source_event_id=NULL,discovery_grant_id=NULL,cache_epoch=NULL,guidance_only=NULL,reconciliation=NULL WHERE run_id=?`).run(run.run_id!);
     db.prepare(`UPDATE request_assemblies SET route=NULL,model=NULL,policy_hash=NULL,estimator=NULL,identity_hash=NULL,
       payload_hash=NULL,budget=NULL,sources=NULL,used_memories=NULL,intent_event_id=NULL,intent_hash=NULL,zones=NULL,

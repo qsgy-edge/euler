@@ -8,6 +8,18 @@ import { API_VERSION, assemblyIdentityHash } from '@euler/core';
 import { createSandbox } from '../src/sandbox.ts';
 import { openProbe } from '../src/probe.ts';
 
+test('an invalid terminal value cannot settle a run even through an untyped caller', t => {
+  const sandbox = createSandbox(), probe = openProbe(sandbox);
+  t.after(() => { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); });
+  const { store, activity, session } = probe;
+  store.appendAgentEvent(activity, session.runId, {
+    kind: 'opened', route: { provider: 'fake', model: 'controlled', route: 'fixture', authNamespace: 'synthetic' },
+  });
+  assert.throws(() => store.appendAgentEvent(activity, session.runId,
+    { kind: 'terminal', terminal: null as never }), /invalid-run-terminal/);
+  assert.equal(store.agentStatus(activity, session.runId).terminal, null);
+});
+
 test('a changed authorization mode cannot be used as a valid request receipt', t => {
   const sandbox = createSandbox(), probe = openProbe(sandbox);
   const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'));

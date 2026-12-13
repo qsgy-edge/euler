@@ -7,7 +7,7 @@ import type { Compartment, CompartmentBody, HistorianBounds } from '../context/h
 import type { AnalysisHeader, ExportSelection } from '../context/analysis-artifacts.ts';
 import { assertPolicyRef, policyMessage, validatePolicyText } from '../context/active-policy.ts';
 import type { PolicyArtifact, PolicyRef } from '../context/active-policy.ts';
-import { replayAgent, responseInputIds } from '../context/agent-state.ts';
+import { replayAgent, responseInputIds, runTerminals } from '../context/agent-state.ts';
 import type { AgentEvent, AgentStatus, ToolResult } from '../context/agent-state.ts';
 import { isUntypedRemember, parseMemoryProposal, parseOwnerAgreement, parseOwnerStatement } from '../context/owner-memory.ts';
 import type { OwnerMemoryStatement } from '../context/owner-memory.ts';
@@ -46,10 +46,13 @@ function requestFacts(kind: RequestEventKind, payload: Record<string, unknown>) 
     : agent?.kind === 'tool-result' ? agent.result.source : agent?.kind === 'response' ? agent.source : null;
   return {
     agent_kind: agent?.kind ?? null,
+    agent_terminal: agent?.kind === 'terminal' ? agent.terminal : null,
+    agent_route: agent?.kind === 'opened' ? agent.route.route : null,
+    file_observed: agent?.kind === 'tool-result' ? Number(typeof agent.result.file?.text === 'string') : null,
     tool_outcome: agent?.kind === 'tool-result' ? agent.result.outcome : null,
     source_owner: agent?.kind === 'source-access' ? agent.binding.sessionId : source?.binding.sessionId ?? null,
     source_event_id: agent?.kind === 'source-access' ? agent.sourceEventId : source?.eventId ?? null,
-    discovery_grant_id: agent?.kind === 'opened' ? agent.discoveryGrantId ?? null : null,
+    discovery_grant_id: agent?.kind === 'opened' || agent?.kind === 'source-access' ? agent.discoveryGrantId ?? null : null,
     cache_epoch: agent?.kind === 'cache-epoch-opened' ? agent.cacheEpoch : null,
     guidance_only: kind === 'run-authorized' ? Number(payload.purpose === 'guidance-only') : null,
     reconciliation: kind === 'model/request-attempt-reconciled@v1' ? (payload.evidence as RequestReconciliation).outcome : null,
@@ -517,16 +520,21 @@ CREATE TABLE request_events (
   created_at TEXT NOT NULL, payload TEXT, hash TEXT,
   agent_kind TEXT CHECK(agent_kind IN ('opened','source-access','window-opened','cache-epoch-opened','cache-epoch-invalidated',
     'input','admitted','bound','response','project-rule','file-prepared','file-approved','file-reconciled','tool-started','tool-result','terminal')),
+  agent_terminal TEXT CHECK(agent_terminal IN ('${runTerminals.join("','")}')), agent_route TEXT,
+  file_observed INTEGER CHECK(file_observed IN (0,1)),
   tool_outcome TEXT CHECK(tool_outcome IN ('success','failure','cancelled','timeout','unavailable','unknown')),
   source_owner TEXT, source_event_id TEXT, discovery_grant_id TEXT, cache_epoch TEXT,
   guidance_only INTEGER CHECK(guidance_only IN (0,1)), reconciliation TEXT CHECK(reconciliation IN ('received','not-received')),
   UNIQUE(run_id,seq), CHECK((payload IS NULL)=(hash IS NULL)),
   CHECK((agent_kind IS NOT NULL)=(kind='agent/event@v1' AND payload IS NOT NULL)),
+  CHECK((agent_terminal IS NOT NULL)=(agent_kind IS 'terminal')),
+  CHECK((agent_route IS NOT NULL)=(agent_kind IS 'opened')),
+  CHECK((file_observed IS NOT NULL)=(agent_kind IS 'tool-result')),
   CHECK((tool_outcome IS NOT NULL)=(agent_kind IS 'tool-result')),
   CHECK((source_owner IS NULL)=(source_event_id IS NULL)),
   CHECK((source_owner IS NOT NULL)=((kind='capture/step@v1' AND payload IS NOT NULL)
     OR coalesce(agent_kind IN ('response','tool-result','source-access'),0))),
-  CHECK(discovery_grant_id IS NULL OR agent_kind IS 'opened'),
+  CHECK(discovery_grant_id IS NULL OR agent_kind IS 'opened' OR agent_kind IS 'source-access'),
   CHECK((cache_epoch IS NOT NULL)=(agent_kind IS 'cache-epoch-opened')),
   CHECK((guidance_only IS NOT NULL)=(kind='run-authorized' AND payload IS NOT NULL)),
   CHECK((reconciliation IS NOT NULL)=(kind='model/request-attempt-reconciled@v1' AND payload IS NOT NULL))
@@ -594,6 +602,11 @@ WHEN NEW.grant_id!=OLD.grant_id OR NEW.owner_id!=OLD.owner_id OR NEW.session_id!
 BEGIN SELECT RAISE(ABORT,'discovery-grant-immutable'); END;
 CREATE TRIGGER immutable_discovery_projects_update BEFORE UPDATE ON memory_discovery_projects BEGIN SELECT RAISE(ABORT,'append-only'); END;
 CREATE TRIGGER immutable_discovery_projects_delete BEFORE DELETE ON memory_discovery_projects WHEN euler_purge_writer()!=1 BEGIN SELECT RAISE(ABORT,'append-only'); END;
+CREATE TABLE request_source_grants (
+  event_id TEXT NOT NULL REFERENCES request_events(event_id), ordinal INTEGER NOT NULL CHECK(ordinal>=0),
+  grant_id TEXT NOT NULL REFERENCES memory_discovery_grants(grant_id),
+  PRIMARY KEY(event_id,ordinal), UNIQUE(event_id,grant_id)
+) STRICT;
 CREATE TABLE source_query_receipts (
   grant_id TEXT NOT NULL REFERENCES memory_discovery_grants(grant_id), query_id TEXT NOT NULL,
   request_hash TEXT NOT NULL, page_hash TEXT NOT NULL, result_count INTEGER NOT NULL CHECK(result_count>=0),
@@ -972,10 +985,10 @@ CREATE INDEX memory_corroboration ON provenance_refs(owner_id,source_event_id) W
 CREATE INDEX rule_file_lookup ON project_rule_publications(project_id,dev,ino);
 CREATE INDEX memory_heads_eligibility ON memory_heads(lifecycle, verification, scope_kind, scope_id, scope_resolved);
 PRAGMA user_version=${probeSchemaVersion};
-` + ['project_rule_publications','capture_scope_sources','capture_scope_resolutions','session_project_bindings','workspaces','workspace_projects','memory_discovery_projects','memory_discovery_targets','presentation_targets','activation_batches','schema_meta','sessions','execution_streams','execution_events','memory_applicability','request_events','projects','project_resources','memory_scopes','conflict_sets','conflict_members','verification_evidence','proposal_evidence','proposal_source_units','projection_jobs','feedback_events','source_query_receipts','store_recovery_events','store_recovered_owners'].map(table => `
+` + ['project_rule_publications','capture_scope_sources','capture_scope_resolutions','session_project_bindings','workspaces','workspace_projects','memory_discovery_projects','memory_discovery_targets','presentation_targets','activation_batches','schema_meta','sessions','execution_streams','execution_events','memory_applicability','request_events','request_source_grants','projects','project_resources','memory_scopes','conflict_sets','conflict_members','verification_evidence','proposal_evidence','proposal_source_units','projection_jobs','feedback_events','source_query_receipts','store_recovery_events','store_recovered_owners'].map(table => `
 CREATE TRIGGER immutable_${table}_update BEFORE UPDATE ON ${table} ${['request_events','execution_events','execution_streams','store_recovery_events'].includes(table) ? 'WHEN euler_purge_writer()!=1 ' : ''}BEGIN SELECT RAISE(ABORT,'append-only'); END;
 CREATE TRIGGER immutable_${table}_delete BEFORE DELETE ON ${table} WHEN euler_purge_writer()!=1 BEGIN SELECT RAISE(ABORT,'append-only'); END;
-`).join('') + ['owner_policies','project_rule_publications','capture_scope_sources','intent_tasks','capture_scope_resolutions','session_project_bindings','memory_heads','intent_heads','owner_fences','host_operation_delivery','workspaces','workspace_projects','host_presentations','pending_operations','presentation_targets','activation_batches','schema_meta','sessions','intent_events','owner_activities','maintenance_residuals','execution_streams','execution_events','request_runs','request_events','request_assemblies','request_attempts','memory_records','memory_revisions','memory_events','memory_applicability','capture_jobs','provenance_refs',
+`).join('') + ['owner_policies','project_rule_publications','capture_scope_sources','intent_tasks','capture_scope_resolutions','session_project_bindings','memory_heads','intent_heads','owner_fences','host_operation_delivery','workspaces','workspace_projects','host_presentations','pending_operations','presentation_targets','activation_batches','schema_meta','sessions','intent_events','owner_activities','maintenance_residuals','execution_streams','execution_events','request_runs','request_events','request_source_grants','request_assemblies','request_attempts','memory_records','memory_revisions','memory_events','memory_applicability','capture_jobs','provenance_refs',
   'verification_runs','verification_evidence','proposal_evidence','proposal_source_units','projection_jobs','feedback_events','search_projection_jobs','source_projection_jobs','conflict_sets','conflict_members','evolution_proposals','memory_discovery_grants','memory_discovery_targets','source_appends','source_units','source_query_receipts','host_info_batches','capture_work','compartments','store_snapshots','store_restores','store_recovery_events','store_recovered_owners'].map(table => `
 CREATE TRIGGER owned_${table}_insert BEFORE INSERT ON ${table}
 WHEN euler_store_writer()!=1 BEGIN SELECT RAISE(ABORT,'store-owned-identity'); END;
@@ -1018,6 +1031,7 @@ export class ProbeStore {
   readonly #queryRequest: ((attempt: RequestAttempt, legacyCounting: boolean) => RequestReconciliation) | undefined;
   readonly #readSource: ((input: SourceAck) => { text: string; role?: 'user' | 'assistant' | 'tool' }) | undefined;
   #depth = 0;
+  #verifiedAgentVersion: number | undefined;
   #auditingSources = false;
   #committingOperation: string | null = null;
   #purging = false;
@@ -1169,6 +1183,7 @@ export class ProbeStore {
       receipt.version++;
       this.#db.prepare('INSERT INTO owner_policies(version,store_id,owner_id,content_hash,body) VALUES (?,?,?,?,?)')
         .run(receipt.version, receipt.storeId, ownerId, contentHash, text);
+      this.#verifyAgentIndex();
       // Select only the last epoch transition of each still-dispatchable run, across sessions in this store.
       const epochs = this.#db.prepare(`SELECT e.* FROM request_runs r JOIN request_events e
         ON e.run_id=r.run_id AND e.seq=(SELECT max(t.seq) FROM request_events t WHERE t.run_id=r.run_id
@@ -1368,6 +1383,7 @@ export class ProbeStore {
         WHERE grant_id=? AND owner_id=? AND session_id=? AND state='active'`)
         .run(grantId, this.#binding.ownerId, this.#binding.sessionId);
       check(changed.changes === 1, 'discovery-not-authorized');
+      this.#verifyAgentIndex();
       const runs = this.#db.prepare(`SELECT DISTINCT r.run_id FROM request_runs r JOIN request_events e ON e.run_id=r.run_id
         WHERE r.stream_id=? AND r.state='authorized' AND e.kind='agent/event@v1'
         AND e.agent_kind='opened' AND e.discovery_grant_id=?`)
@@ -2016,13 +2032,41 @@ export class ProbeStore {
     const eventId = randomUUID();
     const createdAt = new Date().toISOString();
     const hash = sha256(payload);
-    const facts = requestFacts(kind, JSON.parse(payload));
+    const parsed = JSON.parse(payload);
+    const facts = requestFacts(kind, parsed);
     this.#db.prepare(`INSERT INTO request_events (event_id,run_id,seq,kind,attempt_id,activity_id,created_at,payload,hash,
-      agent_kind,tool_outcome,source_owner,source_event_id,discovery_grant_id,cache_epoch,guidance_only,reconciliation)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-      .run(eventId, runId, seq, kind, attemptId, activityId, createdAt, payload, hash, facts.agent_kind, facts.tool_outcome,
-        facts.source_owner, facts.source_event_id, facts.discovery_grant_id, facts.cache_epoch, facts.guidance_only, facts.reconciliation);
+      agent_kind,agent_terminal,agent_route,file_observed,tool_outcome,source_owner,source_event_id,discovery_grant_id,
+      cache_epoch,guidance_only,reconciliation) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      .run(eventId, runId, seq, kind, attemptId, activityId, createdAt, payload, hash, facts.agent_kind,
+        facts.agent_terminal, facts.agent_route, facts.file_observed, facts.tool_outcome, facts.source_owner,
+        facts.source_event_id, facts.discovery_grant_id, facts.cache_epoch, facts.guidance_only, facts.reconciliation);
+    if (facts.agent_kind === 'source-access') {
+      const event = parsed.event as Extract<AgentEvent, { kind: 'source-access' }>;
+      for (const [ordinal, grant] of (event.sourceGrantIds ?? []).entries())
+        this.#db.prepare('INSERT INTO request_source_grants VALUES (?,?,?)').run(eventId, ordinal, grant);
+    }
     return { eventId, runId, seq, kind, attemptId, activityId, createdAt, payload, hash };
+  }
+
+  #sourceGrants(eventId: string): string[] {
+    return this.#db.prepare('SELECT grant_id FROM request_source_grants WHERE event_id=? ORDER BY ordinal')
+      .all(eventId).map(row => String(row.grant_id));
+  }
+
+  // An indexed lookup cannot prove the absence of a blocker if its key was damaged.
+  // Check the immutable agent facts before filtering, once per external commit on
+  // this connection. Local inserts and purge write evidence and facts together.
+  #verifyAgentIndex(): void {
+    const version = Number(this.#db.prepare('PRAGMA data_version').get()!.data_version);
+    if (version === this.#verifiedAgentVersion) return;
+    for (const row of this.#db.prepare(`SELECT e.* FROM request_events e JOIN request_runs r ON r.run_id=e.run_id
+      WHERE e.kind='agent/event@v1' AND r.redacted=0`).iterate()) {
+      check(sha256(String(row.payload)) === row.hash, 'ledger-evidence-gap');
+      const payload = JSON.parse(String(row.payload));
+      check(payload.runId === row.run_id, 'ledger-evidence-gap');
+      checkRequestFacts(row, payload);
+    }
+    this.#verifiedAgentVersion = version;
   }
 
   #requestRun(stream: Pick<Activity, 'streamId'>, runId: string): RequestRun {
@@ -2089,6 +2133,7 @@ export class ProbeStore {
   #requestRecoveryGate(activity: Activity, relatedRunId: string | null, currentRunId?: string): void {
     this.#assertStreamNotRecovered(activity.streamId);
     const stream = this.#readStream(activity.streamId);
+    this.#verifyAgentIndex();
     // An unrelated session or already-open run must not bypass an unresolved
     // request in the same principal/project. An explicit recovery successor
     // consumes that recovery decision; any unknown in the successor blocks again.
@@ -2099,7 +2144,7 @@ export class ProbeStore {
       AND (EXISTS(SELECT 1 FROM request_attempts a WHERE a.run_id=r.run_id AND a.outcome='unknown-sent')
         OR EXISTS(SELECT 1 FROM request_events e WHERE e.run_id=r.run_id AND e.kind='run-recovery-gap')
         OR (EXISTS(SELECT 1 FROM request_events e WHERE e.run_id=r.run_id AND e.kind='agent/event@v1')
-          AND (NOT EXISTS(SELECT 1 FROM request_events e WHERE e.run_id=r.run_id AND e.kind='agent/event@v1' AND e.agent_kind='terminal')
+          AND (NOT EXISTS(SELECT 1 FROM request_events e WHERE e.run_id=r.run_id AND e.kind='agent/event@v1' AND e.agent_terminal IS NOT NULL)
             OR EXISTS(SELECT 1 FROM request_events e WHERE e.run_id=r.run_id AND e.kind='agent/event@v1' AND e.tool_outcome='unknown'))))
       AND NOT EXISTS(SELECT 1 FROM request_runs child WHERE child.related_run_id=r.run_id)`)
       .all(stream.projectId, this.#binding.sessionId, this.#binding.sessionId, stream.principalId, currentRunId ?? '');
@@ -2119,13 +2164,13 @@ export class ProbeStore {
         const previous = this.requestStatus(activity, input.relatedRunId);
         check(previous.sealed, 'recovery-run-not-sealed');
         check(!this.#db.prepare('SELECT 1 FROM request_runs WHERE related_run_id=?').get(input.relatedRunId), 'recovery-already-authorized');
-        const events = this.#db.prepare(`SELECT agent_kind,tool_outcome,attempt_id,reconciliation FROM request_events
+        const events = this.#db.prepare(`SELECT agent_kind,agent_terminal,tool_outcome,attempt_id,reconciliation FROM request_events
           WHERE run_id=? AND (agent_kind IS NOT NULL OR reconciliation IS NOT NULL)`).all(input.relatedRunId);
         // Replay still checks the transcript (including unsettled calls at terminal).
         // The decision itself uses immutable ledger facts, not the replayed JSON.
         const agent = events.some(row => row.agent_kind !== null);
         if (agent) this.#readAgentLedger(previous);
-        const unresolvedTools = agent && (!events.some(row => row.agent_kind === 'terminal')
+        const unresolvedTools = agent && (!events.some(row => row.agent_terminal !== null)
           || events.some(row => row.tool_outcome === 'unknown'));
         const unknown = previous.attempts.filter(attempt => attempt.outcome === 'unknown-sent');
         const unresolved = unresolvedTools || ((!agent || unknown.length > 0) && previous.attempts.some(attempt => attempt.outcome === 'received'))
@@ -2166,6 +2211,7 @@ export class ProbeStore {
   }
 
   #sourceRuns(runId: string, sources: SourceAck[]) {
+    this.#verifyAgentIndex();
     const usedRuns = this.#db.prepare(`SELECT DISTINCT r.run_id FROM request_events e JOIN request_runs r ON r.run_id=e.run_id
       JOIN execution_streams s ON s.stream_id=r.stream_id WHERE s.owner_kind='session' AND s.owner_id=? AND r.redacted=0
       AND e.agent_kind='tool-result' AND e.source_event_id IN (SELECT value FROM json_each(?)) ORDER BY r.rowid`)
@@ -2381,7 +2427,8 @@ export class ProbeStore {
       check(input.payloadHash.length === 64 && input.byteLength > 0 && input.adapterVersion.length > 0, 'invalid-attempt');
       const status = this.requestStatus(activity, input.runId);
       this.#requestRecoveryGate(activity, status.run.relatedRunId, input.runId);
-      check(!status.events.some(item => item.kind === 'agent/event@v1' && JSON.parse(item.payload).event?.route?.route === 'owner-project-rule'), 'owner-command-no-provider');
+      check(!this.#db.prepare("SELECT 1 FROM request_events WHERE run_id=? AND agent_route='owner-project-rule'").get(input.runId),
+        'owner-command-no-provider');
       const frozenAssembly = status.assemblies.find(item => item.assemblyId === input.assemblyId);
       check(frozenAssembly && this.#requestIntentCurrent(activity, run, frozenAssembly), 'intent-stale');
       this.#verifyRequestSources([frozenAssembly], activity);
@@ -2443,8 +2490,7 @@ export class ProbeStore {
 
   #assertAgentContext(activity: Activity, status: RequestStatus, assembly: Pick<RequestAssemblyInput, 'context' | 'sources' | 'usedMemories' | 'intent' | 'selection'>): void {
     // Counting probes also append task-outcome Agent events without using model windows.
-    if (!status.events.some(event => event.kind === 'agent/event@v1'
-      && (JSON.parse(event.payload).event as AgentEvent).kind === 'window-opened')) {
+    if (!this.#db.prepare("SELECT 1 FROM request_events WHERE run_id=? AND agent_kind='window-opened'").get(status.run.runId)) {
       check(!assembly.context, 'context-owner-mismatch'); return;
     }
     check(assembly.context, 'context-identity-required');
@@ -2589,15 +2635,18 @@ export class ProbeStore {
   #assertRawSourceAccess(activity: Activity, ref: SourceAck, projects?: readonly string[]): string[] {
     check(recoveryAllowsRead(this.#db, ref), 'discovery-not-authorized');
     const dependencies = new Set<string>();
-    const bindings = this.#db.prepare(`SELECT e.event_id,e.run_id,r.stream_id FROM request_events e
+    this.#verifyAgentIndex();
+    const bindings = this.#db.prepare(`SELECT e.event_id,e.run_id,e.discovery_grant_id,r.stream_id FROM request_events e
       JOIN request_runs r ON r.run_id=e.run_id WHERE e.kind='agent/event@v1'
       AND e.agent_kind='source-access' AND e.source_owner=? AND e.source_event_id=?`)
       .all(ref.binding.sessionId, ref.eventId);
     for (const binding of bindings) {
       const ledger = this.#readRequestLedger(this.#requestRun({ streamId: String(binding.stream_id) }, String(binding.run_id)));
       const event = JSON.parse(ledger.events.find(item => item.eventId === binding.event_id)!.payload).event as Extract<AgentEvent, { kind: 'source-access' }>;
-      check(sameBinding(event.binding, ref.binding) && this.#readAgentLedger(ledger).discoveryGrantId === event.discoveryGrantId, 'source-access-mismatch');
-      for (const grantId of [...(event.discoveryGrantId ? [event.discoveryGrantId] : []), ...(event.sourceGrantIds ?? [])]) {
+      check(sameBinding(event.binding, ref.binding) && this.#readAgentLedger(ledger).discoveryGrantId === binding.discovery_grant_id, 'source-access-mismatch');
+      const grants = this.#sourceGrants(String(binding.event_id));
+      if (binding.discovery_grant_id !== null) grants.unshift(String(binding.discovery_grant_id));
+      for (const grantId of grants) {
         const required = this.#discoveryProjects(activity, grantId).projects;
         if (projects) check(required.every(project => projects.includes(project)), 'discovery-not-authorized');
         dependencies.add(grantId);
@@ -2783,6 +2832,10 @@ export class ProbeStore {
       const payload = JSON.parse(String(row.payload)) as Record<string, unknown>;
       check(payload.runId === runId, 'ledger-evidence-gap');
       checkRequestFacts(row, payload);
+      if (row.agent_kind === 'source-access') {
+        const event = payload.event as Extract<AgentEvent, { kind: 'source-access' }>;
+        check(JSON.stringify(this.#sourceGrants(String(row.event_id))) === JSON.stringify(event.sourceGrantIds ?? []), 'ledger-evidence-gap');
+      }
       if (row.reconciliation !== null) {
         const evidence = payload.evidence as RequestReconciliation;
         const attempt = attempts.find(item => item.attempt_id === row.attempt_id);
@@ -4197,14 +4250,16 @@ export class ProbeStore {
         }
         const observed = task?.tools.filter(tool => tool.result?.outcome === 'success'
           && result.evidence.some(ref => sameSourceAck(ref, tool.result?.source))) ?? [];
-        const fileObservation = result.evidence.some(ref => this.#db.prepare(`SELECT e.payload,e.hash FROM request_events e
+        this.#verifyAgentIndex();
+        const fileObservation = result.evidence.some(ref => this.#db.prepare(`SELECT e.* FROM request_events e
           JOIN request_runs r ON r.run_id=e.run_id JOIN execution_streams s ON s.stream_id=r.stream_id
           WHERE s.principal_id=? AND s.project_id=? AND e.kind='agent/event@v1'
-            AND e.agent_kind='tool-result' AND e.source_event_id=? AND e.source_owner=?`)
+            AND e.agent_kind='tool-result' AND e.tool_outcome='success' AND e.file_observed=1
+            AND e.source_event_id=? AND e.source_owner=?`)
           .all(this.#binding.ownerId, this.#binding.projectId, ref.eventId, ref.binding.sessionId).some(row => {
             check(sha256(String(row.payload)) === row.hash, 'capture-evidence-gap');
             const tool = JSON.parse(String(row.payload)).event.result;
-            return tool.outcome === 'success' && typeof tool.file?.text === 'string' && sameSourceAck(tool.source, ref);
+            return sameSourceAck(tool.source, ref);
           }));
         if (job.record.type === 'fact' && !fileObservation) reason = 'objective-fact-authority-required';
         if (job.record.type === 'episode' && !(task?.terminal === 'completed' && observed.length > 0)) reason = 'task-outcome-required';
@@ -8242,6 +8297,7 @@ export class ProbeStore {
     finally {
       source.close();
       this.#db = new DatabaseSync(this.#resources.store.path);
+      this.#verifiedAgentVersion = undefined;
       this.#registerSqlFunctions();
       this.#db.exec('PRAGMA busy_timeout=2000; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA journal_mode=WAL;');
     }

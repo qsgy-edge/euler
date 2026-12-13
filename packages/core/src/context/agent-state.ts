@@ -4,7 +4,8 @@ import { check } from '../contracts.ts';
 import type { FileAdmission, FileReceipt, FileCapability, FileFailureReason } from './file-contract.ts';
 import type { MemoryRetrievalReceipt } from '../store/memory-retrieval.ts';
 
-export type RunTerminal = 'completed' | 'needs-input' | 'cancelled' | 'budget-exhausted' | 'deadline' | 'failed' | 'blocked-unknown';
+export const runTerminals = ['completed','needs-input','cancelled','budget-exhausted','deadline','failed','blocked-unknown'] as const;
+export type RunTerminal = typeof runTerminals[number];
 export interface ModelRoute { provider: string; model: string; route: string; authNamespace: string }
 export interface ModelReply { text: string; calls: ToolCall[]; stop: 'end' | 'tools' | 'length' | 'error'; usage?: { input: number; output: number }; modelHash?: string }
 export interface ToolCall { id: string; name: string; arguments: Record<string, unknown> }
@@ -143,6 +144,7 @@ export function replayAgent(events: AgentEvent[], attempts: number): AgentStatus
         tool.result = event.result; break;
       }
       case 'terminal':
+        check(runTerminals.includes(event.terminal), 'invalid-run-terminal');
         check(state.tools.every(tool => tool.result), 'unsettled-tool-batch');
         if (event.terminal === 'completed') check(!state.tools.some(tool => tool.result?.outcome === 'unknown'), 'unknown-tool');
         state.terminal = event.terminal; break;

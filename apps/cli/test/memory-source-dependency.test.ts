@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { rmSync } from 'node:fs';
 import test from 'node:test';
 import { AgentRun, API_VERSION, DEFAULT_BUDGET, requireProject } from '@euler/core';
@@ -9,7 +10,7 @@ import { bindingOf, createSandbox } from '../src/sandbox.ts';
 const budget = { ...DEFAULT_BUDGET, contextLimit: 24000, maxTotalTokens: 96000, maxModelAttempts: 3, maxToolCalls: 4 };
 const route = { provider: 'fake', model: 'source-dependency', route: 'fixture', authNamespace: 'synthetic' };
 
-for (const mode of ['active', 'revoked', 'orphaned', 'event-copy', 'search-copy'] as const)
+for (const mode of ['active', 'revoked', 'orphaned', 'event-copy', 'search-copy', 'damaged-reference'] as const)
 test(`memory provenance retains its original output grant at dispatch (${mode})`, () => {
   const sandbox = createSandbox(), binding = bindingOf(sandbox);
   const probe = openProbe(sandbox, budget, undefined, undefined, undefined, true);
@@ -39,6 +40,20 @@ test(`memory provenance retains its original output grant at dispatch (${mode})`
       const item = JSON.parse(event.payload).event;
       return item.kind === 'source-access' && item.sourceEventId === source.eventId && item.discoveryGrantId === grantId;
     }));
+    if (mode === 'damaged-reference') {
+      assert.deepEqual(probe.store.sourceGrantDependencies(probe.activity, [source]), [grantId]);
+      probe.store.revokeMemoryDiscovery(probe.activity, grantId);
+      assert.throws(() => probe.store.sourceGrantDependencies(probe.activity, [source]), /discovery-not-authorized/);
+      const db = new DatabaseSync(`${sandbox.root}/probe.sqlite`);
+      try {
+        db.function('euler_store_writer', () => 1);
+        db.exec('DROP TRIGGER immutable_request_events_update');
+        assert.equal(db.prepare("UPDATE request_events SET source_event_id=? WHERE agent_kind='source-access' AND source_event_id=?")
+          .run(randomUUID(), source.eventId).changes, 1);
+      } finally { db.close(); }
+      assert.throws(() => probe.store.sourceGrantDependencies(probe.activity, [source]), /ledger-evidence-gap/);
+      return;
+    }
     const candidate = probe.store.captureMemory(probe.activity, source, 'The archive has an approved opening decision.',
       { type: 'fact', scope: { kind: 'project', id: requireProject(binding), resolved: true }, appliesTo: [] }).record;
     const verified = probe.store.verifyMemory(probe.activity, candidate.recordId, candidate, 'pass', [source]).record;
