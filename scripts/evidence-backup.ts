@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createSandbox } from '../apps/cli/src/sandbox.ts';
 import type { Binding } from '@euler/core';
 import type { seedBackupOperations } from '../apps/cli/test/support/backup-operations.ts';
+import { verifyMigration } from '../apps/cli/test/support/backup-migration.ts';
 
 const hash = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
 const fixturePath = 'fixtures/t20-backup-cases.json';
@@ -63,6 +64,7 @@ for (const scenario of fixture.cases) {
         feedback = run('feedback-seeded',['apps/cli/test/support/backup-worker.ts',sandbox.root,'seed-feedback',recordId])[0];
       }
     } else cli('setup', 'run');
+    if (scenario.startsWith('migration-')) run('migration-state', ['apps/cli/test/support/backup-worker.ts',sandbox.root,'seed-canonical-state']);
     if (scenario === 'canonical-state') canonical = run('canonical-seeded',
       ['apps/cli/test/support/backup-worker.ts',sandbox.root,'seed-canonical-state'])[0];
     if (scenario.startsWith('provenance')) provenance = run('provenance-seeded',
@@ -228,17 +230,12 @@ for (const scenario of fixture.cases) {
     if (scenario.startsWith('migration-')) {
       const candidate = join(path, 'migration.sqlite'); copyFileSync(snapshotPath, candidate);
       const point = scenario.slice('migration-'.length);
-      run('migration', ['apps/cli/test/support/backup-migration-worker.ts',candidate,point], point === 'success' ? 'success' : 'kill');
+      const events = run('migration', ['apps/cli/test/support/backup-migration-worker.ts',candidate,point], point === 'success' ? 'success' : 'kill');
+      if (point !== 'success') assert.deepEqual(events, [{ event: 'migration-crash', point }]);
       const candidateDb = new DatabaseSync(candidate);
       try {
-        const version = point === 'before-commit' ? 39 : 40;
-        assert.equal(candidateDb.prepare('PRAGMA user_version').get()!.user_version,version);
-        const metadata = candidateDb.prepare('SELECT schema_version,ddl_hash FROM schema_meta').get()!;
-        assert.equal(metadata.schema_version,version);
-        assert.ok(String(candidateDb.prepare("SELECT sql FROM sqlite_schema WHERE name='schema_meta'").get()!.sql).includes(`CHECK(schema_version=${version})`));
-        if (version === 40) assert.equal(metadata.ddl_hash,hash(JSON.stringify(candidateDb.prepare('SELECT type,name,sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY type,name').all())));
-        assert.equal(candidateDb.prepare('PRAGMA quick_check').get()!.quick_check, 'ok');
-        assert.deepEqual(candidateDb.prepare('PRAGMA foreign_key_check').all(), []);
+        const checks = verifyMigration(candidateDb, snapshotPath, point);
+        writeFileSync(join(path,'migration-checks.json'), JSON.stringify(checks, null, 2) + '\n');
       } finally { candidateDb.close(); }
       assert.equal(hash(readFileSync(snapshotPath)), saved.database.hash);
     }
