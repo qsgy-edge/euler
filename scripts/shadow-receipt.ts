@@ -1,7 +1,7 @@
 import { basename, join } from 'node:path';
 import { readFileSync, readdirSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
-import { check, fileIdentity, probeSchemaDigest, sameFile, sha256 } from '@euler/core';
+import { check, fileIdentity, probeSchemaDigest, sameFile, sha256, uuid } from '@euler/core';
 import type { SourceAck } from '@euler/core';
 import { inspectShadowLayout, openQuiescentDatabase, reopenShadow, withQuiescentShadow } from '../apps/cli/src/shadow-stage.ts';
 import type { ShadowLayout } from '../apps/cli/src/shadow-stage.ts';
@@ -52,14 +52,27 @@ function inspectQuiescentPreparation(layout: ShadowLayout,fresh: Snapshot,origin
       return {sessionId:s.session_id,...artifact(path)};
     });
     check(carriers.length === readdirSync(layout.stage).filter(name=>/^session(?:-|\.)/.test(name)).length,'shadow-unregistered-carrier');
-    const [first, ...rawArchive] = readFileSync(join(layout.stage,'session.jsonl'),'utf8').trimEnd().split('\n');
+    const rawBytes = readFileSync(join(layout.stage,'session.jsonl'));
+    check(rawBytes.at(-1) === 10, 'shadow-original-ack-mismatch');
+    const [first, ...rawArchive] = new TextDecoder('utf-8', { fatal: true }).decode(rawBytes).slice(0, -1).split('\n');
     const header = JSON.parse(first!);
     check(header.schema === 'cli-session@1' && isDeepStrictEqual(header.binding, bindingOf(sandbox)), 'shadow-original-ack-mismatch');
-    const raw = new Map(rawArchive.map(line => {
+    const raw = new Map<string, { role: string; text: string; projectId: string | null; hash: string; byteLength: number }>();
+    for (const line of rawArchive) {
+      if (/^ +$/.test(line)) continue;
+      check(line.length > 0, 'shadow-original-ack-mismatch');
       const event = JSON.parse(line);
+      uuid(event.eventId);
+      check(event.schema === 'cli-input@1' && ['user', 'assistant', 'tool'].includes(event.role)
+        && typeof event.text === 'string' && event.text.length > 0 && Buffer.byteLength(event.text) <= 65536,
+        'shadow-original-ack-mismatch');
       const projectId = event.projectId === undefined ? header.binding.projectId : event.projectId;
-      return [event.eventId, { role: event.role, text: event.text, projectId, hash: sha256(line), byteLength: Buffer.byteLength(line) }] as const;
-    }));
+      if (projectId !== null) uuid(projectId);
+      check(line === JSON.stringify({ schema: event.schema, eventId: event.eventId, role: event.role, text: event.text,
+        ...(event.projectId === undefined ? {} : { projectId }) }) && !raw.has(event.eventId),
+        'shadow-original-ack-mismatch');
+      raw.set(event.eventId, { role: event.role, text: event.text, projectId, hash: sha256(line), byteLength: Buffer.byteLength(line) });
+    }
     const expectedRefs = new Map(fresh.entries.map(entry => {
       const original = raw.get(entry.eventId);
       check(original && original.role === 'user' && original.projectId === entry.projectId

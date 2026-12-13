@@ -3099,11 +3099,17 @@ export class ProbeStore {
         check(row.attempt_id === payload.attemptId && attempts.some(attempt => attempt.attempt_id === row.attempt_id), 'ledger-evidence-gap');
       } else check(row.attempt_id === null, 'ledger-evidence-gap');
     }
-    const startedEvents = new Set(events.filter(row => row.kind === 'model/request-attempt-started@v1').map(row => String(row.attempt_id)));
-    const finishedEvents = new Set(events.filter(row => row.kind === 'model/request-attempt-finished@v1').map(row => String(row.attempt_id)));
-    const assemblyEvents = new Set(events.filter(row => row.kind === 'context/assembly@v1')
-      .map(row => (JSON.parse(String(row.payload)) as { assemblyId: string }).assemblyId));
-    check(assemblyEvents.size === assemblies.length
+    const startedList = events.filter(row => row.kind === 'model/request-attempt-started@v1');
+    const finishedList = events.filter(row => row.kind === 'model/request-attempt-finished@v1');
+    const reconciledList = events.filter(row => row.kind === 'model/request-attempt-reconciled@v1');
+    const assemblyList = events.filter(row => row.kind === 'context/assembly@v1');
+    const startedEvents = new Set(startedList.map(row => String(row.attempt_id)));
+    const finishedEvents = new Set(finishedList.map(row => String(row.attempt_id)));
+    const reconciledEvents = new Set(reconciledList.map(row => String(row.attempt_id)));
+    const assemblyEvents = new Set(assemblyList.map(row => (JSON.parse(String(row.payload)) as { assemblyId: string }).assemblyId));
+    check(startedList.length === startedEvents.size && finishedList.length === finishedEvents.size
+      && reconciledList.length === reconciledEvents.size && assemblyList.length === assemblyEvents.size
+      && assemblyEvents.size === assemblies.length
       && assemblies.every(assembly => assemblyEvents.has(String(assembly.assembly_id))), 'ledger-evidence-gap');
     check((run.state === 'authorized') === !events.some(row => row.kind === 'run-revoked' || row.kind === 'run-sealed'), 'ledger-evidence-gap');
     check(run.state !== 'revoked' || events.some(row => row.kind === 'run-revoked'), 'ledger-evidence-gap');
@@ -3229,7 +3235,7 @@ export class ProbeStore {
         const raw = this.#archiveRef(event.source);
         check(raw.role === 'assistant', 'invalid-model-response');
         const reply = JSON.parse(raw.text);
-        check(['end','tools','length','error'].includes(reply.stop) && Array.isArray(reply.calls)
+        check(typeof reply.text === 'string' && ['end','tools','length','error'].includes(reply.stop) && Array.isArray(reply.calls)
           && reply.calls.length === event.calls.length && (event.calls.length > 0) === (reply.stop === 'tools'), 'invalid-model-response');
         event = { ...event, stop: reply.stop };
       }
@@ -3326,7 +3332,8 @@ export class ProbeStore {
       if (!requireArchive && ledger.recovery && (!this.#readSource || !recoveryAllowsRead(this.#db, final.source))) return;
       const source = this.#archiveRef(final.source);
       const reply = JSON.parse(source.text);
-      check(source.role === 'assistant' && reply.stop === 'end' && Array.isArray(reply.calls) && !reply.calls.length, 'ledger-evidence-gap');
+      check(source.role === 'assistant' && typeof reply.text === 'string'
+        && reply.stop === 'end' && Array.isArray(reply.calls) && !reply.calls.length, 'ledger-evidence-gap');
     }
   }
 
@@ -6798,7 +6805,10 @@ export class ProbeStore {
         && event.comparison_peer_head_id === expectedPeer.headEventId, 'comparison-evidence-gap');
       const proof = this.#db.prepare('SELECT * FROM verification_runs WHERE run_id=?').get(event.verification_run_id!);
       check(proof && proof.record_id === recordId && proof.revision_id === currentHead.revisionId
-        && proof.result === payload.result, 'comparison-evidence-gap');
+        && proof.result === payload.result && proof.evidence_json === JSON.stringify(payload.evidence), 'comparison-evidence-gap');
+      this.#verificationEvidence(proof, 'comparison-evidence-gap');
+      check(JSON.stringify(payload.sourceUnits ?? []) === JSON.stringify(this.#verificationSourceUnits(String(proof.run_id), 'comparison-evidence-gap')),
+        'comparison-evidence-gap');
       const verdictResult = String(proof.result);
       const input = payload.input as MemoryComparison | undefined;
       check(input?.schema === 'memory-comparison@1' && input.relation === evaluatedRelation

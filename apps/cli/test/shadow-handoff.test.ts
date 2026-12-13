@@ -12,7 +12,7 @@ import { rebuildShadow } from '../src/shadow-rebuild.ts';
 import { sha256 } from '@euler/core';
 import { consumePreparation, sealPreparation, tableInventory, verifyPreparation } from '../../../scripts/shadow-receipt.ts';
 
-for (const field of ['ordinal', 'digest', 'expanded_hash', 'job source', 'range project', 'source byte length', 'archive binding', 'lane', 'original_source_identity', 'source_project_id'] as const)
+for (const field of ['ordinal', 'digest', 'expanded_hash', 'job source', 'range project', 'source byte length', 'archive binding', 'missing trailing newline', 'duplicate archive event', 'non-canonical archive line', 'lane', 'original_source_identity', 'source_project_id'] as const)
   test(`shadow sealing independently rejects a mismatched ${field}`, async () => {
     const layout = createShadowLayout();
     try {
@@ -22,12 +22,27 @@ for (const field of ['ordinal', 'digest', 'expanded_hash', 'job source', 'range 
       const db = new DatabaseSync(join(layout.stage, 'store.sqlite3'));
       try {
         db.function('euler_store_writer', () => 1);
-        if (field === 'archive binding') {
+        if (field === 'archive binding' || field === 'missing trailing newline' || field === 'duplicate archive event' || field === 'non-canonical archive line') {
           const path = join(layout.stage, 'session.jsonl');
-          const [first, ...lines] = readFileSync(path, 'utf8').split('\n');
-          const header = JSON.parse(first!);
-          header.binding.branchId = randomUUID();
-          writeFileSync(path, [JSON.stringify(header), ...lines].join('\n'));
+          const content = readFileSync(path, 'utf8');
+          if (field === 'missing trailing newline') {
+            writeFileSync(path, content.slice(0, -1));
+          } else {
+            const [first, ...lines] = content.slice(0, -1).split('\n');
+            if (field === 'archive binding') {
+              const header = JSON.parse(first!);
+              header.binding.branchId = randomUUID();
+              writeFileSync(path, [JSON.stringify(header), ...lines].join('\n') + '\n');
+            } else if (field === 'duplicate archive event') {
+              const firstEvent = JSON.parse(lines[0]!);
+              const dup = JSON.stringify({ ...firstEvent, text: firstEvent.text + ' (dup)' });
+              writeFileSync(path, [first!, dup, ...lines].join('\n') + '\n');
+            } else {
+              const firstEvent = JSON.parse(lines[0]!);
+              const reordered = JSON.stringify({ eventId: firstEvent.eventId, schema: firstEvent.schema, role: firstEvent.role, text: firstEvent.text });
+              writeFileSync(path, [first!, reordered, ...lines.slice(1)].join('\n') + '\n');
+            }
+          }
         } else if (field === 'job source') {
           db.exec("DROP TRIGGER immutable_capture_job_sources_update; UPDATE capture_job_sources SET digest='broken'");
         } else if (field === 'range project' || field === 'source byte length') {
@@ -59,7 +74,8 @@ for (const field of ['ordinal', 'digest', 'expanded_hash', 'job source', 'range 
           assert.ok(db.prepare(`UPDATE capture_work_sources SET ${field}=${value} WHERE expanded=1`).run().changes);
         }
       } finally { db.close(); }
-      assert.throws(() => sealPreparation(layout, source), field === 'source byte length' || field === 'archive binding' ? /shadow-original-ack-mismatch/
+      assert.throws(() => sealPreparation(layout, source), ['source byte length', 'archive binding', 'missing trailing newline', 'duplicate archive event', 'non-canonical archive line'].includes(field)
+        ? /shadow-original-ack-mismatch/
         : /shadow-(verifier-scope|range-mismatch|import-binding)/);
     } finally { rmSync(layout.root, { recursive: true, force: true }); }
   });

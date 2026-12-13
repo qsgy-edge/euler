@@ -275,6 +275,37 @@ for (const fault of ['truncated reply', 'contradictory finish reason'] as const)
     } finally { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
   });
 
+test('response without text and duplicate contradictory attempt finished receipts are rejected', () => {
+  const sandbox = createSandbox(), probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+  try {
+    const session = new ProbeSession(probe.store, probe.activity,
+      { version: API_VERSION, binding: bindingOf(sandbox), source: probe.archive, transport: probe.transport }, DEFAULT_BUDGET);
+    let attemptId!: string;
+    try {
+      const event = (value: Parameters<typeof probe.store.appendAgentEvent>[2]) => probe.store.appendAgentEvent(probe.activity, session.runId, value);
+      event({ kind: 'opened', route: { provider: 'synthetic', model: 'none', route: 'local-counting', authNamespace: 'synthetic' } });
+      attemptId = session.dispatch(session.prepare(randomUUID(), '总结本轮结果')).attemptId;
+      const missingText = probe.archive.append(randomUUID(), JSON.stringify({ stop: 'end', calls: [] }), 'assistant');
+      assert.throws(() => event({ kind: 'response', attemptId, source: missingText, calls: [] }), /invalid-model-response/);
+      const source = probe.archive.append(attemptId, JSON.stringify({ text: '结果', calls: [], stop: 'end' }), 'assistant');
+      event({ kind: 'response', attemptId, source, calls: [] });
+      event({ kind: 'terminal', terminal: 'completed' });
+    } finally { session.close(); }
+    const db = new DatabaseSync(resourcesOf(sandbox).store.path);
+    try {
+      db.function('euler_store_writer', () => 1);
+      const finished = db.prepare("SELECT * FROM request_events WHERE run_id=? AND kind='model/request-attempt-finished@v1'").get(session.runId)!;
+      const maxSeq = Number(db.prepare('SELECT MAX(seq) AS s FROM request_events WHERE run_id=?').get(session.runId)!.s);
+      const dupPayload = JSON.stringify({ ...JSON.parse(String(finished.payload)), usage: { count: 1, finishReason: 'length' } });
+      db.prepare(`INSERT INTO request_events (event_id,run_id,seq,kind,attempt_id,activity_id,created_at,payload,hash)
+        VALUES (?,?,?,?,?,?,?,?,?)`).run(randomUUID(), session.runId, maxSeq + 1, 'model/request-attempt-finished@v1',
+        attemptId, finished.activity_id!, finished.created_at!, dupPayload, sha256(dupPayload));
+    } finally { db.close(); }
+    assert.throws(() => probe.store.agentStatus(probe.activity, session.runId), /ledger-evidence-gap/);
+    assert.throws(() => probe.store.auditStore(probe.activity), /ledger-evidence-gap/);
+  } finally { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
+});
+
 for (const fault of ['unknown tool outcome', 'missing final reply', 'truncated reply', 'contradictory finish reason'] as const)
   test(`episode verification rejects a corrupted transcript with completed terminal and ${fault}`, () => {
     const sandbox = createSandbox();

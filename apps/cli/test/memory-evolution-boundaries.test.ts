@@ -737,6 +737,36 @@ test('source invalidation restores an independent previous without requiring the
   } finally { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
 });
 
+test('source invalidation rollback rejects a corrupted comparison verification proof', () => {
+  const sandbox = createSandbox();
+  let probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+  try {
+    const first = verifiedCandidate(probe, '本项目保存原始日志').record!;
+    probe.store.promoteMemory(probe.activity, first.recordId, first);
+    const binding = { ...bindingOf(sandbox), sessionId: randomUUID() };
+    createSandboxSession(sandbox, binding);
+    probe.close(); probe = openProbe(sandbox, undefined, undefined, binding, undefined, true);
+    const second = verifiedCandidate(probe, '本项目现决定保存详细原始日志');
+    probe.store.promoteMemory(probe.activity, second.record!.recordId, second.record!);
+    for (const relation of ['same-claim','distinct','supersedes']) {
+      const lease = probe.store.claimCaptureJob(probe.activity, second.jobId, evolutionBudget, 30000)!;
+      probe.store.searchCaptureSources(lease, '本项目');
+      for (const ref of [first.source, second.source]) probe.store.expandCaptureSource(lease, { ref, offset: 0, limit: 4096 });
+      probe.store.completeCaptureVerification(lease, { result: relation === 'supersedes' ? 'pass' : 'block', evidence: [first.source, second.source] });
+    }
+    const db = new DatabaseSync(resourcesOf(sandbox).store.path);
+    try {
+      db.exec('DROP TRIGGER immutable_verification_runs_update');
+      const row = db.prepare("SELECT verification_run_id AS run_id FROM memory_events WHERE record_id=? AND kind='comparison' AND comparison_relation='supersedes' LIMIT 1")
+        .get(second.record!.recordId)!;
+      assert.equal(db.prepare('UPDATE verification_runs SET evidence_hash=? WHERE run_id=?').run('0'.repeat(64), row.run_id!).changes, 1);
+    } finally { db.close(); }
+    const path = sandbox.root + '/session-' + binding.sessionId + '.jsonl';
+    writeFileSync(path, readFileSync(path, 'utf8').replace('记住：本项目现决定保存详细原始日志', '记住：本项目没有保存详细原始日志'));
+    assert.throws(() => probe.store.revalidateMemory(probe.activity, second.record!.recordId), /comparison-evidence-gap/);
+  } finally { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
+});
+
 test('contradictions with disjoint platforms or effective periods cannot create a conflict set', () => {
   const sandbox = createSandbox(), probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
   try {
