@@ -60,7 +60,11 @@ function requestFacts(kind: RequestEventKind, payload: Record<string, unknown>) 
 }
 
 function checkRequestFacts(row: Record<string, unknown>, payload: Record<string, unknown>) {
-  const facts = requestFacts(row.kind as RequestEventKind, payload);
+  const kind = String(row.kind);
+  const expectedSchema = kind === 'agent/event@v1' ? undefined
+    : ['run-authorized','run-revoked','run-sealed','run-recovery-gap'].includes(kind) ? `${kind}@1` : kind;
+  check(payload.schema === expectedSchema && (kind === 'agent/event@v1') === (payload.event !== undefined), 'ledger-evidence-gap');
+  const facts = requestFacts(kind as RequestEventKind, payload);
   check(Object.entries(facts).every(([key, value]) => row[key] === value), 'ledger-evidence-gap');
 }
 
@@ -529,9 +533,23 @@ CREATE TRIGGER immutable_intent_delete BEFORE DELETE ON intent_events WHEN euler
 CREATE TABLE request_runs (
   run_id TEXT PRIMARY KEY, stream_id TEXT NOT NULL REFERENCES execution_streams(stream_id), owner_kind TEXT NOT NULL,
   owner_id TEXT NOT NULL, authorization_id TEXT NOT NULL, activity_id TEXT NOT NULL REFERENCES owner_activities(id),
-  epoch INTEGER NOT NULL, budget TEXT NOT NULL, intent_event_id TEXT, intent_hash TEXT, related_run_id TEXT,
+  epoch INTEGER NOT NULL, budget TEXT NOT NULL, budget_hash TEXT,
+  context_limit INTEGER CHECK(context_limit>0 AND context_limit<=1000000),
+  output_reserve INTEGER CHECK(output_reserve>0 AND output_reserve<=1000000),
+  safety_margin INTEGER CHECK(safety_margin>0 AND safety_margin<=1000000),
+  max_model_attempts INTEGER CHECK(max_model_attempts>0 AND max_model_attempts<=1000000),
+  max_tool_calls INTEGER CHECK(max_tool_calls>0 AND max_tool_calls<=1000000),
+  max_total_tokens INTEGER CHECK(max_total_tokens>0 AND max_total_tokens<=1000000),
+  wall_clock_ms INTEGER CHECK(wall_clock_ms>0 AND wall_clock_ms<=1000000),
+  tool_timeout_ms INTEGER CHECK(tool_timeout_ms>0 AND tool_timeout_ms<=1000000),
+  intent_event_id TEXT, intent_hash TEXT, related_run_id TEXT,
   authorized_at TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('authorized','revoked','sealed')),
-  redacted INTEGER NOT NULL DEFAULT 0 CHECK(redacted IN (0,1))
+  redacted INTEGER NOT NULL DEFAULT 0 CHECK(redacted IN (0,1)),
+  CHECK((redacted=1 AND budget_hash IS NULL AND context_limit IS NULL AND output_reserve IS NULL AND safety_margin IS NULL
+    AND max_model_attempts IS NULL AND max_tool_calls IS NULL AND max_total_tokens IS NULL AND wall_clock_ms IS NULL AND tool_timeout_ms IS NULL)
+    OR (redacted=0 AND budget_hash IS NOT NULL AND context_limit IS NOT NULL AND output_reserve IS NOT NULL AND safety_margin IS NOT NULL
+      AND max_model_attempts IS NOT NULL AND max_tool_calls IS NOT NULL AND max_total_tokens IS NOT NULL
+      AND wall_clock_ms IS NOT NULL AND tool_timeout_ms IS NOT NULL AND output_reserve+safety_margin<context_limit))
 ) STRICT;
 CREATE TABLE request_events (
   event_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES request_runs(run_id),
@@ -572,6 +590,18 @@ CREATE TABLE request_assemblies (
   claim_head_event_id TEXT REFERENCES memory_events(event_id), context TEXT,
   UNIQUE(run_id,identity_hash)
 ) STRICT;
+CREATE TABLE request_assembly_memories (
+  assembly_id TEXT NOT NULL REFERENCES request_assemblies(assembly_id),
+  ordinal INTEGER NOT NULL CHECK(ordinal>=0),
+  record_id TEXT NOT NULL REFERENCES memory_records(record_id),
+  revision_id TEXT NOT NULL REFERENCES memory_revisions(revision_id),
+  head_event_id TEXT NOT NULL REFERENCES memory_events(event_id),
+  reason TEXT NOT NULL CHECK(reason IN ('selected-memory','retrieved-memory')),
+  PRIMARY KEY(assembly_id,ordinal),
+  UNIQUE(assembly_id,record_id),
+  FOREIGN KEY(record_id,head_event_id,revision_id) REFERENCES memory_events(record_id,event_id,revision_id)
+) STRICT;
+CREATE INDEX request_assembly_memory_lookup ON request_assembly_memories(record_id,assembly_id);
 CREATE TABLE request_attempts (
   attempt_id TEXT PRIMARY KEY REFERENCES execution_events(attempt_id),
   assembly_id TEXT NOT NULL REFERENCES request_assemblies(assembly_id),
@@ -786,7 +816,8 @@ CREATE TABLE memory_events (
     AND payload IS NOT NULL AND payload_hash IS NOT NULL AND source_event_id IS NOT NULL AND kind NOT IN ('purge-logical-commit','purge-cleanup-incomplete','purge-controlled-complete'))
     OR (record_id IS NULL AND seq IS NULL AND revision_id IS NULL AND before_snapshot IS NULL AND after_snapshot IS NULL
       AND request_hash IS NULL AND origin_host_id IS NULL AND origin_seq IS NULL AND payload IS NULL AND payload_hash IS NULL
-      AND source_event_id IS NULL AND batch_id IS NULL AND target_event_id IS NULL AND receipt_id IS NOT NULL)),
+      AND source_event_id IS NULL AND batch_id IS NULL AND target_event_id IS NULL AND receipt_id IS NOT NULL
+      AND kind IN ('correct','forget','restore','rollback','purge-logical-commit','purge-cleanup-incomplete','purge-controlled-complete'))),
   CHECK((batch_id IS NULL)=(batch_ordinal IS NULL)),
   CHECK((comparison_origin_id IS NOT NULL)=(kind='comparison')),
   CHECK((comparison_job_id IS NOT NULL)=(kind='comparison')),
@@ -1037,6 +1068,10 @@ CREATE TABLE verification_evidence (
   source_owner TEXT NOT NULL, source_event_id TEXT NOT NULL, locator TEXT NOT NULL, hash TEXT NOT NULL, content_hash TEXT NOT NULL,
   PRIMARY KEY(run_id,ordinal)
 ) STRICT;
+CREATE TABLE verification_source_units (
+  run_id TEXT NOT NULL REFERENCES verification_runs(run_id), ordinal INTEGER NOT NULL CHECK(ordinal>=0),
+  unit_id TEXT NOT NULL REFERENCES source_units(unit_id), PRIMARY KEY(run_id,ordinal), UNIQUE(run_id,unit_id)
+) STRICT;
 CREATE TABLE proposal_evidence (
   proposal_id TEXT NOT NULL REFERENCES evolution_proposals(proposal_id), ordinal INTEGER NOT NULL,
   source_owner TEXT NOT NULL, source_event_id TEXT NOT NULL, locator TEXT NOT NULL, hash TEXT NOT NULL, content_hash TEXT NOT NULL,
@@ -1071,11 +1106,11 @@ CREATE INDEX memory_corroboration ON provenance_refs(owner_id,source_event_id) W
 CREATE INDEX rule_file_lookup ON project_rule_publications(project_id,dev,ino);
 CREATE INDEX memory_heads_eligibility ON memory_heads(lifecycle, verification, scope_kind, scope_id, scope_resolved);
 PRAGMA user_version=${probeSchemaVersion};
-` + ['project_rule_publications','capture_scope_sources','capture_scope_resolutions','session_project_bindings','workspaces','workspace_projects','memory_discovery_projects','memory_discovery_targets','presentation_targets','activation_batches','schema_meta','sessions','execution_streams','execution_events','memory_applicability','comparison_peers','request_events','request_source_grants','projects','project_resources','memory_scopes','conflict_sets','conflict_members','verification_evidence','proposal_evidence','proposal_source_units','projection_jobs','feedback_events','source_query_receipts','store_recovery_events','store_recovered_owners'].map(table => `
+` + ['project_rule_publications','capture_scope_sources','capture_scope_resolutions','session_project_bindings','workspaces','workspace_projects','memory_discovery_projects','memory_discovery_targets','presentation_targets','activation_batches','schema_meta','sessions','execution_streams','execution_events','memory_applicability','comparison_peers','request_events','request_source_grants','request_assembly_memories','projects','project_resources','memory_scopes','conflict_sets','conflict_members','verification_evidence','verification_source_units','proposal_evidence','proposal_source_units','projection_jobs','feedback_events','source_query_receipts','store_recovery_events','store_recovered_owners'].map(table => `
 CREATE TRIGGER immutable_${table}_update BEFORE UPDATE ON ${table} ${['request_events','execution_events','execution_streams','store_recovery_events'].includes(table) ? 'WHEN euler_purge_writer()!=1 ' : ''}BEGIN SELECT RAISE(ABORT,'append-only'); END;
 CREATE TRIGGER immutable_${table}_delete BEFORE DELETE ON ${table} WHEN euler_purge_writer()!=1 BEGIN SELECT RAISE(ABORT,'append-only'); END;
-`).join('') + ['owner_policies','project_rule_publications','capture_scope_sources','intent_tasks','capture_scope_resolutions','session_project_bindings','memory_heads','intent_heads','owner_fences','host_operation_delivery','workspaces','workspace_projects','host_presentations','pending_operations','presentation_targets','activation_batches','schema_meta','sessions','intent_events','owner_activities','maintenance_residuals','execution_streams','execution_events','request_runs','request_events','request_source_grants','request_assemblies','request_attempts','memory_records','memory_revisions','memory_events','comparison_peers','memory_applicability','capture_jobs','provenance_refs',
-  'verification_runs','verification_evidence','proposal_evidence','proposal_source_units','projection_jobs','feedback_events','search_projection_jobs','source_projection_jobs','conflict_sets','conflict_members','evolution_proposals','memory_discovery_grants','memory_discovery_targets','source_appends','source_units','source_query_receipts','host_info_batches','capture_work','capture_work_sources','compartments','store_snapshots','store_restores','store_recovery_events','store_recovered_owners'].map(table => `
+`).join('') + ['owner_policies','project_rule_publications','capture_scope_sources','intent_tasks','capture_scope_resolutions','session_project_bindings','memory_heads','intent_heads','owner_fences','host_operation_delivery','workspaces','workspace_projects','host_presentations','pending_operations','presentation_targets','activation_batches','schema_meta','sessions','intent_events','owner_activities','maintenance_residuals','execution_streams','execution_events','request_runs','request_events','request_source_grants','request_assemblies','request_assembly_memories','request_attempts','memory_records','memory_revisions','memory_events','comparison_peers','memory_applicability','capture_jobs','provenance_refs',
+  'verification_runs','verification_evidence','verification_source_units','proposal_evidence','proposal_source_units','projection_jobs','feedback_events','search_projection_jobs','source_projection_jobs','conflict_sets','conflict_members','evolution_proposals','memory_discovery_grants','memory_discovery_targets','source_appends','source_units','source_query_receipts','host_info_batches','capture_work','capture_work_sources','compartments','store_snapshots','store_restores','store_recovery_events','store_recovered_owners'].map(table => `
 CREATE TRIGGER owned_${table}_insert BEFORE INSERT ON ${table}
 WHEN euler_store_writer()!=1 BEGIN SELECT RAISE(ABORT,'store-owned-identity'); END;
 `).join('') + ['memory_heads','intent_heads','owner_fences','host_operation_delivery','memory_discovery_grants','host_presentations','pending_operations','owner_activities','maintenance_residuals','request_runs','request_assemblies','request_attempts','source_appends','source_projection_jobs','host_info_batches','capture_work','capture_work_sources','store_snapshots','store_restores'].flatMap(table => ['UPDATE','DELETE'].map(operation => `
@@ -1118,6 +1153,7 @@ export class ProbeStore {
   readonly #readSource: ((input: SourceAck) => { text: string; role?: 'user' | 'assistant' | 'tool' }) | undefined;
   #depth = 0;
   #verifiedAgentVersion: number | undefined;
+  #verifiedAssemblyMemoriesVersion: number | undefined;
   #auditingSources = false;
   #committingOperation: string | null = null;
   #purging = false;
@@ -2146,13 +2182,49 @@ export class ProbeStore {
     const version = Number(this.#db.prepare('PRAGMA data_version').get()!.data_version);
     if (version === this.#verifiedAgentVersion) return;
     for (const row of this.#db.prepare(`SELECT e.* FROM request_events e JOIN request_runs r ON r.run_id=e.run_id
-      WHERE e.kind='agent/event@v1' AND r.redacted=0`).iterate()) {
-      check(sha256(String(row.payload)) === row.hash, 'ledger-evidence-gap');
-      const payload = JSON.parse(String(row.payload));
+      WHERE r.redacted=0`).iterate()) {
+      check(row.payload !== null && sha256(String(row.payload)) === row.hash, 'ledger-evidence-gap');
+      const payload = JSON.parse(String(row.payload)) as Record<string, unknown>;
       check(payload.runId === row.run_id, 'ledger-evidence-gap');
       checkRequestFacts(row, payload);
     }
     this.#verifiedAgentVersion = version;
+  }
+
+  #assemblyMemories(assemblyId: string): { recordId: string; revisionId: string; headEventId: string; reason: AssemblyMemoryUse['reason'] }[] {
+    const rows = this.#db.prepare('SELECT * FROM request_assembly_memories WHERE assembly_id=? ORDER BY ordinal').all(assemblyId);
+    return rows.map((row, index) => {
+      check(Number(row.ordinal) === index, 'ledger-evidence-gap');
+      return {
+        recordId: String(row.record_id),
+        revisionId: String(row.revision_id),
+        headEventId: String(row.head_event_id),
+        reason: String(row.reason) as AssemblyMemoryUse['reason'],
+      };
+    });
+  }
+
+  #checkAssemblyMemories(assemblyId: string, usedMemories: readonly AssemblyMemoryUse[]): void {
+    const typed = this.#assemblyMemories(assemblyId);
+    check(typed.length === usedMemories.length && typed.every((row, index) => {
+      const use = usedMemories[index]!;
+      return row.recordId === use.recordId && row.revisionId === use.revisionId
+        && row.headEventId === use.headEventId && row.reason === use.reason;
+    }), 'ledger-evidence-gap');
+  }
+
+  #verifyAssemblyMemories(): void {
+    const version = Number(this.#db.prepare('PRAGMA data_version').get()!.data_version);
+    if (version === this.#verifiedAssemblyMemoriesVersion) return;
+    check(!this.#db.prepare(`SELECT 1 FROM request_assembly_memories m
+      JOIN request_assemblies a ON a.assembly_id=m.assembly_id
+      JOIN request_runs r ON r.run_id=a.run_id WHERE r.redacted=1 LIMIT 1`).get(), 'ledger-evidence-gap');
+    for (const row of this.#db.prepare(`SELECT a.assembly_id,a.used_memories FROM request_assemblies a
+      JOIN request_runs r ON r.run_id=a.run_id WHERE r.redacted=0`).iterate()) {
+      check(row.used_memories !== null, 'ledger-evidence-gap');
+      this.#checkAssemblyMemories(String(row.assembly_id), JSON.parse(String(row.used_memories)) as AssemblyMemoryUse[]);
+    }
+    this.#verifiedAssemblyMemoriesVersion = version;
   }
 
   #requestRun(stream: Pick<Activity, 'streamId'>, runId: string): RequestRun {
@@ -2165,8 +2237,13 @@ export class ProbeStore {
       check(owner.ownerKind === 'session' && current.ownerKind === 'session' && owner.ownerId === current.ownerId
         && (owner.projectId === null || owner.projectId === current.projectId), 'request-scope-mismatch');
     }
+    check(sha256(String(row.budget)) === row.budget_hash, 'ledger-evidence-gap');
     const budget = JSON.parse(String(row.budget)) as ProbeBudget;
     validateBudget(budget);
+    check(budget.contextLimit === Number(row.context_limit) && budget.outputReserve === Number(row.output_reserve)
+      && budget.safetyMargin === Number(row.safety_margin) && budget.maxModelAttempts === Number(row.max_model_attempts)
+      && budget.maxToolCalls === Number(row.max_tool_calls) && budget.maxTotalTokens === Number(row.max_total_tokens)
+      && budget.wallClockMs === Number(row.wall_clock_ms) && budget.toolTimeoutMs === Number(row.tool_timeout_ms), 'ledger-evidence-gap');
     return {
       runId, streamId: String(row.stream_id), ownerKind: String(row.owner_kind) as RequestRun['ownerKind'],
       ownerId: String(row.owner_id), authorizationId: String(row.authorization_id), activityId: String(row.activity_id),
@@ -2274,11 +2351,17 @@ export class ProbeStore {
       const stream = this.#readStream(activity.streamId);
       check(!this.#db.prepare('SELECT 1 FROM request_runs WHERE run_id=?').get(runId), 'run-identity-conflict');
       const authorizedAt = new Date().toISOString();
+      const budgetJson = JSON.stringify(input.budget);
       this.#db.prepare(`INSERT INTO request_runs
-        (run_id,stream_id,owner_kind,owner_id,authorization_id,activity_id,epoch,budget,intent_event_id,intent_hash,related_run_id,authorized_at,state)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+        (run_id,stream_id,owner_kind,owner_id,authorization_id,activity_id,epoch,budget,budget_hash,
+         context_limit,output_reserve,safety_margin,max_model_attempts,max_tool_calls,max_total_tokens,
+         wall_clock_ms,tool_timeout_ms,intent_event_id,intent_hash,related_run_id,authorized_at,state)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
         .run(runId, stream.streamId, stream.ownerKind, stream.ownerId, stream.authorization.id, activity.id,
-          activity.epoch, JSON.stringify(input.budget), input.intent?.eventId ?? null, input.intent?.hash ?? null,
+          activity.epoch, budgetJson, sha256(budgetJson), input.budget.contextLimit, input.budget.outputReserve,
+          input.budget.safetyMargin, input.budget.maxModelAttempts, input.budget.maxToolCalls,
+          input.budget.maxTotalTokens, input.budget.wallClockMs, input.budget.toolTimeoutMs,
+          input.intent?.eventId ?? null, input.intent?.hash ?? null,
           input.relatedRunId, authorizedAt, 'authorized');
       this.#requestEvent(runId, 'run-authorized', null, JSON.stringify({ schema: 'run-authorized@1', runId,
         streamId: stream.streamId, ownerKind: stream.ownerKind, ownerId: stream.ownerId,
@@ -2441,6 +2524,10 @@ export class ProbeStore {
           JSON.stringify(input.sources), JSON.stringify(usedMemories), input.intent?.eventId ?? null, input.intent?.hash ?? null,
           JSON.stringify(input.zones), JSON.stringify(input.selection), input.degradation, 'not-dispatched', input.claimHeadEventId ?? null,
           input.context ? JSON.stringify(input.context) : null);
+      for (const [ordinal, use] of usedMemories.entries()) {
+        this.#db.prepare('INSERT INTO request_assembly_memories VALUES (?,?,?,?,?,?)')
+          .run(assemblyId, ordinal, use.recordId, use.revisionId, use.headEventId, use.reason);
+      }
       this.#requestEvent(input.runId, 'context/assembly@v1', null, JSON.stringify({
         schema: 'context/assembly@v1', assemblyId, runId: input.runId, epoch: input.epoch, route: input.route,
         model: input.model, policyHash: input.policyHash, estimator: input.estimator, payloadHash: input.payloadHash,
@@ -2956,6 +3043,7 @@ export class ProbeStore {
       }
       check(JSON.stringify(assemblyPayload.sources) === JSON.stringify(decodedAssembly.sources.map(source => ({ eventId: source.eventId, hash: source.hash })))
         && JSON.stringify(assemblyPayload.usedMemories) === JSON.stringify(decodedAssembly.usedMemories), 'ledger-evidence-gap');
+      this.#checkAssemblyMemories(String(assembly.assembly_id), decodedAssembly.usedMemories);
       const assemblyAttempts = attempts.filter(attempt => attempt.assembly_id === assembly.assembly_id);
       for (const [index, attempt] of assemblyAttempts.entries()) {
         check(attempt.ordinal === index + 1 && attempt.payload_hash === assembly.payload_hash
@@ -4265,7 +4353,21 @@ export class ProbeStore {
     return range;
   }
 
-  #captureWorkSources(jobId: string, scope: MemoryScope, allowedRaw: readonly SourceAck[] | null) {
+  #peerFeedbackSources(recordId: string, revisionId: string): SourceAck[] {
+    const sources: SourceAck[] = [];
+    for (const row of this.#db.prepare('SELECT * FROM feedback_events WHERE record_id=? AND revision_id=? ORDER BY rowid')
+      .all(recordId, revisionId)) {
+      const receipt = this.#readFeedbackReceipt(row);
+      const evidence = receipt.evidence as { source?: SourceAck } | null;
+      if (evidence?.source?.schema === 'cli-source-ack@1' && !sources.some(ref => sameSourceAck(ref, evidence.source!))) {
+        sources.push(evidence.source);
+      }
+    }
+    return sources;
+  }
+
+  #captureWorkSources(jobId: string, scope: MemoryScope, allowedRaw: readonly SourceAck[],
+    projects: readonly string[] = localProjects(this.#binding), binding: Binding = this.#binding) {
     const rows = this.#db.prepare('SELECT * FROM capture_work_sources WHERE job_id=? ORDER BY ordinal').all(jobId);
     return rows.map((row, index) => {
       const ordinal = Number(row.ordinal), start = Number(row.start_offset), end = Number(row.end_offset);
@@ -4284,7 +4386,8 @@ export class ProbeStore {
           && start === unit.offset && end === unit.offset + unit.length && end <= points.length, 'capture-evidence-gap');
       } else {
         check(start === 0 && end === points.length
-          && (allowedRaw === null || allowedRaw.some(allowed => sameSourceAck(allowed, ref))), 'capture-evidence-gap');
+          && allowedRaw.some(allowed => sameSourceAck(allowed, ref)), 'capture-evidence-gap');
+        this.#validateRawSource(ref, undefined, scope, projects, binding);
       }
       const expanded = row.expanded === 1;
       if (expanded) {
@@ -4406,19 +4509,34 @@ export class ProbeStore {
           reason = 'reverification-evidence-required';
         this.#verifyAgentIndex();
         const boundaryRunId = jobRow.boundary_run_id === null ? null : String(jobRow.boundary_run_id);
-        const completed = boundaryRunId !== null && Boolean(this.#db.prepare(`SELECT 1 FROM request_events e
-          JOIN request_runs r ON r.run_id=e.run_id
-          WHERE e.run_id=? AND r.redacted=0 AND e.kind='agent/event@v1'
-            AND e.agent_kind='terminal' AND e.agent_terminal='completed' LIMIT 1`).get(boundaryRunId));
-        const observed = boundaryRunId !== null && result.evidence.some(ref => this.#db.prepare(`SELECT e.* FROM request_events e
-          JOIN request_runs r ON r.run_id=e.run_id
-          WHERE e.run_id=? AND r.redacted=0 AND e.kind='agent/event@v1'
-            AND e.agent_kind='tool-result' AND e.tool_outcome='success'
-            AND e.source_event_id=? AND e.source_owner=?`)
-          .all(boundaryRunId, ref.eventId, ref.binding.sessionId).some(row => {
-            check(sha256(String(row.payload)) === row.hash, 'capture-evidence-gap');
-            return sameSourceAck(JSON.parse(String(row.payload)).event.result.source, ref);
-          }));
+        let completed = false;
+        let observed = false;
+        if (job.record.type === 'episode' && boundaryRunId !== null) {
+          const runRow = this.#db.prepare(`SELECT r.run_id,r.stream_id FROM request_runs r
+            JOIN execution_streams s ON s.stream_id=r.stream_id
+            WHERE r.run_id=? AND r.redacted=0 AND s.principal_id=? AND (s.project_id=? OR s.project_id IS NULL)`)
+            .get(boundaryRunId, this.#binding.ownerId, this.#binding.projectId);
+          if (runRow) {
+            const ledger = this.#readRequestLedger(this.#requestRun({ streamId: String(runRow.stream_id) }, boundaryRunId));
+            const agentState = this.#readAgentLedger(ledger);
+            const hasGap = ledger.events.some(event => event.kind === 'run-recovery-gap');
+            const hasUnknownTool = Boolean(this.#db.prepare(`SELECT 1 FROM request_events
+              WHERE run_id=? AND kind='agent/event@v1' AND agent_kind='tool-result' AND tool_outcome='unknown' LIMIT 1`)
+              .get(boundaryRunId));
+            const typedCompleted = Boolean(this.#db.prepare(`SELECT 1 FROM request_events
+              WHERE run_id=? AND kind='agent/event@v1' AND agent_kind='terminal' AND agent_terminal='completed' LIMIT 1`)
+              .get(boundaryRunId));
+            completed = typedCompleted && agentState.terminal === 'completed' && !hasGap && !hasUnknownTool;
+            observed = result.evidence.some(ref => this.#db.prepare(`SELECT e.* FROM request_events e
+              WHERE e.run_id=? AND e.kind='agent/event@v1'
+                AND e.agent_kind='tool-result' AND e.tool_outcome='success'
+                AND e.source_event_id=? AND e.source_owner=?`)
+              .all(boundaryRunId, ref.eventId, ref.binding.sessionId).some(row => {
+                check(sha256(String(row.payload)) === row.hash, 'capture-evidence-gap');
+                return sameSourceAck(JSON.parse(String(row.payload)).event.result.source, ref);
+              }));
+          }
+        }
         const fileObservation = result.evidence.some(ref => this.#db.prepare(`SELECT e.* FROM request_events e
           JOIN request_runs r ON r.run_id=e.run_id JOIN execution_streams s ON s.stream_id=r.stream_id
           WHERE s.principal_id=? AND s.project_id=? AND r.redacted=0 AND e.kind='agent/event@v1'
@@ -5086,6 +5204,7 @@ export class ProbeStore {
     // own token. Process death leaves the durable claim for expiry/takeover.
     let released = false;
     try {
+      let releasedInTx = false;
       const outcome = this.withActivity(activity, () => {
         const claim = this.#db.prepare('SELECT projection_until FROM owner_activities WHERE id=? AND projection_token=?')
           .get(activity.id, token);
@@ -5106,10 +5225,11 @@ export class ProbeStore {
           if (this.#db.isTransaction) {
             check(this.#db.prepare(`UPDATE owner_activities SET projection_until=NULL,projection_token=NULL
               WHERE id=? AND projection_token=?`).run(activity.id, token).changes === 1, 'projection-lease-stale');
-            released = true;
+            releasedInTx = true;
           }
         }
       });
+      released = releasedInTx;
       if (!outcome.ok) throw outcome.error;
       return outcome.value;
     } catch (error) {
@@ -6374,9 +6494,12 @@ export class ProbeStore {
       const events = this.#db.prepare(`SELECT * FROM feedback_events WHERE record_id=?
         AND observing_project_id=? ORDER BY rowid`).all(recordId, this.#binding.projectId)
         .map(row => this.#readFeedbackReceipt(row));
-      const runs = this.#db.prepare(`SELECT DISTINCT a.run_id FROM request_assemblies a JOIN request_runs r ON r.run_id=a.run_id
-        JOIN execution_streams s ON s.stream_id=r.stream_id JOIN json_each(a.used_memories) u
-        WHERE s.principal_id=? AND s.project_id=? AND json_extract(u.value,'$.recordId')=?`)
+      this.#verifyAssemblyMemories();
+      const runs = this.#db.prepare(`SELECT DISTINCT a.run_id FROM request_assembly_memories m
+        JOIN request_assemblies a ON a.assembly_id=m.assembly_id
+        JOIN request_runs r ON r.run_id=a.run_id
+        JOIN execution_streams s ON s.stream_id=r.stream_id
+        WHERE s.principal_id=? AND s.project_id=? AND r.redacted=0 AND m.record_id=?`)
         .all(this.#binding.ownerId, this.#binding.projectId, recordId);
       const injected = runs.flatMap(row => this.#readProjectRequestLedger(String(row.run_id)).assemblies.flatMap(assembly =>
         assembly.usedMemories.filter(use => use.recordId === recordId).map(use => ({ ...use, assemblyId: assembly.assemblyId,
@@ -7412,6 +7535,9 @@ export class ProbeStore {
       this.#db.prepare('INSERT INTO verification_evidence VALUES (?,?,?,?,?,?,?)')
         .run(runId, ordinal, ref.binding.sessionId, ref.eventId, ref.locator, ref.hash, ref.contentHash);
     }
+    for (const [ordinal, unitId] of sourceUnits.entries()) {
+      this.#db.prepare('INSERT INTO verification_source_units VALUES (?,?,?)').run(runId, ordinal, unitId);
+    }
     return runId;
   }
   #readProvenance(row: Record<string, unknown>, reason = 'memory-evidence-gap'): SourceAck {
@@ -7441,20 +7567,29 @@ export class ProbeStore {
       .all(this.#binding.ownerId, scope.kind, scope.id);
     const peers: MemoryRecord[] = [];
     for (const row of rows) {
+      const record = this.#readMemoryHead(String(row.record_id));
+      const recordAppliesTo = canonicalMemoryConditions(this.#readAppliesTo(record.revisionId));
+      const recordSources = this.#memorySources(record);
       check(sha256(String(row.payload)) === row.payload_hash, 'memory-evidence-gap');
       const { before, suppression } = JSON.parse(String(row.payload)) as { before: MemoryRecord;
         suppression: { ownerId: string; recordId: string; revisionId: string; headEventId: string;
           scope: MemoryScope; appliesTo: string[]; claimKey: string; contentHash: string; sources: SourceAck[] } };
       check(suppression && suppression.ownerId === this.#binding.ownerId && suppression.recordId === row.record_id
-        && suppression.revisionId === before.revisionId && suppression.headEventId === before.headEventId
-        && suppression.claimKey === before.claimKey && suppression.contentHash === before.contentHash
+        && suppression.revisionId === before.revisionId && suppression.revisionId === record.revisionId
+        && suppression.headEventId === before.headEventId
+        && suppression.claimKey === before.claimKey && suppression.claimKey === record.claimKey
+        && suppression.contentHash === before.contentHash && suppression.contentHash === record.contentHash
         && JSON.stringify(suppression.scope) === JSON.stringify(before.scope)
+        && JSON.stringify(suppression.scope) === JSON.stringify(record.scope)
         && JSON.stringify(suppression.appliesTo) === JSON.stringify(canonicalMemoryConditions(before.appliesTo))
-        && suppression.sources.some(source => sameSourceAck(source, before.source)), 'memory-evidence-gap');
+        && JSON.stringify(suppression.appliesTo) === JSON.stringify(recordAppliesTo)
+        && suppression.sources.some(source => sameSourceAck(source, before.source))
+        && suppression.sources.length === recordSources.length
+        && recordSources.every(source => suppression.sources.some(saved => sameSourceAck(saved, source))), 'memory-evidence-gap');
       // A CLI archive session is the logical source lineage; event IDs and byte ranges are versions within it.
-      if (JSON.stringify(suppression.appliesTo) === JSON.stringify(canonicalMemoryConditions(appliesTo))
-        && suppression.sources.some(source => sources.some(input => input.binding.ownerId === source.binding.ownerId
-          && input.binding.sessionId === source.binding.sessionId))) peers.push(this.#readMemoryHead(String(row.record_id)));
+      if (JSON.stringify(recordAppliesTo) === JSON.stringify(canonicalMemoryConditions(appliesTo))
+        && recordSources.some(source => sources.some(input => input.binding.ownerId === source.binding.ownerId
+          && input.binding.sessionId === source.binding.sessionId))) peers.push(record);
     }
     return peers;
   }
@@ -7720,6 +7855,13 @@ export class ProbeStore {
     this.#checkEvidenceRows('verification_evidence', 'run_id', String(row.run_id), evidence);
     return evidence;
   }
+  #verificationSourceUnits(runId: string, reason = 'verification-evidence-gap'): string[] {
+    const rows = this.#db.prepare('SELECT ordinal,unit_id FROM verification_source_units WHERE run_id=? ORDER BY ordinal').all(runId);
+    return rows.map((row, index) => {
+      check(Number(row.ordinal) === index, reason);
+      return String(row.unit_id);
+    });
+  }
   #checkVerification(record: MemoryRecord, readSources = false, projects: readonly string[] = localProjects(this.#binding),
     sourceChecks?: MemorySourceCheck): void {
     if (!record.verificationRunId) { check(!['verified','conflicted'].includes(record.verification), 'verification-evidence-gap'); return; }
@@ -7727,13 +7869,13 @@ export class ProbeStore {
     check(row && row.record_id === record.recordId && row.revision_id === record.revisionId
       && (!['verified','conflicted'].includes(record.verification) || row.result === 'pass'), 'verification-evidence-gap');
     const evidence = this.#verificationEvidence(row);
+    const sourceUnits = this.#verificationSourceUnits(record.verificationRunId);
     if (readSources) {
       const event = this.#db.prepare(`SELECT payload,payload_hash FROM memory_events WHERE record_id=? AND kind='verify'
         AND verification_run_id=?`).get(record.recordId, record.verificationRunId);
       const saved = event && JSON.parse(String(event.payload));
       if (event) check(sha256(String(event.payload)) === event.payload_hash && saved.runId === row.run_id
-        && saved.result === row.result, 'verification-evidence-gap');
-      const sourceUnits: string[] = saved?.sourceUnits ?? [];
+        && saved.result === row.result && JSON.stringify(saved.sourceUnits ?? []) === JSON.stringify(sourceUnits), 'verification-evidence-gap');
       for (const ref of evidence) this.#validateVerificationSource(ref, record.scope, sourceUnits, projects, sourceChecks?.discovery);
       this.#checkComparisonEvidence(record, projects, true, sourceChecks);
     }
@@ -7767,9 +7909,11 @@ export class ProbeStore {
           && proof.result === verdict.result && proof.evidence_json === JSON.stringify(verdict.evidence), 'comparison-evidence-gap');
         if (proof.result !== 'pass') continue;
         this.#verificationEvidence(proof, 'comparison-evidence-gap');
+        const sourceUnits = this.#verificationSourceUnits(runId, 'comparison-evidence-gap');
+        check(JSON.stringify(verdict.sourceUnits ?? []) === JSON.stringify(sourceUnits), 'comparison-evidence-gap');
         if (readSources) {
           for (const ref of verdict.evidence as SourceAck[])
-            this.#validateVerificationSource(ref, record.scope, verdict.sourceUnits ?? [], projects, sourceChecks.discovery);
+            this.#validateVerificationSource(ref, record.scope, sourceUnits, projects, sourceChecks.discovery);
           if (event.comparison_relation === 'same-claim') {
             const candidateEndpoint = this.#parseMemorySnapshot(String(event.before_snapshot));
             const peerRow = this.#db.prepare(`SELECT e.after_snapshot,e.payload,e.payload_hash FROM memory_events e
@@ -8071,16 +8215,22 @@ export class ProbeStore {
       const jobId = String(row.job_id);
       const jobRow = this.#db.prepare('SELECT payload FROM capture_jobs WHERE job_id=?').get(jobId)!;
       const jobPayload = JSON.parse(String(jobRow.payload));
+      const jobBinding = (jobPayload.source as SourceAck).binding;
       const scope: MemoryScope = this.#scopeResolution(jobId)?.scope ?? jobPayload.scope;
       const range: SourceAck[] = jobPayload.range ?? [jobPayload.source];
-      this.#captureWorkSources(jobId, scope, row.comparison_event_id ? null : range);
+      const replay = row.comparison_event_id ? this.#memoryComparisonReplay(jobId) : null;
+      const allowedRaw = replay
+        ? [...range, ...replay.state.peers.flatMap(peer => [peer.source, ...this.#peerFeedbackSources(peer.recordId, peer.revisionId)])]
+        : range;
+      this.#captureWorkSources(jobId, scope, allowedRaw, projects, jobBinding);
       if (row.run_id) {
         const stream = this.#db.prepare("SELECT stream_id FROM execution_streams WHERE owner_kind='job' AND owner_id=?").get(jobId);
         check(stream, 'request-scope-mismatch');
         this.#requestRun({ streamId: String(stream.stream_id) }, String(row.run_id));
       }
-      if (row.comparison_event_id) this.#memoryComparisonState(jobId);
     }
+    this.#verifyAgentIndex();
+    this.#verifyAssemblyMemories();
     for (const row of this.#db.prepare('SELECT stream_id FROM execution_streams').all()) {
       this.#readStream(String(row.stream_id));
       const events = this.#db.prepare('SELECT seq FROM execution_events WHERE stream_id=? ORDER BY seq').all(row.stream_id!);
@@ -8091,7 +8241,10 @@ export class ProbeStore {
     }
     for (const row of this.#db.prepare('SELECT record_id FROM memory_records').all()) this.#replayMemoryHead(String(row.record_id));
     for (const row of this.#db.prepare('SELECT * FROM provenance_refs').all()) sources(this.#readProvenance(row));
-    for (const row of this.#db.prepare('SELECT * FROM verification_runs').all()) this.#verificationEvidence(row);
+    for (const row of this.#db.prepare('SELECT * FROM verification_runs').all()) {
+      this.#verificationEvidence(row);
+      this.#verificationSourceUnits(String(row.run_id));
+    }
     for (const row of this.#db.prepare("SELECT after_snapshot FROM memory_events WHERE kind='comparison' AND record_id IS NOT NULL").all())
       this.#checkComparisonEvidence(this.#parseMemorySnapshot(String(row.after_snapshot)), projects, false);
     for (const row of this.#db.prepare('SELECT DISTINCT event_id FROM comparison_peers').all()) {

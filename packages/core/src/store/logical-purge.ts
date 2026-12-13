@@ -20,12 +20,12 @@ export const PURGE_DATABASE_INVENTORY = {
     'project_resources', 'workspaces', 'workspace_projects', 'memory_scopes', 'source_projection_health',
     'store_recovery_events', 'store_recovery_sessions', 'store_recovery_reads', 'store_recovered_owners', 'store_recovery_owner_seals', 'store_owner_issues', 'execution_streams', 'execution_events', 'controlled_file_writes', 'file_versions', 'file_version_reads'],
   content: ['owner_policies', 'project_rule_publications', 'session_project_bindings', 'intent_events', 'intent_heads', 'memory_discovery_grants', 'memory_discovery_projects',
-    'memory_discovery_targets', 'request_source_grants', 'source_query_receipts', 'memory_records', 'memory_revisions', 'memory_applicability',
+    'memory_discovery_targets', 'request_source_grants', 'request_assembly_memories', 'source_query_receipts', 'memory_records', 'memory_revisions', 'memory_applicability',
     'capture_scope_sources', 'capture_scope_resolutions', 'capture_jobs', 'compartments', 'capture_work_sources', 'capture_work', 'provenance_refs', 'memory_heads', 'comparison_peers', 'memory_events',
     'host_presentations', 'presentation_targets', 'pending_operations', 'host_operation_delivery', 'activation_batches',
     'projection_jobs', 'host_info_batches', 'source_appends', 'source_units', 'source_projection_jobs', 'search_documents',
     'search_projection_jobs', 'feedback_events', 'verification_runs', 'conflict_sets', 'conflict_members',
-    'evolution_proposals', 'verification_evidence', 'proposal_evidence', 'proposal_source_units'],
+    'evolution_proposals', 'verification_evidence', 'verification_source_units', 'proposal_evidence', 'proposal_source_units'],
   ledger: ['request_runs', 'request_events', 'request_assemblies', 'request_attempts'],
   backup: ['store_snapshots', 'store_restores'],
 } as const;
@@ -33,7 +33,7 @@ export const PURGE_DATABASE_INVENTORY = {
 const identities: Record<string, readonly string[]> = {
   project_rule_publications: ['publication_id'], intent_events: ['event_id'], intent_heads: [],
   memory_discovery_grants: ['grant_id'], memory_discovery_projects: [], memory_discovery_targets: [],
-  request_source_grants: ['event_id'], source_query_receipts: ['query_id'], memory_records: ['record_id'],
+  request_source_grants: ['event_id'], request_assembly_memories: ['assembly_id'], source_query_receipts: ['query_id'], memory_records: ['record_id'],
   memory_revisions: ['record_id', 'revision_id'], memory_applicability: [], capture_jobs: ['job_id'],
   capture_scope_sources: ['job_id'], capture_scope_resolutions: ['job_id'], compartments: ['job_id'], capture_work_sources: ['job_id'], capture_work: ['job_id'], provenance_refs: ['ref_id'], memory_heads: ['record_id'],
   memory_events: ['event_id', 'record_id'], comparison_peers: [], host_presentations: ['presentation_id', 'operation_id', 'token'],
@@ -42,7 +42,7 @@ const identities: Record<string, readonly string[]> = {
   projection_jobs: ['job_id'], host_info_batches: ['batch_id', 'entry_id'], source_units: ['unit_id'],
   source_projection_jobs: ['job_id'], search_documents: ['unit_id'], search_projection_jobs: [],
   feedback_events: ['feedback_id'], verification_runs: ['run_id', 'record_id'], conflict_sets: ['conflict_set_id'],
-  conflict_members: ['conflict_set_id'], evolution_proposals: ['proposal_id'], verification_evidence: ['run_id'],
+  conflict_members: ['conflict_set_id'], evolution_proposals: ['proposal_id'], verification_evidence: ['run_id'], verification_source_units: ['run_id'],
   proposal_evidence: ['proposal_id'], proposal_source_units: ['proposal_id'],
   request_runs: ['run_id'], request_events: ['event_id', 'run_id'], request_assemblies: ['assembly_id', 'run_id'],
   request_attempts: ['attempt_id', 'run_id'],
@@ -1799,7 +1799,9 @@ export function applyLogicalPurge(db: DatabaseSync, plan: PurgePlan): void {
       payload_hash=NULL,budget=NULL,sources=NULL,used_memories=NULL,intent_event_id=NULL,intent_hash=NULL,zones=NULL,
       selection=NULL,degradation=NULL,claim_head_event_id=NULL,context=NULL WHERE run_id=?`).run(run.run_id!);
     db.prepare('UPDATE request_attempts SET payload_hash=NULL,encoding=NULL,hash_algorithm=NULL,adapter_version=NULL WHERE run_id=?').run(run.run_id!);
-    db.prepare(`UPDATE request_runs SET state='sealed',redacted=1,budget='{}',authorization_id='',
+    db.prepare(`UPDATE request_runs SET state='sealed',redacted=1,budget='{}',budget_hash=NULL,
+      context_limit=NULL,output_reserve=NULL,safety_margin=NULL,max_model_attempts=NULL,max_tool_calls=NULL,
+      max_total_tokens=NULL,wall_clock_ms=NULL,tool_timeout_ms=NULL,authorization_id='',
       intent_event_id=NULL,intent_hash=NULL,related_run_id=NULL WHERE run_id=?`).run(run.run_id!);
     db.prepare("UPDATE execution_streams SET redacted=1,authorization_id=CASE WHEN owner_kind='session' THEN authorization_id ELSE '' END WHERE stream_id=?").run(run.stream_id!);
     if (run.owner_kind === 'job' && plan.tokens.has(String(run.owner_id))) {

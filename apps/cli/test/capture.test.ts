@@ -204,3 +204,53 @@ test('episode verification enforces typed run terminal and successful tool outco
     assert.equal(verified.record!.verification, 'verified');
   } finally { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
 });
+
+test('episode verification rejects a corrupted transcript with completed terminal and unknown tool outcome', () => {
+  const sandbox = createSandbox();
+  const probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+  try {
+    const budget = { ...DEFAULT_BUDGET, maxToolCalls: 16, maxTotalTokens: 65536, contextLimit: 32768 };
+    const session = new ProbeSession(probe.store, probe.activity,
+      { version: API_VERSION, binding: bindingOf(sandbox), source: probe.archive, transport: probe.transport }, budget);
+    let toolSource!: ReturnType<typeof probe.archive.append>;
+    try {
+      const prepared = session.prepare(randomUUID(), '执行构建并记录观察结果');
+      const event = (value: Parameters<typeof probe.store.appendAgentEvent>[2]) => probe.store.appendAgentEvent(probe.activity, session.runId, value);
+      event({ kind: 'opened', route: { provider: 'synthetic', model: 'none', route: 'local-counting', authNamespace: 'synthetic' } });
+      event({ kind: 'input', source: prepared.input, mode: 'steer' });
+      event({ kind: 'admitted', eventIds: [prepared.input.eventId] });
+      event({ kind: 'bound', assemblyId: prepared.assemblyId, eventIds: [prepared.input.eventId] });
+      const receipt = session.dispatch(prepared), okCall = randomUUID(), unknownCall = randomUUID(), argumentsHash = sha256(JSON.stringify({ query: 'logs' }));
+      const response = probe.archive.append(randomUUID(), JSON.stringify({
+        text: '', calls: [{ callId: okCall, name: 'source.search', argumentsHash }, { callId: unknownCall, name: 'source.search', argumentsHash }], stop: 'tools',
+      }), 'assistant');
+      event({ kind: 'response', attemptId: receipt.attemptId, source: response,
+        calls: [{ callId: okCall, name: 'source.search', argumentsHash }, { callId: unknownCall, name: 'source.search', argumentsHash }] });
+      event({ kind: 'tool-started', callId: okCall });
+      toolSource = probe.archive.append(randomUUID(), JSON.stringify({ callId: okCall, outcome: 'success', modelResult: 'build-ok' }), 'tool');
+      event({ kind: 'tool-result', result: { callId: okCall, argumentsHash, executionState: 'started', outcome: 'success', errorClass: null, source: toolSource } });
+      event({ kind: 'tool-started', callId: unknownCall });
+      const secondSource = probe.archive.append(randomUUID(), JSON.stringify({ callId: unknownCall, outcome: 'success', modelResult: 'step-2' }), 'tool');
+      event({ kind: 'tool-result', result: { callId: unknownCall, argumentsHash, executionState: 'started', outcome: 'success', errorClass: null, source: secondSource } });
+      event({ kind: 'terminal', terminal: 'completed' });
+    } finally { session.close(); }
+    const job = probe.store.queueCaptureBoundary(probe.activity, session.runId)!;
+    let lease = probe.store.claimCaptureJob(probe.activity, job.jobId, budget, 30000)!;
+    probe.store.captureProposedMemory(lease, { type: 'episode', content: '本轮构建观察通过' });
+    lease = probe.store.claimCaptureJob(probe.activity, job.jobId, budget, 30000)!;
+    probe.store.searchCaptureSources(lease, 'build-ok');
+    probe.store.expandCaptureSource(lease, { ref: toolSource, offset: 0, limit: 4096 });
+    const db = new DatabaseSync(resourcesOf(sandbox).store.path);
+    try {
+      db.exec('DROP TRIGGER immutable_request_events_update');
+      const rows = db.prepare("SELECT event_id,payload FROM request_events WHERE run_id=? AND agent_kind='tool-result' ORDER BY seq").all(session.runId);
+      const second = rows[1]!;
+      const forged = JSON.parse(String(second.payload));
+      forged.event.result.outcome = 'unknown';
+      const payload = JSON.stringify(forged);
+      db.prepare("UPDATE request_events SET tool_outcome='unknown',payload=?,hash=? WHERE event_id=?")
+        .run(payload, sha256(payload), second.event_id!);
+    } finally { db.close(); }
+    assert.throws(() => probe.store.completeCaptureVerification(lease, { result: 'pass', evidence: [toolSource] }), /unknown-tool/);
+  } finally { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
+});

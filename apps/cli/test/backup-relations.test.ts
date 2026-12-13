@@ -259,6 +259,8 @@ test('audit rejects capture work referencing another execution owner', t => {
 });
 
 function rewriteMemoryEventPayload(db: DatabaseSync, eventId: string, mutate: (payload: Record<string, unknown>) => void, extraSql = '', extraParams: (string | number | null)[] = []) {
+  for (const row of db.prepare("SELECT name FROM sqlite_schema WHERE type='trigger' AND tbl_name='projection_jobs' AND sql LIKE '%UPDATE%'").all())
+    db.exec(`DROP TRIGGER "${String(row.name).replaceAll('"', '""')}"`);
   const row = db.prepare('SELECT payload FROM memory_events WHERE event_id=?').get(eventId)!;
   const parsed = JSON.parse(String(row.payload)) as Record<string, unknown>;
   mutate(parsed);
@@ -293,8 +295,6 @@ test('audit and comparison replay reject nulled same_claim_candidate_id even whe
     const mid = probe.store.completeCaptureVerification(lease1, { result: 'pass', evidence: [candidate.source, firstComparison.peer.source] });
     assert.equal(mid.stage, 'comparing');
     damage(sandbox.root, 'memory_events', db => {
-      for (const row of db.prepare("SELECT name FROM sqlite_schema WHERE type='trigger' AND tbl_name='projection_jobs' AND sql LIKE '%UPDATE%'").all())
-        db.exec(`DROP TRIGGER "${String(row.name).replaceAll('"', '""')}"`);
       const row = db.prepare(`SELECT event_id FROM memory_events
         WHERE record_id=? AND kind='comparison' AND same_claim_candidate_id=?`)
         .get(candidate.record!.recordId, peers[0]!.record!.recordId)!;
@@ -323,8 +323,6 @@ for (const field of ['relation', 'replacements'] as const)
       const mid = probe.store.completeCaptureVerification(lease1, { result: 'pass', evidence: [candidate.source, firstComparison.peer.source] });
       assert.equal(mid.stage, 'comparing');
       damage(sandbox.root, 'memory_events', db => {
-        for (const row of db.prepare("SELECT name FROM sqlite_schema WHERE type='trigger' AND tbl_name='projection_jobs' AND sql LIKE '%UPDATE%'").all())
-          db.exec(`DROP TRIGGER "${String(row.name).replaceAll('"', '""')}"`);
         const work = db.prepare('SELECT comparison_event_id FROM capture_work WHERE job_id=?').get(candidate.jobId)!;
         rewriteMemoryEventPayload(db, String(work.comparison_event_id), payload => {
           const state = payload.comparison as { relation: string; replacements: string[] };
@@ -359,8 +357,6 @@ test('emptying activate payload.previous JSON does not hide a superseded memory 
     }
     const current = probe.store.readCaptureJob(probe.activity, second.jobId).record!;
     damage(sandbox.root, 'memory_events', db => {
-      for (const row of db.prepare("SELECT name FROM sqlite_schema WHERE type='trigger' AND tbl_name='projection_jobs' AND sql LIKE '%UPDATE%'").all())
-        db.exec(`DROP TRIGGER "${String(row.name).replaceAll('"', '""')}"`);
       rewriteMemoryEventPayload(db, current.headEventId, payload => { payload.previous = []; });
     });
     const feedback = probe.archive.append(randomUUID(), JSON.stringify({ schema: 'memory-feedback@1', kind: 'user_wrong',
@@ -440,5 +436,112 @@ for (const field of ['automatic', 'lane'] as const)
         assert.throws(() => probe.store.readMemory(probe.activity, record.recordId), /memory-evidence-gap/);
       }
       assert.throws(() => probe.store.auditStore(probe.activity), /memory-evidence-gap/);
+    } finally { probe.store.close(); discardFixture(sandbox.root); }
+  });
+
+test('flipping a request_events row kind to run-sealed with nulled facts fails closed', t => {
+  const sandbox = fixture(t.name), probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+  try {
+    const runId = randomUUID();
+    probe.store.authorizeRequestRun(probe.activity, runId, { budget: evolutionBudget, intent: null, relatedRunId: null });
+    probe.store.markRequestRecoveryGap(probe.activity, runId);
+    probe.store.sealRequestRun(probe.activity, runId);
+    damage(sandbox.root, 'request_events', db => {
+      assert.equal(db.prepare("UPDATE request_events SET kind='run-sealed' WHERE run_id=? AND kind='run-recovery-gap'")
+        .run(runId).changes, 1);
+    });
+    assert.throws(() => probe.store.authorizeRequestRun(probe.activity, randomUUID(),
+      { budget: evolutionBudget, intent: null, relatedRunId: runId }), /ledger-evidence-gap/);
+    assert.throws(() => probe.store.auditStore(probe.activity), /ledger-evidence-gap/);
+  } finally { probe.store.close(); discardFixture(sandbox.root); }
+});
+
+test('audit rejects a foreign raw source in capture_work_sources on a comparing job', t => {
+  const sandbox = fixture(t.name), probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+  try {
+    const first = verifiedCandidate(probe, '本项目保留原始日志').record!;
+    probe.store.promoteMemory(probe.activity, first.recordId, first);
+    const second = verifiedCandidate(probe, '本项目保存原始日志');
+    probe.store.promoteMemory(probe.activity, second.record!.recordId, second.record!);
+    const foreign = probe.archive.append(randomUUID(), '不属于本次比较的无关原始记录');
+    const refJson = JSON.stringify(foreign);
+    const len = Array.from('不属于本次比较的无关原始记录').length;
+    const digest = createHash('sha256').update(JSON.stringify([second.jobId, 0, foreign.binding.sessionId, foreign.eventId, null, 0, len, refJson])).digest('hex');
+    damage(sandbox.root, 'capture_work_sources', db => {
+      db.prepare('INSERT INTO capture_work_sources VALUES (?,?,?,?,?,?,?,0,NULL,NULL,?,?,NULL)')
+        .run(second.jobId, 0, foreign.binding.sessionId, foreign.eventId, null, 0, len, refJson, digest);
+    });
+    assert.throws(() => probe.store.auditStore(probe.activity), /capture-evidence-gap/);
+  } finally { probe.store.close(); discardFixture(sandbox.root); }
+});
+
+test('dropping a corroboration source from forget suppression payload JSON cannot bypass typed suppression', t => {
+  const sandbox = fixture(t.name);
+  const initial = bindingOf(sandbox);
+  const secondBinding = { ...initial, sessionId: randomUUID() };
+  createSandboxSession(sandbox, secondBinding);
+  let probe = openProbe(sandbox, undefined, undefined, initial, undefined, true);
+  try {
+    const firstInput = probe.archive.append(randomUUID(), '记住偏好：在本机保留日志');
+    const remembered = probe.store.rememberMemory(probe.activity, { input: firstInput, hostInfo: 'durable' });
+    assert.equal(remembered.status, 'activated');
+    probe.close();
+    probe = openProbe(sandbox, undefined, undefined, secondBinding, undefined, true);
+    const corroboratedInput = probe.archive.append(randomUUID(), '记住偏好：在本机保留日志');
+    probe.store.rememberMemory(probe.activity, { input: corroboratedInput, hostInfo: 'durable' });
+    const head = probe.store.readMemory(probe.activity, remembered.record!.recordId);
+    const forgotten = probe.store.forgetMemory(probe.activity, head.recordId, head).record;
+    damage(sandbox.root, 'memory_events', db => {
+      rewriteMemoryEventPayload(db, forgotten.headEventId, payload => {
+        const sup = payload.suppression as { sources: unknown[] };
+        sup.sources = [sup.sources[0]!];
+      });
+    });
+    const repeated = probe.archive.append(randomUUID(), '记住偏好：在本机保留日志');
+    assert.throws(() => probe.store.rememberMemory(probe.activity, { input: repeated, hostInfo: 'durable' }), /memory-evidence-gap|memory-suppressed/);
+  } finally { probe.close(); discardFixture(sandbox.root); }
+});
+
+for (const target of ['request-budget', 'assembly-memories', 'verification-source-units'] as const)
+  test(`tampering typed ${target} fails closed`, t => {
+    const sandbox = fixture(t.name);
+    const initial = bindingOf(sandbox);
+    const auxBinding = { ...initial, sessionId: randomUUID() };
+    createSandboxSession(sandbox, auxBinding);
+    let probe = openProbe(sandbox, undefined, undefined, auxBinding, undefined, true);
+    try {
+      const auxText = '已发布来源单元佐证：本项目保存原始日志';
+      const aux = probe.archive.append(randomUUID(), auxText);
+      const unit = probe.store.publishSourceUnit(probe.activity, approvedSourceUnit(probe, { ref: aux, projectId: initial.projectId,
+        kind: 'report-section', offset: 0, length: Array.from(auxText).length }));
+      probe.store.drainSourceProjection(probe.activity);
+      probe.close();
+      probe = openProbe(sandbox, undefined, undefined, initial, undefined, true);
+      const verified = verifiedCandidate(probe, '本项目保存原始日志', { evidence: [aux] });
+      const active = probe.store.promoteMemory(probe.activity, verified.record!.recordId, verified.record!).record;
+      const prepared = probe.session.prepare(randomUUID(), '本项目日志规则？', [active]);
+      probe.session.dispatch(prepared);
+      const runId = probe.session.runId;
+      assert.equal(probe.store.readMemoryFeedback(probe.activity, active.recordId).injected.length, 1);
+      if (target === 'request-budget') {
+        damage(sandbox.root, 'request_runs', db => {
+          assert.equal(db.prepare('UPDATE request_runs SET max_tool_calls=max_tool_calls+1 WHERE run_id=?').run(runId).changes, 1);
+        });
+        assert.throws(() => probe.store.requestStatus(probe.activity, runId), /ledger-evidence-gap/);
+        assert.throws(() => probe.store.auditStore(probe.activity), /ledger-evidence-gap/);
+      } else if (target === 'assembly-memories') {
+        damage(sandbox.root, 'request_assembly_memories', db => {
+          db.exec('DROP TRIGGER immutable_request_assembly_memories_delete');
+          assert.equal(db.prepare('DELETE FROM request_assembly_memories WHERE record_id=?').run(active.recordId).changes, 1);
+        });
+        assert.throws(() => probe.store.readMemoryFeedback(probe.activity, active.recordId), /ledger-evidence-gap/);
+        assert.throws(() => probe.store.auditStore(probe.activity), /ledger-evidence-gap/);
+      } else {
+        damage(sandbox.root, 'verification_source_units', db => {
+          db.exec('DROP TRIGGER immutable_verification_source_units_delete');
+          assert.equal(db.prepare('DELETE FROM verification_source_units WHERE unit_id=?').run(unit.unitId).changes, 1);
+        });
+        assert.throws(() => probe.store.readMemory(probe.activity, active.recordId), /verification-evidence-gap/);
+      }
     } finally { probe.store.close(); discardFixture(sandbox.root); }
   });
