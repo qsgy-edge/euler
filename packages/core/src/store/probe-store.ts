@@ -20,9 +20,9 @@ import { restrictShadowWrites } from './shadow-writes.ts';
 import { checkSqliteSnapshot, deleteSnapshot, inspectSnapshotFiles, removeSnapshotFiles, snapshotBytes, snapshotDataHash, snapshotDirectoryExists, syncSnapshotDirectory, syncSnapshotFile, verifiedSnapshotBytes, verifySnapshot, writeSnapshotFile } from './snapshots.ts';
 import type { SnapshotFile, StoreSnapshot, SnapshotCleanupManifest } from './snapshots.ts';
 import { auditFileEvidence, fileProvenanceDDL, fileVersion, physicalVersions } from './file-provenance.ts';
-import { checkStoreSchema, convertRecoveryStage, recoveryReadDDL } from './recovery-schema.ts';
-import { copyRecoveryHistory, ownerIssueDigest, recoveryOwnerKey, ownerRecoveryReceipt, sealRecoveryOwner, storedReads, limitLegacyReadCoverage, recoveryReadDigest, writeRecoveryReads, frozenRecoveryOwners, freezeSourceReads, recoverySourceOwners, recoveryAllowsRead, recoveryFileNames, recoveryReadProject, recoveryReceipts, readRecoveryPlanMetadata, restoreFile } from './snapshot-recovery.ts';
-import type { SnapshotRecoveryPlan, SnapshotRecoveryPreparation, SnapshotRecoveryReceipt } from './snapshot-recovery.ts';
+import { checkStoreSchema, probeSchemaVersion, recoveryReadDDL } from './recovery-schema.ts';
+import { copyRecoveryHistory, ownerIssueDigest, recoveryOwnerKey, ownerRecoveryReceipt, sealRecoveryOwner, storedReads, limitRecoveryReadCoverage, recoveryReadDigest, writeRecoveryReads, frozenRecoveryOwners, freezeSourceReads, recoverySourceOwners, recoveryAllowsRead, recoveryFileNames, recoveryReadProject, recoveryReceipts, readRecoveryPlanMetadata, restoreFile } from './snapshot-recovery.ts';
+import type { RecoverySourceReads, SnapshotRecoveryPlan, SnapshotRecoveryPreparation, SnapshotRecoveryReceipt } from './snapshot-recovery.ts';
 import type { ControlledFile, FileReceipt } from '../context/file-contract.ts';
 import { API_VERSION, check, localProjects, localScope, requireProject, sameBinding, sha256, sourceEventId, uuid, validateBudget } from '../contracts.ts';
 import type { Binding, ProbeBudget, SourceAck, SourceExcerpt } from '../contracts.ts';
@@ -302,7 +302,7 @@ const runnableCaptureJob = `NOT EXISTS(SELECT 1 FROM store_recovered_owners WHER
 const DDL = `
 CREATE TABLE schema_meta (
   singleton INTEGER PRIMARY KEY CHECK(singleton=1), store_id TEXT NOT NULL REFERENCES owner_fences(store_id),
-  schema_version INTEGER NOT NULL CHECK(schema_version=39), ddl_hash TEXT NOT NULL,
+  schema_version INTEGER NOT NULL CHECK(schema_version=${probeSchemaVersion}), ddl_hash TEXT NOT NULL,
   app_id TEXT NOT NULL, os_user TEXT NOT NULL
 ) STRICT;
 CREATE TABLE owner_fences (
@@ -324,11 +324,12 @@ CREATE TABLE store_snapshots (
   day TEXT NOT NULL, created_at TEXT NOT NULL, directory TEXT NOT NULL UNIQUE, dev TEXT, ino TEXT,
   state TEXT NOT NULL CHECK(state IN ('staging','ready','retired','deleted')), manifest TEXT, digest TEXT,
   activity_id TEXT NOT NULL REFERENCES owner_activities(id), cleanup TEXT, cleanup_digest TEXT,
+  data_hash TEXT CHECK(length(data_hash)=64),
   CHECK((cleanup IS NULL)=(cleanup_digest IS NULL)), CHECK((dev IS NULL)=(ino IS NULL)),
-  CHECK(state='staging' OR dev IS NOT NULL)
+  CHECK(state='staging' OR dev IS NOT NULL),
+  CHECK(state='deleted' OR (state='staging')=(data_hash IS NULL))
 ) STRICT;
-CREATE UNIQUE INDEX one_daily_snapshot ON store_snapshots(day) WHERE kind='daily' AND state IN ('ready','retired','deleted')
-  AND json_extract(manifest,'$.state')='ready';
+CREATE UNIQUE INDEX one_daily_snapshot ON store_snapshots(day) WHERE kind='daily' AND data_hash IS NOT NULL;
 CREATE TABLE store_recovery_events (
   operation_id TEXT PRIMARY KEY, receipt TEXT NOT NULL, digest TEXT NOT NULL, purged_owners_hash TEXT
 ) STRICT;
@@ -885,7 +886,7 @@ CREATE TRIGGER immutable_evolution_proposals_delete BEFORE DELETE ON evolution_p
 CREATE TRIGGER immutable_search_projection_jobs_update BEFORE UPDATE ON search_projection_jobs BEGIN SELECT RAISE(ABORT,'append-only'); END;
 CREATE TRIGGER immutable_search_projection_jobs_delete BEFORE DELETE ON search_projection_jobs WHEN euler_purge_writer()!=1 BEGIN SELECT RAISE(ABORT,'append-only'); END;
 CREATE INDEX memory_heads_eligibility ON memory_heads(lifecycle, verification, scope_kind, scope_id, scope_resolved);
-PRAGMA user_version=39;
+PRAGMA user_version=${probeSchemaVersion};
 ` + ['project_rule_publications','capture_scope_sources','capture_scope_resolutions','session_project_bindings','workspaces','workspace_projects','memory_discovery_projects','memory_discovery_targets','presentation_targets','activation_batches','schema_meta','sessions','execution_streams','execution_events','memory_applicability','request_events','projects','project_resources','memory_scopes','conflict_sets','conflict_members','verification_evidence','proposal_evidence','proposal_source_units','projection_jobs','feedback_events','source_query_receipts','store_recovery_events','store_recovered_owners'].map(table => `
 CREATE TRIGGER immutable_${table}_update BEFORE UPDATE ON ${table} ${['request_events','execution_events','execution_streams','store_recovery_events'].includes(table) ? 'WHEN euler_purge_writer()!=1 ' : ''}BEGIN SELECT RAISE(ABORT,'append-only'); END;
 CREATE TRIGGER immutable_${table}_delete BEFORE DELETE ON ${table} WHEN euler_purge_writer()!=1 BEGIN SELECT RAISE(ABORT,'append-only'); END;
@@ -913,7 +914,6 @@ WHEN NEW.acknowledged<OLD.acknowledged OR ${['presentation_id','session_id','bra
   'originating_id','supersedes_operation_id','batch_id','batch_digest','payload','payload_hash'].map(column => `NEW.${column} IS NOT OLD.${column}`).join(' OR ')}
 BEGIN SELECT RAISE(ABORT,'append-only'); END;
 ` + recoveryReadDDL;
-const restoreOnly = Symbol('snapshot-restore');
 export const probeSchemaDigest = sha256(DDL);
 // Fixed bounds (Ticket 08/14): the pinned next-turn delta and one Info registration chunk.
 const PINNED_DELTA_LIMIT = 16;
@@ -940,7 +940,7 @@ export class ProbeStore {
   readonly #purgeInputs = new WeakMap<PurgeInput, { text: string; tokens: Set<string>; epoch: number; coordinator: string }>();
 
   constructor(resources: StoreResources, storeId: string, binding: Binding, initialize = false,
-    readSource?: (input: SourceAck) => { text: string; role?: 'user' | 'assistant' | 'tool' }, appId = 'euler', queryRequest?: (attempt: RequestAttempt, legacyCounting: boolean) => RequestReconciliation, mode?: typeof restoreOnly) {
+    readSource?: (input: SourceAck) => { text: string; role?: 'user' | 'assistant' | 'tool' }, appId = 'euler', queryRequest?: (attempt: RequestAttempt, legacyCounting: boolean) => RequestReconciliation) {
     this.#appId = appId;
     this.#queryRequest = queryRequest;
     this.#readSource = readSource;
@@ -964,13 +964,13 @@ export class ProbeStore {
             .run(storeId, binding.ownerId, binding.hostId, resources.root.path, resources.root.identity.dev, resources.root.identity.ino,
               resources.store.path, resources.store.identity.dev, resources.store.identity.ino);
           this.#insertSession(binding, resources.source);
-          this.#db.prepare('INSERT INTO schema_meta VALUES (1,?,39,?,?,?)')
-            .run(storeId, probeSchemaDigest, appId, userInfo().username);
+          this.#db.prepare('INSERT INTO schema_meta VALUES (1,?,?,?,?,?)')
+            .run(storeId, probeSchemaVersion, probeSchemaDigest, appId, userInfo().username);
         });
       } else {
         check(this.#db.prepare('PRAGMA journal_mode').get()!.journal_mode === 'wal', 'invalid-journal-mode');
       }
-      checkStoreSchema(this.#db, probeSchemaDigest, storeId, appId, userInfo().username, mode === restoreOnly);
+      checkStoreSchema(this.#db, probeSchemaDigest, storeId, appId, userInfo().username);
       const row = this.#db.prepare('SELECT * FROM owner_fences WHERE store_id=?').get(storeId);
       check(row && row.owner_id === binding.ownerId && row.host_id === binding.hostId, 'store-binding-mismatch');
       check(JSON.stringify(this.sessionSource(binding)) === JSON.stringify(resources.source), 'store-binding-mismatch');
@@ -982,7 +982,7 @@ export class ProbeStore {
 
   static async recoverFromSnapshot(resources: StoreResources, storeId: string, binding: Binding, appId: string, snapshotId: string,
     read: (source: BoundFile, ref: SourceAck) => { text: string; role?: 'user' | 'assistant' | 'tool' }) {
-    const store: ProbeStore = new ProbeStore(resources, storeId, binding, false, ref => read(store.sessionSource(ref.binding), ref), appId, undefined, restoreOnly);
+    const store: ProbeStore = new ProbeStore(resources, storeId, binding, false, ref => read(store.sessionSource(ref.binding), ref), appId);
     const coordinator = randomUUID();
     try {
       // Only the existing approval for this backup can be resumed under its old fence.
@@ -7446,9 +7446,9 @@ export class ProbeStore {
     check(JSON.stringify(saved.directory.identity) === JSON.stringify(identity), 'snapshot-store-mismatch');
     if (saved.state === 'ready') {
       check(saved.schema === 'store-snapshot@1' && saved.storeId === this.#storeId && saved.kind === row.kind
-        && saved.createdAt === row.created_at && saved.day === row.day
+        && saved.createdAt === row.created_at && saved.day === row.day && saved.dataHash === row.data_hash
         && JSON.stringify(saved.root) === JSON.stringify(this.#resources.root), 'snapshot-store-mismatch');
-    } else check(saved.state === 'staging' && (row.state === 'staging' || row.state === 'deleted'), 'snapshot-store-mismatch');
+    } else check(saved.state === 'staging' && row.data_hash === null && (row.state === 'staging' || row.state === 'deleted'), 'snapshot-store-mismatch');
     return saved;
   }
 
@@ -7464,7 +7464,7 @@ export class ProbeStore {
 
   #dailySnapshotTaken(day: string): boolean {
     return !!this.#db.prepare(`SELECT 1 FROM store_snapshots WHERE kind='daily' AND day=?
-      AND state IN ('ready','retired','deleted') AND json_extract(manifest,'$.state')='ready'`).get(day);
+      AND data_hash IS NOT NULL`).get(day);
   }
 
   async createSnapshot(activity: Activity, host: { files: { file: BoundFile; role: 'owner-info' | 'receiver' }[]; validate: (sources: BoundSource[]) => void },
@@ -7498,13 +7498,13 @@ export class ProbeStore {
       try {
         reader.exec('BEGIN');
         const dataHash = snapshotDataHash(reader, files);
-        const last = this.#db.prepare("SELECT manifest FROM store_snapshots WHERE kind='daily' AND state='ready' ORDER BY created_at DESC LIMIT 1").get();
-        if (kind === 'daily' && last && (JSON.parse(String(last.manifest)) as StoreSnapshot).dataHash === dataHash) {
+        const last = this.#db.prepare("SELECT data_hash FROM store_snapshots WHERE kind='daily' AND state='ready' ORDER BY created_at DESC LIMIT 1").get();
+        if (kind === 'daily' && last?.data_hash === dataHash) {
           reader.close(); return { skipped: 'unchanged' as const };
         }
         const id = randomUUID(), path = join(this.#resources.root.path, `backup-${id}`);
         const draft = JSON.stringify({ id, directory: { path, identity: null }, files, state: 'staging' });
-        this.#db.prepare("INSERT INTO store_snapshots VALUES (?,?,?,?,?,NULL,NULL,'staging',?,?,?,NULL,NULL)")
+        this.#db.prepare("INSERT INTO store_snapshots VALUES (?,?,?,?,?,NULL,NULL,'staging',?,?,?,NULL,NULL,NULL)")
           .run(id, kind, day, createdAt, path, draft, sha256(draft), activity.id);
         return { reader, id, files, contents, dataHash };
       } catch (error) { reader.close(); throw error; }
@@ -7541,8 +7541,8 @@ export class ProbeStore {
       syncSnapshotDirectory(directory.path); syncSnapshotDirectory(this.#resources.root.path);
       verifySnapshot(snapshot);
       const manifest = JSON.stringify(snapshot);
-      this.#db.prepare("UPDATE store_snapshots SET state='ready',manifest=?,digest=? WHERE snapshot_id=? AND state='staging'")
-        .run(manifest, sha256(manifest), snapshot.id);
+      this.#db.prepare("UPDATE store_snapshots SET state='ready',manifest=?,digest=?,data_hash=? WHERE snapshot_id=? AND state='staging'")
+        .run(manifest, sha256(manifest), snapshot.dataHash, snapshot.id);
       if (kind === 'daily') this.#db.prepare(`UPDATE store_snapshots SET state='retired' WHERE kind='daily' AND state='ready'
         AND snapshot_id NOT IN (SELECT snapshot_id FROM store_snapshots WHERE kind='daily' AND state='ready' ORDER BY created_at DESC,snapshot_id DESC LIMIT 2)`).run();
       return { status: 'created' as const, snapshot, cleanup: null };
@@ -7736,7 +7736,7 @@ export class ProbeStore {
     check(snapshot.storeId === this.#storeId && JSON.stringify(snapshot.root) === JSON.stringify(this.#resources.root), 'snapshot-store-mismatch');
     verifySnapshot(snapshot);
     const source = new DatabaseSync(join(snapshot.directory.path, 'store.sqlite'), { readOnly: true });
-    try { checkStoreSchema(source, probeSchemaDigest, this.#storeId, this.#appId, userInfo().username, true); }
+    try { checkStoreSchema(source, probeSchemaDigest, this.#storeId, this.#appId, userInfo().username); }
     finally { source.close(); }
     return snapshot;
   }
@@ -7814,8 +7814,7 @@ export class ProbeStore {
         originals.push({ ...file, hash: sha256(bytes), bytes: bytes.length });
       };
       for (const file of preparation.files) save(file);
-      if (Number(this.#db.prepare('PRAGMA user_version').get()!.user_version) >= 36
-        && this.#db.prepare('SELECT 1 FROM file_version_reads LIMIT 1').get()) {
+      if (this.#db.prepare('SELECT 1 FROM file_version_reads LIMIT 1').get()) {
         // Delivery witnesses retained from the live generation must survive the final audit.
         // Check their preserved bytes before the owner loses the option to discard preparation.
         const replaced = this.#replacedSessions(preparation.snapshot, preparation.sources);
@@ -7885,7 +7884,7 @@ export class ProbeStore {
     writeSnapshotFile(plan.stage.path + '-wal', originalBytes(wal));
     const current = new DatabaseSync(plan.stage.path, { readOnly: true });
     try {
-      const originalVersion = checkStoreSchema(current, probeSchemaDigest, this.#storeId, this.#appId, userInfo().username, true);
+      checkStoreSchema(current, probeSchemaDigest, this.#storeId, this.#appId, userInfo().username);
       recoveryReceipts(current);
       const row = current.prepare("SELECT * FROM store_restores WHERE operation_id=? AND state='preparing'").get(plan.operationId);
       check(row, 'snapshot-recovery-evidence-gap');
@@ -7903,9 +7902,9 @@ export class ProbeStore {
         // Node 24.18's SQLite API can read the exact rollback-journal image produced by backup.
         check('deserialize' in snapshot && typeof snapshot.deserialize === 'function', 'snapshot-deserialization-unavailable');
         snapshot.deserialize(selectedImage);
-        checkStoreSchema(snapshot, probeSchemaDigest, this.#storeId, this.#appId, userInfo().username, true);
+        checkStoreSchema(snapshot, probeSchemaDigest, this.#storeId, this.#appId, userInfo().username);
         recoveryReceipts(snapshot);
-        const reads: NonNullable<SnapshotRecoveryPlan['sourceReads']> = {};
+        const reads: RecoverySourceReads = {};
         plan.sources = this.#controlledSourceOwners(current);
         for (const owner of recoverySourceOwners(snapshot, plan.sources)) {
           const matches = (file: SnapshotFile) => file.role === 'source' && file.source.path === owner.source.path
@@ -7921,11 +7920,8 @@ export class ProbeStore {
           original.role === 'project-output' && original.source.path === file.path
           && original.source.identity.dev === file.identity!.dev && original.source.identity.ino === file.identity!.ino), 'file-cleanup-evidence-gap');
         plan.controlledFiles = this.#recoveryPublications(files, snapshot, current);
-        // Legacy evidence can restrict a proven read, never grant one by itself.
-        if (originalVersion < 38 && plan.sourceReads) limitLegacyReadCoverage(reads, plan.sourceReads, originalVersion);
         if (plan.readSetDigest !== undefined) {
-          // An installed takeover has already discarded the legacy plan's detailed ceiling.
-          limitLegacyReadCoverage(reads, storedReads(this.#db, plan.operationId));
+          limitRecoveryReadCoverage(reads, storedReads(this.#db, plan.operationId));
           check(plan.readSetDigest === recoveryReadDigest(reads), 'snapshot-recovery-evidence-gap');
         }
         return reads;
@@ -7955,8 +7951,7 @@ export class ProbeStore {
         stage.function('euler_store_writer', () => 1);
         stage.function('euler_purge_writer', () => 0);
         stage.exec('PRAGMA foreign_keys=ON; BEGIN IMMEDIATE; PRAGMA defer_foreign_keys=ON;');
-        if (checkStoreSchema(stage, probeSchemaDigest, this.#storeId, this.#appId, userInfo().username, true) !== 39)
-          convertRecoveryStage(stage, probeSchemaDigest);
+        checkStoreSchema(stage, probeSchemaDigest, this.#storeId, this.#appId, userInfo().username);
         const copy = (table: string, row: Record<string, unknown>) => {
           const columns = Object.keys(row);
           stage.prepare(`INSERT OR IGNORE INTO ${table} (${columns.join(',')}) VALUES (${columns.map(() => '?').join(',')})`)
@@ -7974,22 +7969,19 @@ export class ProbeStore {
           this.#registerSourceOwner(stage, item.binding, item.source);
         }
         // Files written after the snapshot remain managed even when their request runs do not survive restore.
-        const hasVersions = Number(this.#db.prepare('PRAGMA user_version').get()!.user_version) >= 36;
-        for (const row of this.#db.prepare(hasVersions ? 'SELECT * FROM file_versions' : 'SELECT * FROM controlled_file_writes').all()) {
+        for (const row of this.#db.prepare('SELECT * FROM file_versions').all()) {
           const prior = stage.prepare('SELECT registration,digest FROM file_versions WHERE run_id=? AND call_id=?').get(row.run_id!, row.call_id!);
           check(!prior || prior.registration === row.registration && prior.digest === row.digest, 'file-cleanup-evidence-gap');
           if (!prior) copy('file_versions', row);
         }
         for (const row of this.#db.prepare('SELECT run_id,call_id FROM controlled_file_writes').all()) copy('controlled_file_writes', row);
-        if (hasVersions) {
-          // The stage already has the selected archives' own read witnesses. For archives kept
-          // in place, bring their witnesses from the live database, including after takeover.
-          const replaced = this.#replacedSessions(plan.snapshot, plan.sources);
-          for (const row of this.#db.prepare('SELECT * FROM file_version_reads').all()) if (!replaced.has(String(row.session_id))) {
-            const prior = stage.prepare('SELECT * FROM file_version_reads WHERE session_id=? AND event_id=?').get(row.session_id!,row.event_id!);
-            check(!prior || JSON.stringify(prior) === JSON.stringify(row), 'file-cleanup-evidence-gap');
-            if (!prior) copy('file_version_reads', row);
-          }
+        // The stage already has the selected archives' own read witnesses. For archives kept
+        // in place, bring their witnesses from the live database, including after takeover.
+        const replaced = this.#replacedSessions(plan.snapshot, plan.sources);
+        for (const row of this.#db.prepare('SELECT * FROM file_version_reads').all()) if (!replaced.has(String(row.session_id))) {
+          const prior = stage.prepare('SELECT * FROM file_version_reads WHERE session_id=? AND event_id=?').get(row.session_id!,row.event_id!);
+          check(!prior || JSON.stringify(prior) === JSON.stringify(row), 'file-cleanup-evidence-gap');
+          if (!prior) copy('file_version_reads', row);
         }
         // A post-snapshot file that is not overwritten by restore still has its actual publications.
         // Install those facts in the table used by both read-time observation and purge attribution.
@@ -8003,7 +7995,6 @@ export class ProbeStore {
         for (const row of this.#db.prepare('SELECT * FROM store_restores').all()) {
           if (row.state === 'prepared' || row.state === 'complete') {
             const metadata = row.operation_id === plan.operationId ? plan : readRecoveryPlanMetadata(row);
-            delete metadata.sourceReads;
             if (row.operation_id === plan.operationId) metadata.readSetDigest = recoveryReadDigest(reads);
             else delete metadata.readSetDigest;
             row.payload = JSON.stringify(metadata); row.digest = sha256(row.payload);
@@ -8640,8 +8631,7 @@ export class ProbeStore {
       let streamId = fence.coordinator_stream!;
       if (fence.state === 'open') {
         // The caller's coordinator token owns the fence, not a post-restore execution identity.
-        const issued = this.#db.prepare('PRAGMA user_version').get()!.user_version === 39
-          && this.#db.prepare('SELECT 1 FROM store_recovery_events LIMIT 1').get();
+        const issued = this.#db.prepare('SELECT 1 FROM store_recovery_events LIMIT 1').get();
         const ownerId = issued ? this.#issueOwner('maintenance', 'coordinator') : coordinator;
         streamId = this.#ensureStream('maintenance', ownerId, coordinator).streamId;
       }
@@ -8731,8 +8721,7 @@ export class ProbeStore {
             : tool.started ? 'unknown' : 'not_started' };
       });
     });
-    for (const row of (Number(database.prepare('PRAGMA user_version').get()!.user_version) >= 36 ? physicalVersions(database)
-      : database.prepare('SELECT * FROM controlled_file_writes ORDER BY run_id,call_id').all())) {
+    for (const row of physicalVersions(database)) {
       const registration = fileVersion(row);
       const { writeProof, ...replayed } = registration;
       const index = files.findIndex(f => f.runId === registration.runId && f.callId === registration.callId);

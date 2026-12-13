@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { ProbeStore } from '@euler/core';
+import { runBackupCli } from './support/backup-cli.ts';
 import { createSandbox, bindingOf, resourcesOf } from '../src/sandbox.ts';
 
 function prepare(fail = false) {
@@ -21,7 +22,13 @@ function prepare(fail = false) {
   finally { db.close(); }
 }
 
-test('maintenance can freeze and remove a failed backup without deleting canonical data', () => {
+function nextBackup(root: string) {
+  const result = runBackupCli(root, 'backup', []);
+  assert.equal(result.status, 0);
+  return result.events.find(event => event.event === 'backup-result').status;
+}
+
+test('maintenance can freeze and remove a failed backup without deleting canonical data or consuming the daily slot', () => {
   const { sandbox, id } = prepare(true);
   const store = new ProbeStore(resourcesOf(sandbox), sandbox.storeId, bindingOf(sandbox));
   const coordinator = randomUUID();
@@ -35,6 +42,7 @@ test('maintenance can freeze and remove a failed backup without deleting canonic
     assert.deepEqual(readFileSync(join(sandbox.root, 'session.jsonl')), source);
     store.discardSnapshot(coordinator, manifest);
     store.releaseMaintenance(coordinator);
+    assert.equal(nextBackup(sandbox.root), 'created');
   } finally { store.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
 });
 
@@ -53,6 +61,7 @@ test('deleted backup files with a lost acknowledgement resume without reapproval
     store.discardSnapshot(coordinator,manifest);
     store.releaseMaintenance(coordinator);
     assert.equal(existsSync(manifest.directory.path),false);
+    assert.equal(nextBackup(sandbox.root), 'daily-limit');
   } finally { fs.rmdirSync=remove; syncBuiltinESMExports(); store.close(); rmSync(sandbox.root,{recursive:true,force:true}); }
 });
 

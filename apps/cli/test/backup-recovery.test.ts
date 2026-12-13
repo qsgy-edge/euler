@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { createSandbox } from '../src/sandbox.ts';
-import { limitLegacyReadCoverage } from '../../../packages/core/src/store/snapshot-recovery.ts';
+import { sha256 } from '@euler/core';
 
 function cli(root: string, command: string, ...args: string[]) {
   return runBackupCli(root, command, args);
@@ -25,12 +25,33 @@ test(`${kind} snapshot selection does not close a healthy sandbox`, () => {
   } finally { rmSync(sandbox.root,{recursive:true,force:true}); }
 });
 
-test('an early v34 list admits only listed, independently local entries and certifies no prefix', () => {
-  const classified = { session: { projectId: 'project', local: ['listed', 'unlisted'], restricted: ['grant-scoped'],
-    prefix: { bytes: 128, key: 'whole-archive' } } };
-  const legacy = { session: ['grant-scoped', 'not-classified', 'listed'] };
-  limitLegacyReadCoverage(classified, legacy, 34);
-  assert.deepEqual(classified.session, { projectId: 'project', local: ['listed'], restricted: [] });
+for (const target of ['store', 'snapshot']) test(`restore rejects an obsolete ${target} without changing the original`, t => {
+  const sandbox = createSandbox();
+  t.after(() => rmSync(sandbox.root, { recursive: true, force: true }));
+  const saved = cli(sandbox.root, 'backup').events.find(event => event.event === 'backup-result').snapshot;
+  const live = join(sandbox.root, 'probe.sqlite'), image = join(saved.directory.path, 'store.sqlite');
+  const file = target === 'store' ? live : image;
+  const old = new DatabaseSync(file);
+  try { old.exec('PRAGMA user_version=39'); } finally { old.close(); }
+  if (target === 'snapshot') {
+    // Keep the inventory valid so refusal must come from the schema check.
+    saved.database.hash = sha256(readFileSync(image));
+    const bytes = JSON.stringify(saved);
+    writeFileSync(join(saved.directory.path, 'manifest.json'), bytes + '\n');
+    const db = new DatabaseSync(live);
+    try {
+      db.function('euler_store_writer', () => 1);
+      db.prepare('UPDATE store_snapshots SET manifest=?, digest=? WHERE snapshot_id=?').run(bytes, sha256(bytes), saved.id);
+    } finally { db.close(); }
+  }
+  const original = readFileSync(file);
+  const rejected = cli(sandbox.root, 'restore-snapshot', '--snapshot', saved.id);
+  assert.equal(rejected.events.find(event => event.event === 'error')?.reason, 'unsupported-probe-schema');
+  assert.equal(rejected.status, 1);
+  assert.deepEqual(readFileSync(file), original);
+  const run = cli(sandbox.root, 'run');
+  assert.equal(run.status, target === 'store' ? 1 : 0);
+  if (target === 'store') assert.equal(run.events.find(event => event.event === 'error').reason, 'unsupported-probe-schema');
 });
 
 test('backup and restore preserve a supported UTF-8 BOM on the archive header', t => {
