@@ -650,7 +650,7 @@ CREATE TABLE capture_jobs (
   status TEXT NOT NULL CHECK(status IN ('pending','captured','complete')), payload TEXT NOT NULL, payload_hash TEXT NOT NULL, created_at TEXT NOT NULL,
   source_owner TEXT NOT NULL REFERENCES sessions(session_id), consumer TEXT NOT NULL DEFAULT 'memory' CHECK(consumer IN ('memory','historian')),
   task_id TEXT, task_input_event_id TEXT,
-  source_project_id TEXT, scope_kind TEXT CHECK(scope_kind IN ('personal','workspace','project','session')),
+  source_project_id TEXT, scope_kind TEXT NOT NULL CHECK(scope_kind IN ('personal','workspace','project','session')),
   boundary_run_id TEXT, end_response INTEGER CHECK(end_response>0), original_source_identity TEXT UNIQUE,
   CHECK((consumer='historian')=(end_response IS NOT NULL)), CHECK(end_response IS NULL OR boundary_run_id IS NOT NULL),
   UNIQUE(source_owner,source_event_id,consumer), CHECK((status='pending')=(record_id IS NULL)),
@@ -3522,9 +3522,8 @@ export class ProbeStore {
 
   #unresolvedMemoryFeedback(record: MemoryRecord): SourceAck[] {
     const sources: SourceAck[] = [];
-    const events = this.#db.prepare(`SELECT e.*,v.result,f.kind AS feedback_kind FROM memory_events e
+    const events = this.#db.prepare(`SELECT e.*,v.result FROM memory_events e
       LEFT JOIN verification_runs v ON v.run_id=e.verification_run_id
-      LEFT JOIN feedback_events f ON f.feedback_id=e.feedback_id
       WHERE e.record_id=? AND e.revision_id=? AND e.seq <= (SELECT seq FROM memory_events WHERE event_id=?)
       AND e.kind IN ('verify','stale','reject') ORDER BY e.seq DESC`)
       .all(record.recordId, record.revisionId, record.headEventId);
@@ -3536,10 +3535,16 @@ export class ProbeStore {
         check(event.result === value.result, 'feedback-evidence-gap');
         if (event.result === 'pass') break;
       }
-      if (['user_wrong','user_stale','safety_violation','negative_transfer'].includes(String(event.feedback_kind))) {
-        check(event.feedback_kind === value.reason && value.source, 'feedback-evidence-gap');
-        if (!sources.some(ref => sameSourceAck(ref, value.source))) sources.push(value.source as SourceAck);
-      }
+      if (!event.feedback_id) continue;
+      const row = this.#db.prepare('SELECT * FROM feedback_events WHERE feedback_id=?').get(event.feedback_id);
+      check(row && row.record_id === record.recordId && row.revision_id === record.revisionId
+        && row.head_event_id === value.before?.headEventId, 'feedback-evidence-gap');
+      const receipt = this.#readFeedbackReceipt(row);
+      const evidence = receipt.evidence as { source: SourceAck; reason?: string };
+      check(sameSourceAck(evidence.source, value.source) && evidence.source.eventId === event.source_event_id
+        && value.reason === (receipt.kind === 'source_revalidated' ? evidence.reason : receipt.kind), 'feedback-evidence-gap');
+      if (['user_wrong','user_stale','safety_violation','negative_transfer'].includes(receipt.kind)
+        && !sources.some(ref => sameSourceAck(ref, evidence.source))) sources.push(evidence.source);
     }
     return sources;
   }
@@ -3833,10 +3838,7 @@ export class ProbeStore {
         else throw error;
       }
     }
-    const head = !payload.scope && !record && recordId !== null
-      ? this.#db.prepare('SELECT scope_kind,scope_id,scope_resolved FROM memory_heads WHERE record_id=?').get(String(recordId)) : null;
-    const scope: MemoryScope = this.#scopeResolution(jobId)?.scope ?? payload.scope ?? record?.scope ?? (head ? {
-      kind: head.scope_kind as MemoryScopeKind, id: String(head.scope_id), resolved: Boolean(head.scope_resolved) } : null);
+    const scope: MemoryScope = this.#scopeResolution(jobId)?.scope ?? payload.scope;
     this.#validateScope(scope, localProjects(binding), binding);
     if ((work?.stage ?? row.status) !== 'complete'
       && this.#requestRecoveryStatus('job', jobId).recovery) unavailable = 'recovered_with_gap';
@@ -6886,7 +6888,7 @@ export class ProbeStore {
     this.#db.prepare('INSERT INTO memory_records VALUES (?, ?, ?, ?, ?)')
       .run(record.recordId, this.#binding.ownerId, record.claimKey, record.source.binding.sessionId, new Date().toISOString());
     this.#insertRevision(record, context);
-    const capturePayload = JSON.stringify({ schema: 'capture-job@1', source: record.source, recordId: record.recordId, ...job });
+    const capturePayload = JSON.stringify({ schema: 'capture-job@1', source: record.source, recordId: record.recordId, scope: record.scope, ...job });
     if (!captureJobId) this.#insertCaptureJob(this.#issueOwner('job'), record.source, record.recordId, 'complete', capturePayload);
     this.#appendMemoryEvent(null, record, 'capture', record.source.eventId, { automatic: true, ...job }, request);
   }

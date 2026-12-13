@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { CaptureRun } from '@euler/core';
 import { bindingOf, createSandbox, createSandboxSession, resourcesOf } from '../src/sandbox.ts';
@@ -500,6 +501,41 @@ for (const kind of ['user_wrong','user_stale','safety_violation']) test(
     assert.throws(() => probe.store.completeCaptureVerification(lease, { result: 'pass', evidence: [first.source, second.source, feedback] }),
       /comparison-ineligible/);
     assert.deepEqual(probe.store.listEligibleMemories(probe.activity), []);
+  } finally { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
+});
+
+test('session-only owner capture cannot break a second session’s project job listing', () => {
+  const sandbox = createSandbox();
+  let probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+  try {
+    const privateJob = probe.store.rememberMemory(probe.activity, {
+      input: probe.archive.append(randomUUID(), '记住偏好：仅本会话保存日志'), hostInfo: 'durable', noActiveProject: true });
+    const visible = probe.store.rememberMemory(probe.activity, {
+      input: probe.archive.append(randomUUID(), '记住偏好：按项目保存日志'), hostInfo: 'durable' });
+    assert.ok(probe.store.listCaptureJobs(probe.activity).some(job => job.record?.recordId === privateJob.record.recordId));
+    const other = { ...bindingOf(sandbox), sessionId: randomUUID() };
+    probe.close(); createSandboxSession(sandbox, other);
+    probe = openProbe(sandbox, undefined, undefined, other, undefined, true);
+    assert.deepEqual(probe.store.listCaptureJobs(probe.activity).map(job => job.record?.recordId), [visible.record.recordId]);
+  } finally { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
+});
+
+test('feedback must be verified before classification can exclude safety evidence', () => {
+  const sandbox = createSandbox(), probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+  try {
+    const candidate = verifiedCandidate(probe, '本项目保存原始日志').record!;
+    const active = probe.store.promoteMemory(probe.activity, candidate.recordId, candidate).record;
+    const feedback = probe.archive.append(randomUUID(), JSON.stringify({ schema: 'memory-feedback@1', kind: 'safety_violation',
+      recordId: active.recordId, revisionId: active.revisionId, headEventId: active.headEventId }), 'user');
+    const current = probe.store.recordMemoryFeedback(probe.activity, active.recordId, active, feedback).record;
+    const approval = probe.archive.append(randomUUID(), JSON.stringify({ schema: 'memory-reverification-approval@1',
+      recordId: current.recordId, revisionId: current.revisionId, headEventId: current.headEventId, sourceHash: current.source.hash }), 'user');
+    const db = new DatabaseSync(resourcesOf(sandbox).store.path);
+    try {
+      db.exec('DROP TRIGGER immutable_feedback_events_update');
+      assert.equal(db.prepare("UPDATE feedback_events SET kind='user_helpful' WHERE kind='safety_violation'").run().changes, 1);
+      assert.throws(() => probe.store.queueMemoryVerification(probe.activity, current.recordId, current, approval), /feedback-evidence-gap/);
+    } finally { db.close(); }
   } finally { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
 });
 
