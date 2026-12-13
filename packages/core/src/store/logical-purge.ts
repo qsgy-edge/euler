@@ -1781,7 +1781,8 @@ export function applyLogicalPurge(db: DatabaseSync, plan: PurgePlan): void {
     }
   }
   for (const run of plan.selected.get('request_runs') ?? []) {
-    db.prepare(`UPDATE request_events SET payload=NULL,hash=NULL WHERE run_id=?`).run(run.run_id!);
+    db.prepare(`UPDATE request_events SET payload=NULL,hash=NULL,agent_kind=NULL,tool_outcome=NULL,source_owner=NULL,
+      source_event_id=NULL,discovery_grant_id=NULL,cache_epoch=NULL,guidance_only=NULL,reconciliation=NULL WHERE run_id=?`).run(run.run_id!);
     db.prepare(`UPDATE request_assemblies SET route=NULL,model=NULL,policy_hash=NULL,estimator=NULL,identity_hash=NULL,
       payload_hash=NULL,budget=NULL,sources=NULL,used_memories=NULL,intent_event_id=NULL,intent_hash=NULL,zones=NULL,
       selection=NULL,degradation=NULL,claim_head_event_id=NULL,context=NULL WHERE run_id=?`).run(run.run_id!);

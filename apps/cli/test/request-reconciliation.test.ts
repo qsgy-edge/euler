@@ -35,7 +35,9 @@ for (const local of [true, false]) test(`legacy absence is usable only for a pro
     const fixture = new DatabaseSync(join(sandbox.root, 'probe.sqlite'));
     try {
       fixture.function('euler_store_writer', () => 1);
-      fixture.prepare('INSERT INTO request_events VALUES (?,?,?,?,?,?,?,?,?)').run(randomUUID(), runId, ledger.events.length + 1,
+      fixture.prepare(`INSERT INTO request_events
+        (event_id,run_id,seq,kind,attempt_id,activity_id,created_at,payload,hash,reconciliation)
+        VALUES (?,?,?,?,?,?,?,?,?,'not-received')`).run(randomUUID(), runId, ledger.events.length + 1,
         kind, attempt.attemptId, probe.activity.id, reconciledAt, payload, sha256(payload));
     } finally { fixture.close(); }
     const before = probe.store.requestStatus(probe.activity, runId);

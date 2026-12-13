@@ -8,6 +8,18 @@ import { API_VERSION, assemblyIdentityHash } from '@euler/core';
 import { createSandbox } from '../src/sandbox.ts';
 import { openProbe } from '../src/probe.ts';
 
+test('a changed authorization mode cannot be used as a valid request receipt', t => {
+  const sandbox = createSandbox(), probe = openProbe(sandbox);
+  const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'));
+  t.after(() => { db.close(); probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); });
+  db.function('euler_store_writer', () => 1);
+  db.exec('DROP TRIGGER immutable_request_events_update');
+  const runId = probe.session.runId;
+  assert.equal(db.prepare('UPDATE request_events SET guidance_only=1 WHERE run_id=? AND seq=1').run(runId).changes, 1);
+  assert.throws(() => probe.store.requestStatus(probe.activity, runId), /ledger-evidence-gap/);
+  assert.equal(probe.transport.count, 0);
+});
+
 for (const resign of [false, true]) test(`canonical assembly damage blocks status and admission (resign=${resign})`, () => {
   const sandbox = createSandbox();
   const probe = openProbe(sandbox);

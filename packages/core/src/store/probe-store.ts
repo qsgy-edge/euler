@@ -40,14 +40,25 @@ function legacyCountingAttempt(attempt: RequestAttempt, ledger: RequestStatus): 
     && assembly.policyHash === REQUEST_POLICY_HASH && !assembly.context;
 }
 
-function hasNotReceivedEvidence(attempt: RequestAttempt, ledger: RequestStatus): boolean {
-  if (attempt.adapterVersion === API_VERSION && !legacyCountingAttempt(attempt, ledger)) return false;
-  return ledger.events.some(event => {
-    if (event.attemptId !== attempt.attemptId || event.kind !== 'model/request-attempt-reconciled@v1') return false;
-    const { evidence } = JSON.parse(event.payload) as { evidence: RequestReconciliation };
-    return evidence.outcome === 'not-received' && evidence.attemptId === attempt.attemptId && evidence.runId === attempt.runId
-      && evidence.payloadHash === attempt.payloadHash && evidence.byteLength === attempt.byteLength;
-  });
+function requestFacts(kind: RequestEventKind, payload: Record<string, unknown>) {
+  const agent = kind === 'agent/event@v1' ? payload.event as AgentEvent : null;
+  const source = kind === 'capture/step@v1' ? payload.source as SourceAck
+    : agent?.kind === 'tool-result' ? agent.result.source : agent?.kind === 'response' ? agent.source : null;
+  return {
+    agent_kind: agent?.kind ?? null,
+    tool_outcome: agent?.kind === 'tool-result' ? agent.result.outcome : null,
+    source_owner: agent?.kind === 'source-access' ? agent.binding.sessionId : source?.binding.sessionId ?? null,
+    source_event_id: agent?.kind === 'source-access' ? agent.sourceEventId : source?.eventId ?? null,
+    discovery_grant_id: agent?.kind === 'opened' ? agent.discoveryGrantId ?? null : null,
+    cache_epoch: agent?.kind === 'cache-epoch-opened' ? agent.cacheEpoch : null,
+    guidance_only: kind === 'run-authorized' ? Number(payload.purpose === 'guidance-only') : null,
+    reconciliation: kind === 'model/request-attempt-reconciled@v1' ? (payload.evidence as RequestReconciliation).outcome : null,
+  };
+}
+
+function checkRequestFacts(row: Record<string, unknown>, payload: Record<string, unknown>) {
+  const facts = requestFacts(row.kind as RequestEventKind, payload);
+  check(Object.entries(facts).every(([key, value]) => row[key] === value), 'ledger-evidence-gap');
 }
 
 export interface FileIdentity { dev: string; ino: string }
@@ -467,11 +478,24 @@ CREATE TABLE request_events (
   seq INTEGER NOT NULL CHECK(seq>0),
   kind TEXT NOT NULL CHECK(kind IN ('capture/step@v1','agent/event@v1','run-authorized','run-revoked','run-sealed','run-recovery-gap','model/request-attempt-reconciled@v1','context/assembly@v1','model/request-attempt-started@v1','model/request-attempt-finished@v1')),
   attempt_id TEXT REFERENCES request_attempts(attempt_id), activity_id TEXT NOT NULL REFERENCES owner_activities(id),
-  created_at TEXT NOT NULL, payload TEXT, hash TEXT, UNIQUE(run_id,seq), CHECK((payload IS NULL)=(hash IS NULL))
+  created_at TEXT NOT NULL, payload TEXT, hash TEXT,
+  agent_kind TEXT CHECK(agent_kind IN ('opened','source-access','window-opened','cache-epoch-opened','cache-epoch-invalidated',
+    'input','admitted','bound','response','project-rule','file-prepared','file-approved','file-reconciled','tool-started','tool-result','terminal')),
+  tool_outcome TEXT CHECK(tool_outcome IN ('success','failure','cancelled','timeout','unavailable','unknown')),
+  source_owner TEXT, source_event_id TEXT, discovery_grant_id TEXT, cache_epoch TEXT,
+  guidance_only INTEGER CHECK(guidance_only IN (0,1)), reconciliation TEXT CHECK(reconciliation IN ('received','not-received')),
+  UNIQUE(run_id,seq), CHECK((payload IS NULL)=(hash IS NULL)),
+  CHECK((agent_kind IS NOT NULL)=(kind='agent/event@v1' AND payload IS NOT NULL)),
+  CHECK((tool_outcome IS NOT NULL)=(agent_kind IS 'tool-result')),
+  CHECK((source_owner IS NULL)=(source_event_id IS NULL)),
+  CHECK((source_owner IS NOT NULL)=((kind='capture/step@v1' AND payload IS NOT NULL)
+    OR coalesce(agent_kind IN ('response','tool-result','source-access'),0))),
+  CHECK(discovery_grant_id IS NULL OR agent_kind IS 'opened'),
+  CHECK((cache_epoch IS NOT NULL)=(agent_kind IS 'cache-epoch-opened')),
+  CHECK((guidance_only IS NOT NULL)=(kind='run-authorized' AND payload IS NOT NULL)),
+  CHECK((reconciliation IS NOT NULL)=(kind='model/request-attempt-reconciled@v1' AND payload IS NOT NULL))
 ) STRICT;
-CREATE INDEX request_source_access ON request_events
-  (json_extract(payload,'$.event.binding.sessionId'),json_extract(payload,'$.event.sourceEventId'))
-  WHERE kind='agent/event@v1' AND json_extract(payload,'$.event.kind')='source-access';
+CREATE INDEX request_source_access ON request_events(source_owner,source_event_id) WHERE agent_kind='source-access';
 CREATE TABLE request_assemblies (
   assembly_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES request_runs(run_id), epoch INTEGER NOT NULL,
   route TEXT, model TEXT, policy_hash TEXT, estimator TEXT,
@@ -1089,14 +1113,15 @@ export class ProbeStore {
       this.#db.prepare('INSERT INTO owner_policies(version,store_id,owner_id,content_hash,body) VALUES (?,?,?,?,?)')
         .run(receipt.version, receipt.storeId, ownerId, contentHash, text);
       // Select only the last epoch transition of each still-dispatchable run, across sessions in this store.
-      const epochs = this.#db.prepare(`SELECT e.run_id,e.payload,e.hash FROM request_runs r JOIN request_events e
+      const epochs = this.#db.prepare(`SELECT e.* FROM request_runs r JOIN request_events e
         ON e.run_id=r.run_id AND e.seq=(SELECT max(t.seq) FROM request_events t WHERE t.run_id=r.run_id
-          AND t.kind='agent/event@v1' AND json_extract(t.payload,'$.event.kind') IN ('cache-epoch-opened','cache-epoch-invalidated','terminal'))
-        WHERE r.state='authorized' AND r.redacted=0 AND json_extract(e.payload,'$.event.kind')='cache-epoch-opened'`).all();
+          AND t.agent_kind IN ('cache-epoch-opened','cache-epoch-invalidated','terminal'))
+        WHERE r.state='authorized' AND r.redacted=0 AND e.agent_kind='cache-epoch-opened'`).all();
       for (const row of epochs) {
         const runId = String(row.run_id), payload = String(row.payload);
         check(sha256(payload) === row.hash, 'ledger-evidence-gap');
-        const { cacheEpoch } = JSON.parse(payload).event;
+        checkRequestFacts(row, JSON.parse(payload));
+        const cacheEpoch = String(row.cache_epoch);
         uuid(cacheEpoch);
         this.#requestEvent(runId, 'agent/event@v1', null, JSON.stringify({ runId,
           event: { kind: 'cache-epoch-invalidated', cacheEpoch, reason: 'owner-policy-activated' } }), activity.id);
@@ -1287,7 +1312,7 @@ export class ProbeStore {
       check(changed.changes === 1, 'discovery-not-authorized');
       const runs = this.#db.prepare(`SELECT DISTINCT r.run_id FROM request_runs r JOIN request_events e ON e.run_id=r.run_id
         WHERE r.stream_id=? AND r.state='authorized' AND e.kind='agent/event@v1'
-        AND json_extract(e.payload,'$.event.kind')='opened' AND json_extract(e.payload,'$.event.discoveryGrantId')=?`)
+        AND e.agent_kind='opened' AND e.discovery_grant_id=?`)
         .all(activity.streamId, grantId);
       for (const row of runs) {
         const runId = String(row.run_id), state = this.agentStatus(activity, runId);
@@ -1933,8 +1958,12 @@ export class ProbeStore {
     const eventId = randomUUID();
     const createdAt = new Date().toISOString();
     const hash = sha256(payload);
-    this.#db.prepare('INSERT INTO request_events VALUES (?,?,?,?,?,?,?,?,?)')
-      .run(eventId, runId, seq, kind, attemptId, activityId, createdAt, payload, hash);
+    const facts = requestFacts(kind, JSON.parse(payload));
+    this.#db.prepare(`INSERT INTO request_events (event_id,run_id,seq,kind,attempt_id,activity_id,created_at,payload,hash,
+      agent_kind,tool_outcome,source_owner,source_event_id,discovery_grant_id,cache_epoch,guidance_only,reconciliation)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      .run(eventId, runId, seq, kind, attemptId, activityId, createdAt, payload, hash, facts.agent_kind, facts.tool_outcome,
+        facts.source_owner, facts.source_event_id, facts.discovery_grant_id, facts.cache_epoch, facts.guidance_only, facts.reconciliation);
     return { eventId, runId, seq, kind, attemptId, activityId, createdAt, payload, hash };
   }
 
@@ -2012,8 +2041,8 @@ export class ProbeStore {
       AND (EXISTS(SELECT 1 FROM request_attempts a WHERE a.run_id=r.run_id AND a.outcome='unknown-sent')
         OR EXISTS(SELECT 1 FROM request_events e WHERE e.run_id=r.run_id AND e.kind='run-recovery-gap')
         OR (EXISTS(SELECT 1 FROM request_events e WHERE e.run_id=r.run_id AND e.kind='agent/event@v1')
-          AND (NOT EXISTS(SELECT 1 FROM request_events e WHERE e.run_id=r.run_id AND e.kind='agent/event@v1' AND json_extract(e.payload,'$.event.kind')='terminal')
-            OR EXISTS(SELECT 1 FROM request_events e WHERE e.run_id=r.run_id AND e.kind='agent/event@v1' AND json_extract(e.payload,'$.event.result.outcome')='unknown'))))
+          AND (NOT EXISTS(SELECT 1 FROM request_events e WHERE e.run_id=r.run_id AND e.kind='agent/event@v1' AND e.agent_kind='terminal')
+            OR EXISTS(SELECT 1 FROM request_events e WHERE e.run_id=r.run_id AND e.kind='agent/event@v1' AND e.tool_outcome='unknown'))))
       AND NOT EXISTS(SELECT 1 FROM request_runs child WHERE child.related_run_id=r.run_id)`)
       .all(stream.projectId, this.#binding.sessionId, this.#binding.sessionId, stream.principalId, currentRunId ?? '');
     check(blockers.every(row => row.owner_kind === row.stream_kind && row.owner_id === row.stream_owner), 'stream-owner-evidence-gap');
@@ -2032,13 +2061,20 @@ export class ProbeStore {
         const previous = this.requestStatus(activity, input.relatedRunId);
         check(previous.sealed, 'recovery-run-not-sealed');
         check(!this.#db.prepare('SELECT 1 FROM request_runs WHERE related_run_id=?').get(input.relatedRunId), 'recovery-already-authorized');
-        const runtimeEvents = previous.events.filter(event => event.kind === 'agent/event@v1').map(event => JSON.parse(event.payload).event as AgentEvent);
-        const runtime = runtimeEvents.length ? replayAgent(runtimeEvents, previous.attempts.length) : null;
-        const settledRuntime = runtime?.terminal && runtime.tools.every(tool => tool.result && tool.result.outcome !== 'unknown')
-          && previous.attempts.every(attempt => attempt.outcome !== 'unknown-sent');
-        const unresolved = !settledRuntime && (Boolean(runtime && (!runtime.terminal || runtime.tools.some(tool => !tool.result || tool.result.outcome === 'unknown')))
-          || previous.attempts.some(attempt => attempt.outcome === 'received' || (attempt.outcome === 'unknown-sent'
-          && !hasNotReceivedEvidence(attempt, previous))));
+        const events = this.#db.prepare(`SELECT agent_kind,tool_outcome,attempt_id,reconciliation FROM request_events
+          WHERE run_id=? AND (agent_kind IS NOT NULL OR reconciliation IS NOT NULL)`).all(input.relatedRunId);
+        // Replay still checks the transcript (including unsettled calls at terminal).
+        // The decision itself uses immutable ledger facts, not the replayed JSON.
+        const agent = events.some(row => row.agent_kind !== null);
+        if (agent) this.#readAgentLedger(previous);
+        const unresolvedTools = agent && (!events.some(row => row.agent_kind === 'terminal')
+          || events.some(row => row.tool_outcome === 'unknown'));
+        const unknown = previous.attempts.filter(attempt => attempt.outcome === 'unknown-sent');
+        const unresolved = unresolvedTools || ((!agent || unknown.length > 0) && previous.attempts.some(attempt => attempt.outcome === 'received'))
+          || unknown.some(attempt => {
+            if (attempt.adapterVersion === API_VERSION && !legacyCountingAttempt(attempt, previous)) return true;
+            return !events.some(row => row.attempt_id === attempt.attemptId && row.reconciliation === 'not-received');
+          });
         check((!unresolved && !previous.events.some(event => event.kind === 'run-recovery-gap'))
           || input.acceptDuplicateRisk === true, 'duplicate-risk-approval-required');
         this.#verifyRequestSources(previous.assemblies, undefined, null);
@@ -2065,20 +2101,24 @@ export class ProbeStore {
   }
 
   #guidanceOnly(runId: string): boolean {
-    const row = this.#db.prepare('SELECT payload,hash FROM request_events WHERE run_id=? AND seq=1').get(runId);
+    const row = this.#db.prepare('SELECT * FROM request_events WHERE run_id=? AND seq=1').get(runId);
     check(row && sha256(String(row.payload)) === row.hash, 'ledger-evidence-gap');
-    return JSON.parse(String(row.payload)).purpose === 'guidance-only';
+    checkRequestFacts(row, JSON.parse(String(row.payload)));
+    return row.guidance_only === 1;
+  }
+
+  #sourceRuns(runId: string, sources: SourceAck[]) {
+    const usedRuns = this.#db.prepare(`SELECT DISTINCT r.run_id FROM request_events e JOIN request_runs r ON r.run_id=e.run_id
+      JOIN execution_streams s ON s.stream_id=r.stream_id WHERE s.owner_kind='session' AND s.owner_id=? AND r.redacted=0
+      AND e.agent_kind='tool-result' AND e.source_event_id IN (SELECT value FROM json_each(?)) ORDER BY r.rowid`)
+      .all(this.#binding.sessionId, JSON.stringify(sources.map(ref => ref.eventId)));
+    return new Set([runId, ...usedRuns.map(row => String(row.run_id))]);
   }
 
   agentMemoryUses(activity: Activity, runId: string, sources: SourceAck[]): AssemblyMemoryUse[] {
     return this.withActivity(activity, () => {
       const uses = new Map<string, AssemblyMemoryUse>();
-      const usedRuns = this.#db.prepare(`SELECT DISTINCT r.run_id FROM request_events e JOIN request_runs r ON r.run_id=e.run_id
-        JOIN execution_streams s ON s.stream_id=r.stream_id WHERE s.owner_kind='session' AND s.owner_id=? AND r.redacted=0
-        AND e.kind='agent/event@v1' AND json_extract(e.payload,'$.event.kind')='tool-result'
-        AND json_extract(e.payload,'$.event.result.source.eventId') IN (SELECT value FROM json_each(?)) ORDER BY r.rowid`)
-        .all(this.#binding.sessionId, JSON.stringify(sources.map(ref => ref.eventId)));
-      for (const id of new Set([runId, ...usedRuns.map(row => String(row.run_id))])) for (const tool of this.agentStatus(activity, id).tools) {
+      for (const id of this.#sourceRuns(runId, sources)) for (const tool of this.agentStatus(activity, id).tools) {
         if (!['memory.search', 'source.expand'].includes(tool.name) || tool.result?.outcome !== 'success'
           || !sources.some(ref => sameSourceAck(ref, tool.result!.source))) continue;
         const raw = JSON.parse(this.#archiveRef(tool.result.source).text);
@@ -2114,12 +2154,7 @@ export class ProbeStore {
   agentSourceSelections(activity: Activity, runId: string, sources: SourceAck[]): RequestAssemblyInput['selection'] {
     return this.withActivity(activity, () => {
       const selection: RequestAssemblyInput['selection'] = sources.map((source, ordinal) => ({ ordinal, hash: source.hash, reason: 'mandatory-source' }));
-      const usedRuns = this.#db.prepare(`SELECT DISTINCT r.run_id FROM request_events e JOIN request_runs r ON r.run_id=e.run_id
-        JOIN execution_streams s ON s.stream_id=r.stream_id WHERE s.owner_kind='session' AND s.owner_id=? AND r.redacted=0
-        AND e.kind='agent/event@v1' AND json_extract(e.payload,'$.event.kind')='tool-result'
-        AND json_extract(e.payload,'$.event.result.source.eventId') IN (SELECT value FROM json_each(?)) ORDER BY r.rowid`)
-        .all(this.#binding.sessionId, JSON.stringify(sources.map(ref => ref.eventId)));
-      for (const id of new Set([runId, ...usedRuns.map(row => String(row.run_id))])) {
+      for (const id of this.#sourceRuns(runId, sources)) {
         const agent = this.agentStatus(activity, id);
         for (const tool of agent.tools) {
           if (!tool.result?.retrieval) continue;
@@ -2498,8 +2533,7 @@ export class ProbeStore {
     const dependencies = new Set<string>();
     const bindings = this.#db.prepare(`SELECT e.event_id,e.run_id,r.stream_id FROM request_events e
       JOIN request_runs r ON r.run_id=e.run_id WHERE e.kind='agent/event@v1'
-      AND json_extract(e.payload,'$.event.kind')='source-access'
-      AND json_extract(e.payload,'$.event.binding.sessionId')=? AND json_extract(e.payload,'$.event.sourceEventId')=?`)
+      AND e.agent_kind='source-access' AND e.source_owner=? AND e.source_event_id=?`)
       .all(ref.binding.sessionId, ref.eventId);
     for (const binding of bindings) {
       const ledger = this.#readRequestLedger(this.#requestRun({ streamId: String(binding.stream_id) }, String(binding.run_id)));
@@ -2690,6 +2724,13 @@ export class ProbeStore {
       check(row.seq === index + 1 && sha256(String(row.payload)) === row.hash, 'ledger-evidence-gap');
       const payload = JSON.parse(String(row.payload)) as Record<string, unknown>;
       check(payload.runId === runId, 'ledger-evidence-gap');
+      checkRequestFacts(row, payload);
+      if (row.reconciliation !== null) {
+        const evidence = payload.evidence as RequestReconciliation;
+        const attempt = attempts.find(item => item.attempt_id === row.attempt_id);
+        check(attempt && evidence.runId === runId && evidence.attemptId === row.attempt_id
+          && evidence.payloadHash === attempt.payload_hash && evidence.byteLength === attempt.byte_length, 'ledger-evidence-gap');
+      }
       if (row.kind === 'context/assembly@v1') {
         check(row.attempt_id === null && assemblies.some(assembly => assembly.assembly_id === payload.assemblyId), 'ledger-evidence-gap');
       } else if (row.kind === 'model/request-attempt-started@v1' || row.kind === 'model/request-attempt-finished@v1' || row.kind === 'model/request-attempt-reconciled@v1') {
@@ -3845,7 +3886,7 @@ export class ProbeStore {
     const steps = this.#db.prepare(`SELECT e.payload,e.hash FROM request_events e
       JOIN capture_work w ON w.run_id=e.run_id JOIN capture_jobs j ON j.job_id=w.job_id
       JOIN sessions s ON s.session_id=j.source_owner
-      WHERE e.kind='capture/step@v1' AND json_extract(e.payload,'$.source.eventId')=? AND s.owner_id=? AND coalesce((SELECT project_id FROM capture_scope_resolutions sr WHERE sr.job_id=j.job_id),json_extract(j.payload,'$.source.binding.projectId')) IS ?`)
+      WHERE e.kind='capture/step@v1' AND e.source_event_id=? AND s.owner_id=? AND coalesce((SELECT project_id FROM capture_scope_resolutions sr WHERE sr.job_id=j.job_id),json_extract(j.payload,'$.source.binding.projectId')) IS ?`)
       .all(ref.eventId, ref.binding.ownerId, ref.binding.projectId);
     if (steps.length) return steps.some(row => {
       check(sha256(String(row.payload)) === row.hash, 'capture-evidence-gap');
@@ -4081,9 +4122,7 @@ export class ProbeStore {
         const fileObservation = result.evidence.some(ref => this.#db.prepare(`SELECT e.payload,e.hash FROM request_events e
           JOIN request_runs r ON r.run_id=e.run_id JOIN execution_streams s ON s.stream_id=r.stream_id
           WHERE s.principal_id=? AND s.project_id=? AND e.kind='agent/event@v1'
-            AND json_extract(e.payload,'$.event.kind')='tool-result'
-            AND json_extract(e.payload,'$.event.result.source.eventId')=?
-            AND json_extract(e.payload,'$.event.result.source.binding.sessionId')=?`)
+            AND e.agent_kind='tool-result' AND e.source_event_id=? AND e.source_owner=?`)
           .all(this.#binding.ownerId, this.#binding.projectId, ref.eventId, ref.binding.sessionId).some(row => {
             check(sha256(String(row.payload)) === row.hash, 'capture-evidence-gap');
             const tool = JSON.parse(String(row.payload)).event.result;
@@ -4149,9 +4188,7 @@ export class ProbeStore {
     const raw = this.#archiveRef(ref);
     check(raw.role === 'assistant', 'memory-proposal-role-required');
     const response = this.#db.prepare(`SELECT r.run_id,r.stream_id FROM request_events e JOIN request_runs r ON r.run_id=e.run_id
-      WHERE e.kind='agent/event@v1' AND json_extract(e.payload,'$.event.kind')='response'
-        AND json_extract(e.payload,'$.event.source.eventId')=?
-        AND json_extract(e.payload,'$.event.source.binding.sessionId')=?`).get(ref.eventId, ref.binding.sessionId);
+      WHERE e.agent_kind='response' AND e.source_event_id=? AND e.source_owner=?`).get(ref.eventId, ref.binding.sessionId);
     if (!response) return parseMemoryProposal(raw.text);
     const ledger = this.#readRequestLedger(this.#requestRun({ streamId: String(response.stream_id) }, String(response.run_id)));
     check(this.#readAgentLedger(ledger).responses.some(item => sameSourceAck(item.source, ref)), 'source-evidence-gap');
