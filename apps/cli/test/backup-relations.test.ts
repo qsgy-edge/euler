@@ -542,6 +542,7 @@ for (const target of ['request-budget', 'assembly-memories', 'verification-sourc
           assert.equal(db.prepare('DELETE FROM verification_source_units WHERE unit_id=?').run(unit.unitId).changes, 1);
         });
         assert.throws(() => probe.store.readMemory(probe.activity, active.recordId), /verification-evidence-gap/);
+        assert.throws(() => probe.store.auditStore(probe.activity), /verification-evidence-gap/);
       }
     } finally { probe.store.close(); discardFixture(sandbox.root); }
   });

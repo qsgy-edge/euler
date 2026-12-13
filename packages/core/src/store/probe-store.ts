@@ -7870,12 +7870,16 @@ export class ProbeStore {
       && (!['verified','conflicted'].includes(record.verification) || row.result === 'pass'), 'verification-evidence-gap');
     const evidence = this.#verificationEvidence(row);
     const sourceUnits = this.#verificationSourceUnits(record.verificationRunId);
-    if (readSources) {
-      const event = this.#db.prepare(`SELECT payload,payload_hash FROM memory_events WHERE record_id=? AND kind='verify'
-        AND verification_run_id=?`).get(record.recordId, record.verificationRunId);
-      const saved = event && JSON.parse(String(event.payload));
-      if (event) check(sha256(String(event.payload)) === event.payload_hash && saved.runId === row.run_id
+    const event = this.#db.prepare(`SELECT payload,payload_hash FROM memory_events WHERE record_id=? AND kind='verify'
+      AND verification_run_id=?`).get(record.recordId, record.verificationRunId);
+    if (event) {
+      const saved = JSON.parse(String(event.payload));
+      check(sha256(String(event.payload)) === event.payload_hash && saved.runId === row.run_id
         && saved.result === row.result && JSON.stringify(saved.sourceUnits ?? []) === JSON.stringify(sourceUnits), 'verification-evidence-gap');
+    } else {
+      check(sourceUnits.length === 0, 'verification-evidence-gap');
+    }
+    if (readSources) {
       for (const ref of evidence) this.#validateVerificationSource(ref, record.scope, sourceUnits, projects, sourceChecks?.discovery);
       this.#checkComparisonEvidence(record, projects, true, sourceChecks);
     }
@@ -7907,10 +7911,10 @@ export class ProbeStore {
         const proof = this.#db.prepare('SELECT * FROM verification_runs WHERE run_id=?').get(runId);
         check(proof && proof.record_id === final.record_id && proof.revision_id === final.revision_id
           && proof.result === verdict.result && proof.evidence_json === JSON.stringify(verdict.evidence), 'comparison-evidence-gap');
-        if (proof.result !== 'pass') continue;
-        this.#verificationEvidence(proof, 'comparison-evidence-gap');
         const sourceUnits = this.#verificationSourceUnits(runId, 'comparison-evidence-gap');
         check(JSON.stringify(verdict.sourceUnits ?? []) === JSON.stringify(sourceUnits), 'comparison-evidence-gap');
+        if (proof.result !== 'pass') continue;
+        this.#verificationEvidence(proof, 'comparison-evidence-gap');
         if (readSources) {
           for (const ref of verdict.evidence as SourceAck[])
             this.#validateVerificationSource(ref, record.scope, sourceUnits, projects, sourceChecks.discovery);
@@ -8243,7 +8247,16 @@ export class ProbeStore {
     for (const row of this.#db.prepare('SELECT * FROM provenance_refs').all()) sources(this.#readProvenance(row));
     for (const row of this.#db.prepare('SELECT * FROM verification_runs').all()) {
       this.#verificationEvidence(row);
-      this.#verificationSourceUnits(String(row.run_id));
+      const sourceUnits = this.#verificationSourceUnits(String(row.run_id));
+      const event = this.#db.prepare("SELECT payload,payload_hash FROM memory_events WHERE verification_run_id=? AND kind IN ('verify','comparison')")
+        .get(row.run_id!);
+      if (event) {
+        check(sha256(String(event.payload)) === event.payload_hash, 'verification-evidence-gap');
+        const saved = JSON.parse(String(event.payload));
+        check(JSON.stringify(saved.sourceUnits ?? []) === JSON.stringify(sourceUnits), 'verification-evidence-gap');
+      } else {
+        check(sourceUnits.length === 0, 'verification-evidence-gap');
+      }
     }
     for (const row of this.#db.prepare("SELECT after_snapshot FROM memory_events WHERE kind='comparison' AND record_id IS NOT NULL").all())
       this.#checkComparisonEvidence(this.#parseMemorySnapshot(String(row.after_snapshot)), projects, false);
@@ -8919,6 +8932,7 @@ export class ProbeStore {
       source.close();
       this.#db = new DatabaseSync(this.#resources.store.path);
       this.#verifiedAgentVersion = undefined;
+      this.#verifiedAssemblyMemoriesVersion = undefined;
       this.#registerSqlFunctions();
       this.#db.exec('PRAGMA busy_timeout=2000; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA journal_mode=WAL;');
     }

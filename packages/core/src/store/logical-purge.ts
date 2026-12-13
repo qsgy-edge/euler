@@ -1350,7 +1350,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
       selectedRows.add(key); (selected.get(table) ?? selected.set(table, []).get(table)!).push(row); changed = true;
       for (const column of identities[table] ?? []) if (typeof row[column] === 'string') tokens.add(row[column] as string);
       for (const [column, value] of Object.entries(row)) {
-        if (['task_hash', 'authority_hash'].includes(column) || table === 'verification_runs' && column === 'evidence_hash') continue;
+        if (['task_hash', 'authority_hash', 'budget_hash'].includes(column) || table === 'verification_runs' && column === 'evidence_hash') continue;
         // Erase shared request digests with the selected row. Follow explicit run
         // identities and actual data references to determine the deletion scope.
         if ((PURGE_DATABASE_INVENTORY.ledger as readonly string[]).includes(table)
@@ -1740,6 +1740,10 @@ function contentDependencies(table: string, row: Row) {
     // Receipt addresses survive ledger redaction; they are evidence, not content dependencies.
     const { publicationReceipt, ...binding } = JSON.parse(String(row.binding_json));
     return { ...row, binding_json: JSON.stringify(binding) };
+  }
+  if (table === 'request_runs' || table === 'capture_work') {
+    const { budget_hash, ...dependencies } = row;
+    return dependencies;
   }
   if (table !== 'verification_runs') return row;
   const { evidence_hash, ...dependencies } = row;

@@ -252,3 +252,18 @@ test('a normal runtime explains the independent maintenance entry without openin
     rmSync(sandbox.root, { recursive: true, force: true });
   }
 });
+
+test('shared budget_hash does not pull an unrelated request_run into purge closure', () => {
+  const { sandbox, fixture, store, coordinator } = setup('integrity');
+  const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'));
+  try {
+    const runsBefore = db.prepare('SELECT run_id,budget_hash,redacted FROM request_runs ORDER BY rowid').all();
+    assert.ok(runsBefore.length >= 2);
+    assert.ok(runsBefore.some((a, i) => runsBefore.some((b, j) => i !== j && a.budget_hash === b.budget_hash)));
+    const carriers = () => readPurgeCarriers(sandbox, store, coordinator);
+    const preview = store.previewPurge(coordinator, fixture.recordId, carriers());
+    const selectedRuns = preview.manifest.database.find(item => item.table === 'request_runs')?.count ?? 0;
+    assert.ok(selectedRuns < runsBefore.length, `expected unrelated run excluded, got ${selectedRuns}/${runsBefore.length}`);
+    store.cancelPurge(coordinator);
+  } finally { db.close(); store.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
+});
