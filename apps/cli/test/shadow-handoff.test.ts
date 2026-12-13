@@ -12,7 +12,7 @@ import { rebuildShadow } from '../src/shadow-rebuild.ts';
 import { sha256 } from '@euler/core';
 import { consumePreparation, sealPreparation, tableInventory, verifyPreparation } from '../../../scripts/shadow-receipt.ts';
 
-for (const field of ['ordinal', 'digest', 'expanded_hash', 'job source', 'range project', 'source byte length', 'archive binding', 'missing trailing newline', 'duplicate archive event', 'non-canonical archive line', 'lane', 'original_source_identity', 'source_project_id'] as const)
+for (const field of ['ordinal', 'digest', 'expanded_hash', 'job source', 'range project', 'source byte length', 'archive binding', 'missing trailing newline', 'duplicate archive event', 'non-canonical archive line', 'archive size limit', 'lane', 'original_source_identity', 'source_project_id'] as const)
   test(`shadow sealing independently rejects a mismatched ${field}`, async () => {
     const layout = createShadowLayout();
     try {
@@ -22,11 +22,14 @@ for (const field of ['ordinal', 'digest', 'expanded_hash', 'job source', 'range 
       const db = new DatabaseSync(join(layout.stage, 'store.sqlite3'));
       try {
         db.function('euler_store_writer', () => 1);
-        if (field === 'archive binding' || field === 'missing trailing newline' || field === 'duplicate archive event' || field === 'non-canonical archive line') {
+        if (field === 'archive binding' || field === 'missing trailing newline' || field === 'duplicate archive event' || field === 'non-canonical archive line' || field === 'archive size limit') {
           const path = join(layout.stage, 'session.jsonl');
           const content = readFileSync(path, 'utf8');
           if (field === 'missing trailing newline') {
             writeFileSync(path, content.slice(0, -1));
+          } else if (field === 'archive size limit') {
+            const pad = ' '.repeat(1_048_577 - Buffer.byteLength(content)) + '\n';
+            appendFileSync(path, pad);
           } else {
             const [first, ...lines] = content.slice(0, -1).split('\n');
             if (field === 'archive binding') {
@@ -74,7 +77,7 @@ for (const field of ['ordinal', 'digest', 'expanded_hash', 'job source', 'range 
           assert.ok(db.prepare(`UPDATE capture_work_sources SET ${field}=${value} WHERE expanded=1`).run().changes);
         }
       } finally { db.close(); }
-      assert.throws(() => sealPreparation(layout, source), ['source byte length', 'archive binding', 'missing trailing newline', 'duplicate archive event', 'non-canonical archive line'].includes(field)
+      assert.throws(() => sealPreparation(layout, source), ['source byte length', 'archive binding', 'missing trailing newline', 'duplicate archive event', 'non-canonical archive line', 'archive size limit'].includes(field)
         ? /shadow-original-ack-mismatch/
         : /shadow-(verifier-scope|range-mismatch|import-binding)/);
     } finally { rmSync(layout.root, { recursive: true, force: true }); }

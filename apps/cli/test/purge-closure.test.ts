@@ -116,10 +116,10 @@ test('purge removes source-addressable attempt identities while retaining conten
     for (const kind of ['agent/event@v1', 'capture/step@v1'])
       assert.ok(events.some(({ before }) => before.kind === kind && before.attempt_id !== null), kind);
     const attemptIds = new Set(attempts.map(row => String(row.attempt_id)));
-    const expectedRotated = events
-      .filter(({ before }) => before.attempt_id !== null && attemptIds.has(String(before.attempt_id))
-        && before.kind !== 'agent/event@v1' && before.kind !== 'capture/step@v1')
-      .map(row => row.rowid).sort((a, b) => a - b);
+    const expectedRotated = db.prepare('SELECT rowid, kind, attempt_id FROM request_events').all()
+      .filter(row => row.attempt_id !== null && attemptIds.has(String(row.attempt_id))
+        && row.kind !== 'agent/event@v1' && row.kind !== 'capture/step@v1')
+      .map(row => Number(row.rowid)).sort((a, b) => a - b);
     const previewRotated = events.filter(row => row.action === 'redact-and-rotate-attempt')
       .map(row => row.rowid).sort((a, b) => a - b);
     assert.ok(expectedRotated.length > 0);

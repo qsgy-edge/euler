@@ -1,5 +1,5 @@
 import { basename, join } from 'node:path';
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { check, fileIdentity, probeSchemaDigest, sameFile, sha256, uuid } from '@euler/core';
 import type { SourceAck } from '@euler/core';
@@ -49,11 +49,12 @@ function inspectQuiescentPreparation(layout: ShadowLayout,fresh: Snapshot,origin
       check(typeof s.session_id === 'string' && /^[a-f0-9-]{36}$/.test(s.session_id) && s.owner_id === fixture.ownerId && s.project_id === fixture.projectId && s.host_id === fixture.hostId,'shadow-session-scope');
       const path = join(layout.stage,s.session_id === fixture.sessionId ? 'session.jsonl' : `session-${s.session_id}.jsonl`);
       check(s.source_path === path,'shadow-carrier-location'); sameFile(path,{dev:String(s.source_dev),ino:String(s.source_ino)});
+      check(statSync(path).size <= 1_048_576, 'shadow-original-ack-mismatch');
       return {sessionId:s.session_id,...artifact(path)};
     });
     check(carriers.length === readdirSync(layout.stage).filter(name=>/^session(?:-|\.)/.test(name)).length,'shadow-unregistered-carrier');
     const rawBytes = readFileSync(join(layout.stage,'session.jsonl'));
-    check(rawBytes.at(-1) === 10, 'shadow-original-ack-mismatch');
+    check(rawBytes.length <= 1_048_576 && rawBytes.at(-1) === 10, 'shadow-original-ack-mismatch');
     const [first, ...rawArchive] = new TextDecoder('utf-8', { fatal: true }).decode(rawBytes).slice(0, -1).split('\n');
     const header = JSON.parse(first!);
     check(header.schema === 'cli-session@1' && isDeepStrictEqual(header.binding, bindingOf(sandbox)), 'shadow-original-ack-mismatch');
