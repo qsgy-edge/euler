@@ -197,6 +197,17 @@ test('an unrelated purge preserves the restored archive read boundary after clea
       }
     } finally { probe.close(); }
   }
+
+  const auditor = openProbe(sandbox, undefined, undefined, later.binding, undefined, true);
+  try {
+    const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'));
+    try {
+      assert.equal(db.prepare('SELECT 1 FROM store_restores WHERE operation_id=?').get(receipt.operationId), undefined);
+      db.function('euler_purge_writer', () => 1);
+      assert.ok(db.prepare("UPDATE store_recovery_reads SET digest='broken' WHERE operation_id=?").run(receipt.operationId).changes);
+    } finally { db.close(); }
+    assert.throws(() => auditor.store.auditStore(auditor.activity), /snapshot-recovery-evidence-gap/);
+  } finally { auditor.close(); }
 });
 
 for (const [table, mutation] of [['store_recovery_reads', 'DELETE'], ['store_recovery_sessions', 'UPDATE']])

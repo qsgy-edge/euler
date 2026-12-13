@@ -8,24 +8,23 @@ import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { ProbeStore } from '@euler/core';
-import { runBackupCli } from './support/backup-cli.ts';
 import { createSandbox, bindingOf, resourcesOf } from '../src/sandbox.ts';
 
 function prepare(fail = false) {
   const sandbox = createSandbox();
-  const result = spawnSync(process.execPath, fail
-    ? ['apps/cli/test/support/backup-worker.ts', sandbox.root, 'backup-failure', 'ENOSPC']
-    : ['apps/cli/src/main.ts', 'backup', '--sandbox', sandbox.root], { encoding: 'utf8' });
-  assert.equal(result.status, 0, result.stderr);
+  if (fail) {
+    const result = spawnSync(process.execPath, ['apps/cli/test/support/backup-worker.ts', sandbox.root, 'backup-failure', 'ENOSPC', 'fixed-day'], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+  } else assert.equal(nextBackup(sandbox.root), 'created');
   const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'), { readOnly: true });
   try { return { sandbox, id: String(db.prepare('SELECT snapshot_id FROM store_snapshots').get()!.snapshot_id) }; }
   finally { db.close(); }
 }
 
 function nextBackup(root: string) {
-  const result = runBackupCli(root, 'backup', []);
-  assert.equal(result.status, 0);
-  return result.events.find(event => event.event === 'backup-result').status;
+  const result = spawnSync(process.execPath, ['apps/cli/test/support/backup-worker.ts', root, 'fixed-day-backup'], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout.trim();
 }
 
 test('maintenance can freeze and remove a failed backup without deleting canonical data or consuming the daily slot', () => {

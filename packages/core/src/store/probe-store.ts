@@ -7319,7 +7319,7 @@ export class ProbeStore {
     recoveryReceipts(this.#db);
     auditFileEvidence(this.#db, () => this.#controlledSourceOwners());
     for (const row of this.#db.prepare('SELECT * FROM owner_policies ORDER BY version').all()) this.#policyArtifact(row);
-    for (const row of this.#db.prepare('SELECT * FROM store_snapshots').all()) this.#snapshotManifest(row);
+    this.#checkedSnapshotRows();
     for (const row of this.#db.prepare('SELECT * FROM source_query_receipts').all()) this.#readSourceQueryReceipt(row);
     const checked = new Set<string>();
     const sources = (value: unknown): void => {
@@ -7434,6 +7434,12 @@ export class ProbeStore {
       throw result.failure;
     }
     check(result.health === 'healthy', 'projection-integrity-failed');
+  }
+
+  #checkedSnapshotRows() {
+    const rows = this.#db.prepare('SELECT * FROM store_snapshots').all();
+    for (const row of rows) this.#snapshotManifest(row);
+    return rows;
   }
 
   #snapshotManifest(row: Record<string, unknown>) {
@@ -7730,10 +7736,10 @@ export class ProbeStore {
 
   #selectedRecoverySnapshot(snapshotId: string): StoreSnapshot {
     check(!this.#db.prepare('SELECT 1 FROM store_snapshots WHERE cleanup IS NOT NULL LIMIT 1').get(), 'snapshot-cleanup-in-progress');
-    const saved = this.#db.prepare("SELECT manifest,digest FROM store_snapshots WHERE snapshot_id=? AND state='ready'").get(snapshotId);
+    const saved = this.#db.prepare("SELECT * FROM store_snapshots WHERE snapshot_id=? AND state='ready'").get(snapshotId);
     check(saved && sha256(String(saved.manifest)) === saved.digest, 'snapshot-not-recoverable');
-    const snapshot = JSON.parse(String(saved.manifest)) as StoreSnapshot;
-    check(snapshot.storeId === this.#storeId && JSON.stringify(snapshot.root) === JSON.stringify(this.#resources.root), 'snapshot-store-mismatch');
+    const snapshot = this.#snapshotManifest(saved);
+    check(snapshot.state === 'ready', 'snapshot-not-recoverable');
     verifySnapshot(snapshot);
     const source = new DatabaseSync(join(snapshot.directory.path, 'store.sqlite'), { readOnly: true });
     try { checkStoreSchema(source, probeSchemaDigest, this.#storeId, this.#appId, userInfo().username); }
@@ -8002,7 +8008,7 @@ export class ProbeStore {
           copy('store_restores', row);
         }
         const currentFence = this.#db.prepare('SELECT * FROM owner_fences WHERE store_id=?').get(this.#storeId)!;
-        const snapshotRows = this.#db.prepare('SELECT * FROM store_snapshots').all();
+        const snapshotRows = this.#checkedSnapshotRows();
         const activityIds = new Set([...snapshotRows.map(row => String(row.activity_id)), String(currentFence.coordinator_activity)]);
         for (const id of activityIds) {
           const activity = this.#db.prepare('SELECT * FROM owner_activities WHERE id=?').get(id);

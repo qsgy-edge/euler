@@ -25,6 +25,25 @@ test(`${kind} snapshot selection does not close a healthy sandbox`, () => {
   } finally { rmSync(sandbox.root,{recursive:true,force:true}); }
 });
 
+test('restore rejects inconsistent snapshot data hashes before closing admission or replacing files', t => {
+  const sandbox = createSandbox();
+  t.after(() => rmSync(sandbox.root, { recursive: true, force: true }));
+  const saved = cli(sandbox.root, 'backup').events.find(event => event.event === 'backup-result').snapshot;
+  const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'));
+  try {
+    db.function('euler_store_writer', () => 1);
+    db.prepare('UPDATE store_snapshots SET data_hash=? WHERE snapshot_id=?').run('0'.repeat(64), saved.id);
+  } finally { db.close(); }
+  const rejected = cli(sandbox.root, 'restore-snapshot', '--snapshot', saved.id);
+  assert.equal(rejected.status, 1);
+  assert.equal(rejected.events.find(event => event.event === 'error').reason, 'snapshot-store-mismatch');
+  const after = new DatabaseSync(join(sandbox.root, 'probe.sqlite'), { readOnly: true });
+  try {
+    assert.equal(after.prepare('SELECT 1 FROM store_restores').get(), undefined);
+    assert.equal(after.prepare('SELECT state FROM owner_fences').get()?.state, 'open');
+  } finally { after.close(); }
+});
+
 for (const target of ['store', 'snapshot']) test(`restore rejects an obsolete ${target} without changing the original`, t => {
   const sandbox = createSandbox();
   t.after(() => rmSync(sandbox.root, { recursive: true, force: true }));

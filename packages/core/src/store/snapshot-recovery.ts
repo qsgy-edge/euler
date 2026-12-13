@@ -185,6 +185,8 @@ export function recoveryReceipts(db: DatabaseSync): Map<string, SnapshotRecovery
     check(row.purged_owners_hash !== null && row.purged_owners_hash === sha256(JSON.stringify(owners)),
       'snapshot-recovery-evidence-gap');
     const receipt = checkedEvent(String(row.operation_id), String(row.receipt), row.digest);
+    // A purged plan no longer has a full read-set digest; surviving entries still have individual proofs.
+    storedReads(db, receipt.operationId);
     receipts.set(receipt.operationId, receipt);
     for (const owner of owners) {
       const key = `${String(owner.kind)}/${String(owner.owner_id)}`, operations = expected.get(key) ?? new Set<string>();
