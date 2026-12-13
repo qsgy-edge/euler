@@ -4,7 +4,7 @@ Issue：[#25](https://github.com/qsgy-edge/euler/issues/25)。综合证据核对
 
 ## 结论
 
-**Gate：BLOCKED。B1/B2 已闭合，B4 的 Windows 独立检索项通过。[PR #77 三平台复算](#pr-77-三平台复算)的 X-06 崩溃原件 132/132 一致，[旧批次错配](#x-06-崩溃原件与日志不符)保留原判。B5 [前四案](#四案的当前风险对照)和[第五案（PR #78）](#pr-78-windows-info-恢复拒绝)的余险均已由 owner 逐案接受，原失败均未归因。仅剩 [B3](#放行条件与支持范围) 阻塞：DeepSeek 官方[宿主单域绑定](#x-14-宿主单域绑定)通过离线校验，X-06 按不可查分支验收。[X-14 官方复测](#2026-12-13-官方复测)的四条件机制通过，换窗终答偏差单列。[首批后八组](#2026-12-12-官方首批)缺执行时架构，收据完整性未通过。不主动付费补样。`ac0f574` 的实验库为 schema 39，独立迁移测试副本为 40。#25 保持开放，初始 schema 未冻结。**
+**Gate：BLOCKED。B1/B2 已闭合，B4 的 Windows 独立检索项通过。[PR #77 三平台复算](#pr-77-三平台复算)的 X-06 崩溃原件 132/132 一致，[旧批次错配](#x-06-崩溃原件与日志不符)保留原判。B5 [前四案](#四案的当前风险对照)和[第五案（PR #78）](#pr-78-windows-info-恢复拒绝)的余险均已由 owner 逐案接受，原失败均未归因。[B3](#放行条件与支持范围) 中 DeepSeek 官方[宿主单域绑定](#x-14-宿主单域绑定)通过离线校验，X-06 按不可查分支验收。[X-14 四条件机制](#2026-12-13-官方复测)通过，换窗终答偏差单列；[补测](#2026-12-13-官方补测)后仍缺三组完整配对。另有[搜索投影租约和恢复门禁两项差异](#初始-schema-冻结缺口)阻塞冻结。不主动付费补样。`ac0f574` 的实验库为 schema 39，独立迁移测试副本为 40。#25 保持开放，初始 schema 未冻结。**
 
 普通 CLI 输入、显式项目绑定及待定候选自动续办已由 [#54 / PR #56](https://github.com/qsgy-edge/euler/pull/56)、[#55 / PR #58](https://github.com/qsgy-edge/euler/pull/58) 交付，并在合并基线上通过受影响组合复验。共享 Core 三平台回归、Windows 实际 CLI/文件操作、候选验证、恢复与清理证据符合下述限定场景。其他路由的实测不替代首发路由的证据。
 
@@ -46,7 +46,7 @@ Windows 的 `verification-windows-system-temp.log` 另计 40 通过、1 跳过�
 
 **恢复与清除。** T20 的 61 个场景在 Windows 全部通过；Ubuntu、macOS 各 59 个通过，`project-output-before/after` 不可用。T22b 每平台 14 个清除场景的 `after/` 和 `final/` 共 769 个文件（Windows 275、Ubuntu 和 macOS 各 247），均未检出目标正文、正文摘要、来源 locator、来源哈希或预览摘要。逐库核对逻辑回执不变、完成事件唯一、continuation 已清空、fence 开放及空闲页为零；非空 WAL 与主库在临时副本中一起只读核对。Windows 的第 15 项 `project-output` 为**预览前拒绝**：`purge-file-write-ownership-unresolved`，无预览、无清除事件，目标记录及接收摘要仍在，不计入已清除场景。其余两平台该项不可用。
 
-**冻结边界。** 上述 T18 和 T22b 库的 `user_version` 与 `schema_meta.schema_version` 均为 39，`ddl_hash` 与实现的 `probeSchemaDigest` 一致（`9993318b67ff9156bdfb0e4f05d7af8a1cf01fc25470a18f69464282c03582cf`）。三平台均通过未知版本拒绝、[39 → 40 测试副本](../../apps/cli/test/support/backup-migration-worker.ts)的正常提交及提交前后中断恢复点检查。该摘要仅标识实验 DDL，B3 未放行，不能据此生成生产初始迁移。
+**冻结边界。** 上述 T18 和 T22b 库的 `user_version` 与 `schema_meta.schema_version` 均为 39，`ddl_hash` 与实现的 `probeSchemaDigest` 一致（`9993318b67ff9156bdfb0e4f05d7af8a1cf01fc25470a18f69464282c03582cf`）。三平台均通过未知版本拒绝、[39 → 40 测试副本](../../apps/cli/test/support/backup-migration-worker.ts)的正常提交及提交前后中断恢复点检查。该摘要仅标识实验 DDL，[冻结条件](#放行条件与支持范围)未满足，不能据此生成生产初始迁移。
 
 本机证据目录 `artifacts/t24-main-48941023107/` 保留 GitHub 元数据、三个 `synthetic-*-latest.download` ZIP 和 `verified.json`。在该目录用 `python verify.py` 核对收据，`python chain.py windows ubuntu macos` 核对组合路径，`python g5.py` 核对历史 G5（需同机原件）。
 
@@ -166,13 +166,13 @@ B1/B2 的完整回归采用与 `a23c0a2` 同 tree 的三平台 CI，本机对变
 
 ## Capability × host × X-card
 
-`已证实` 仅覆盖列出的场景；整卡仅剩 [B3](t24-retrieval-acceptance-plan.md#b3零外发复算与剩余实验前置) 阻塞。
+`已证实` 仅覆盖列出的场景；整卡仍受 [B3](t24-retrieval-acceptance-plan.md#b3零外发复算与剩余实验前置) 和[初始 schema 冻结缺口](#初始-schema-冻结缺口)阻塞。
 
 | 能力 / X-card | 实际机制与运行证据 | 独立核验与结论 |
 |---|---|---|
 | 身份、CAS、事务、intent / X-01 | Core Store、T01/T02/T04 三平台；`session-create` / `session` / `/bind` | 实际 owner/session 身份、后绑定与重开已证实；不从 cwd/Git root 推断项目 |
 | 检索与任务级发现 / X-02 | scoped FTS/CJK、资格重验、累计 grant；context-authority/HTTP | Windows 新批的七组冻结判据分别通过，包括任务单独结束、严格单字配对及真实双 lane；旧集 `475fc45` 原判仍为 2 通过、25 缺证。见 [B4](#b4--windows-独立检索项通过) |
-| search/proposal 投影 / X-03 | outbox、CAS、dirty/rebuild 与 CI projection tests | 已启用 search 子集通过；scope overview 未启用。#37 吞吐优化不单独阻塞本 gate |
+| search/proposal 投影 / X-03 | outbox、CAS、dirty/rebuild 与 CI projection tests | 上述投影子项已有覆盖；[租约与接管未通过](#初始-schema-冻结缺口)。scope overview 未启用。#37 吞吐优化不单独阻塞本 gate |
 | 输入、完整 ReAct、来源、窗口 / X-04 | 普通 stdin、AgentRun/Orchestrator、archive、GuidanceSession/Historian | 输入原字节先 durable、同会话工具/记忆/换窗、取消/unknown 与重启通过；真实模型质量见 B3 |
 | scope、注入、guidance / X-05 通用 | Core 门禁、固定 schema、task-bound 确认、guidance 授权区分；PR #61 项目规则发布 | 常驻 guidance 下可合法续办，活跃前台请求阻断续办。G1 验证绑定与未绑定的规则加载差异，B4 独立核对 27 个首包无自主记忆装配。项目可用性、目标状态和绑定响应的部分观察见 B4。MCP/Pi deferred |
 | dispatch/unknown / X-06 | assembly/started 事务、独立 attempt、无隐藏 retry | 交互式 HTTP 重启零重发，显式接受重复风险后可按新预算续办。`9ce496d` 的非会话 HTTP 已按实际传输记账；DeepSeek 首发账户按不可查分支验收，不记权威对账通过。[超时与对账证据](#x-06-真实路由超时与收讫判定) |
@@ -181,7 +181,7 @@ B1/B2 的完整回归采用与 `a23c0a2` 同 tree 的三平台 CI，本机对变
 | 呈现、批准、Info / X-10/X-11 | CLI 文本呈现、live-input、durable pending/Info | 实际输入与精确文件批准、原始“同意”恢复、去重 Info、缺载体阻断通过；无需新增富 UI |
 | backup/恢复/完整 purge / X-12 | snapshot owner、fence、逐载体清理、SQLite 末段维护；项目规则发布收据 | 原组合基线的 task/scope 备份恢复、原件保留、独立 sibling 与防复活通过；PR #61 的规则归属接入既有闭包并保留其他规则；未解释失败见 B5；断电未测 |
 | Windows path/权限 / X-13 | native handles、资源身份与逐次批准 | 本机真实文件读写、目录改名/替换、CI 原系统卷边界通过；macOS/Linux 原生文件 Host unavailable |
-| provider/cache / X-14 | 显式配置、单次 HTTP、计量与 prefix/epoch | CI T23 每平台 98 次受控请求。Mistral 已测 G7 四条件、同窗口 AGENTS 更新及同 payload 受控重试。DeepSeek 官方已测 owner policy 和[九组配对](#x-14-首发路由证据)；[四条件复测](#2026-12-13-官方复测)的前缀、assembly 和 epoch 判定通过；后八组已实测，缺完整收据 |
+| provider/cache / X-14 | 显式配置、单次 HTTP、计量与 prefix/epoch | CI T23 每平台 98 次受控请求。Mistral 已测 G7 四条件、同窗口 AGENTS 更新及同 payload 受控重试。DeepSeek 官方已测 owner policy 和[九组配对](#x-14-首发路由证据)；[四条件复测](#2026-12-13-官方复测)的前缀、assembly 和 epoch 判定通过；[补测](#2026-12-13-官方补测)补齐五组，紧急失效、固定工具绑定与 Historian 仍缺完整收据 |
 
 Pi 各模式、MCP、overview/raw backfill、bundle/X-15、行为评估/X-08、macOS/Linux 生产支持、MC 切换与 live canary 均为 deferred，不计为 PASS，也不作为 Windows 首次切片的额外前置。
 
@@ -674,6 +674,25 @@ Windows [合成对照](../../apps/cli/test/provider-binding.test.ts)使用同一
 
 [验收矩阵](../architecture/issues/12-build-evidence-experiment-matrix.md#x-14--provider-cache延迟与成本的真实边界)要求每个目标 provider/model 实测。首发账户的缓存开关和冷重置为 `unsupported`，不免除真实 workload、前缀、换代和失效顺序的取证。
 
+##### 2026-12-13 官方补测
+
+**后八组中五组补齐，三组仍缺证。** 独立上限 21 次、$0.23，只测 DeepSeek 官方 `deepseek-flash` 合成夹具。八组均先离线预演。下表只计本批实发，槽位从 1 重新编号；不借用[首批](#2026-12-12-官方首批)响应或回填其架构。
+
+| 槽位 | 可复核结果 |
+|---|---|
+| 1–3：工具 schema 与顺序 | 相对首包仅将 `controlled_echo` 文本上限 1024 改为 1023，或仅反转工具顺序。三包稳定前缀长度均为 3,722 字节，摘要和 assembly 各异。只验序列化和 Host 账本，无 AgentRun epoch，不证明运行中热换工具。 |
+| 4–5：Host 账本重试 | 上游两次均为 200；完整读回第 4 包后在本机模拟一次 503。显式重试的请求字节及 assembly 不变，attempt ordinal 1 → 2。不证明 AgentRun 自动重试。 |
+| 6–7：同前缀换窗 | 同一 run 的 P0/P1 和稳定前缀相同；window、epoch、assembly 均更新。与四条件中引入新 P1 的换窗分开判定。 |
+| 8–11：AGENTS | 两臂首包逐字节相同。未改组同窗保留前缀与 epoch；变更组同窗换前缀、epoch 和 assembly，失效事件 seq 15 先于下一次 started（19）。 |
+| 12–14：Skill 释放 | 前两包逐字节相同。任务完成后，第三包不再携带 Skill 标记，稳定前缀 6,451 → 5,048 字节，guidance 快照代次 1 → 2。三包属于不同 run。 |
+| 15：紧急失效首包 | 夹具要求一次 `controlled.echo`，模型选择了两个其他工具。采集器在交给 Host 前拦截，工具执行数 0，账本保留 `unknown-sent`，该组退出 1。未重发。 |
+
+第 15 包有原任务、旧 guidance 及要求的工具定义。仅归一化临时项目路径和文件版本戳后，请求与首批该组首包及本次预演一致。模型工具选择偏差单列，不能归因于缓存。与[换窗终答偏差](#2026-12-13-官方复测)不同，本次未进入旧请求发送前改写 guidance 的步骤，无法观察拒发及换窗续办。槽 16–21 封存，固定工具绑定和 Historian 未实发。**阻塞依据是缺少目标路径的完整配对，不是模型必须答对。**
+
+**计量。** 15 次 TLS HTTP 200，Host 账本 14 次 `received`、1 次 `unknown-sent`。输入 23,162（其中缓存读取 17,408）、输出 1,805 tokens；按[官方费率](https://api-docs.deepseek.com/quick_start/pricing/)周日非峰价估算 **$0.001998324**，同用量按峰价 $0.003996648，未核账单。按每次 20,000 输入、4,096 输出且全部未命中预留 $0.2292192。上游完整读回耗时 nearest-rank p50/p95/p99 为 657/4,521/4,521 ms，不作 TTFT。旧批与本批额度均不可复用。
+
+**原件。** 实现 `93d7bce710846a4cb0b5f77cfd5e570f67c44c6e`，09:15:26–09:15:56 UTC。实际发送进程记录 Windows 10.0.28120、x64、Node 24.18.0、SQLite 3.53.1。本机 `artifacts/t24-official-x14-21/` 的 `live/closed.json`（SHA-256 `5c867102e233ad84dcd5ce37d397a40c09d6835551509ddf62a24f7c2a59300f`）保留整批 `evidence-gap` 和 176 份文件摘要，含六份分组收据及 148 份附件。七份 SQLite 的完整性、外键、schema 39 及实验 DDL 摘要均一致。保留本机预演、首批及各输入原件，在仓库根目录运行 `python -I -B artifacts/t24-official-x14-21/verify-stop.py` 可离线复算，不外发。`verify-stop.py` SHA-256 为 `e8f6b445a66e9964977d3a747a86bcc34f21aecf69aa40db790df86bd831a4e8`。
+
 ##### 2026-12-13 官方复测
 
 **四条件的前缀、assembly 和 epoch 机制通过；固定任务 3/4 完成。** 四条件实发 12/12 次，第 12 包终答不符合夹具，整批原判 `evidence-gap`。独立授权最多 33 次、$0.40。前置测试和九组离线预检通过；上批首包响应只用于离线回归，六个不合规反例均被拦截。实发没有回放、重试或切换路由。后八组（槽 13–33）未发，21 个未用名额一并封存。首批的收据缺项不能用本批的架构字段补写。
@@ -1094,8 +1113,17 @@ Windows 合成对照（`artifacts/t24-restore-78/`）：`pressure1` 和 `pressur
 
 本机 `artifacts/t24-b5-case5/` 的 `check.py` 和 `audit.jsonl` 对应以上两组；`evidence.sha256` 索引 271 份文件，清单 SHA-256 为 `0c706b3ff95f8023c6596dd6b4873ccb1ea4cf60c94465faf2e5d70cabac7d15`。按[历史失败处置条件](../architecture/issues/12-build-evidence-experiment-matrix.md#首次-cli-历史失败处置)，本次决定仅解除该次首败的阻塞，不计 PASS；新增同期证据须复审，新失败独立阻断。
 
+## 初始 schema 冻结缺口
+
+[首次物理契约](../architecture/issues/13-select-target-v1-migration.md#decisions--physical-contract)与 [I03](../architecture/issues/15-euler-v1-spec.md#i03-持久化数据根与-schema-冻结)要求先通过已启用表族及不变量。对照 `93d7bce`，有两项独立阻塞；现有功能测试不等于这些存储要求已过。
+
+- **X-03/search：缺租约及接管证据。** [T05 #5](https://github.com/qsgy-edge/euler/issues/5)要求 claim/upsert/watermark 杀点和租约接管均幂等。[实际 drain](../../packages/core/src/store/probe-store.ts#L4719-L4751) 在一次写事务内有界重读 current head、更新搜索投影并结算。进程死亡后的事务回滚与可过期的执行权不同；outbox 的 rowid 是任务代次，不能证明租约归属与过期接管。[现有测试](../../apps/cli/test/search-projection.test.ts)保留原覆盖，未见上述杀点及接管的相应实测。交回 T05；与 #37 的吞吐优化分开。
+- **I03 / X-01：请求恢复依赖 JSON 门禁。** [恢复判定](../../packages/core/src/store/probe-store.ts#L1998-L2018)直接从 `request_events.payload` 提取 `event.kind` 和 `event.result.outcome`，检查终态缺失或工具结果未知，影响新 run、模型和工具准入。[显式续办](../../packages/core/src/store/probe-store.ts#L2031-L2043)也重放事件判定重复风险。版本化校验不能替代 I03 对门禁事实的类型化要求。[取消用例](../../apps/cli/test/agent-run.test.ts#L94-L129)显示 run 已终止时已启动工具仍可为 `unknown`，不能仅用模型 attempt 或 run 封存状态替代。交回 [T06](https://github.com/qsgy-edge/euler/issues/6) / [T07](https://github.com/qsgy-edge/euler/issues/7) 核对持久化与恢复行为。
+
+两项均未找到已批准的替代契约。这里确认的是规格差异，没有据此认定已发生投影损坏、重复发送或越权。#25 不追加基础实现或测试；后续按实际通过的实现重新核对 DDL、恢复点和清除闭包。
+
 ## 放行条件与支持范围
 
-B1/B2 的实施及受影响组合证据已闭合，B4 的 Windows 独立批通过，[B5 五案](#b5-历史失败处置与进程取证)的余险已逐案接受。[X-06 合成原件](#pr-77-三平台复算)已解除错配阻塞。X-06 已按首发账户不可查分支验收。[四条件复测](#2026-12-13-官方复测)的模型终答偏差单列。剩余阻塞为 [B3 的 X-14 官方后八组收据缺执行时架构](#2026-12-12-官方首批)。未启用能力不得冒充通过，不主动付费补样。初始 `migrations/001-initial.sql`、schema version、DDL SHA-256 和实现 commit 在通过后冻结，此后只做 forward migration。
+B1/B2 的实施及受影响组合证据已闭合，B4 的 Windows 独立批通过，[B5 五案](#b5-历史失败处置与进程取证)的余险已逐案接受。[X-06 合成原件](#pr-77-三平台复算)已解除错配阻塞。X-06 已按首发账户不可查分支验收。[四条件复测](#2026-12-13-官方复测)的模型终答偏差单列。放行仍需 [B3 的 X-14 官方三组完整配对](#2026-12-13-官方补测)及[两项存储契约核验](#初始-schema-冻结缺口)。未启用能力不得冒充通过，不主动付费补样。初始 `migrations/001-initial.sql`、schema version、DDL SHA-256 和实现 commit 在通过后冻结，此后只做 forward migration。
 
 上述通过项仅覆盖各自基线的共享 Core 三平台 CI、Windows 合成普通 CLI、候选续办与本文列出的组合路径；首次完整 capability 仍 blocked。该结论不授权 MC 重建、真实数据迁移、owner 切换或 T27 canary。
