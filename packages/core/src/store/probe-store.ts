@@ -519,7 +519,8 @@ CREATE TABLE request_attempts (
 CREATE TABLE projects (project_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL) STRICT;
 ${fileProvenanceDDL}
 CREATE TABLE project_rule_publications (
-  publication_id TEXT PRIMARY KEY, rule_hash TEXT NOT NULL, binding_json TEXT NOT NULL, memory_refs TEXT NOT NULL
+  publication_id TEXT PRIMARY KEY, rule_hash TEXT NOT NULL, binding_json TEXT NOT NULL, memory_refs TEXT NOT NULL,
+  project_id TEXT NOT NULL, dev TEXT, ino TEXT, CHECK((dev IS NULL)=(ino IS NULL))
 ) STRICT;
 CREATE TABLE project_resources (
   project_id TEXT NOT NULL REFERENCES projects(project_id), path TEXT NOT NULL, dev TEXT NOT NULL, ino TEXT NOT NULL,
@@ -600,12 +601,15 @@ CREATE TABLE capture_jobs (
   status TEXT NOT NULL CHECK(status IN ('pending','captured','complete')), payload TEXT NOT NULL, payload_hash TEXT NOT NULL, created_at TEXT NOT NULL,
   source_owner TEXT NOT NULL REFERENCES sessions(session_id), consumer TEXT NOT NULL DEFAULT 'memory' CHECK(consumer IN ('memory','historian')),
   task_id TEXT, task_input_event_id TEXT,
+  source_project_id TEXT, scope_kind TEXT CHECK(scope_kind IN ('personal','workspace','project','session')),
+  boundary_run_id TEXT, end_response INTEGER CHECK(end_response>0), original_source_identity TEXT UNIQUE,
+  CHECK((consumer='historian')=(end_response IS NOT NULL)), CHECK(end_response IS NULL OR boundary_run_id IS NOT NULL),
   UNIQUE(source_owner,source_event_id,consumer), CHECK((status='pending')=(record_id IS NULL)),
   CHECK(task_input_event_id IS NULL OR task_id IS NOT NULL),
   FOREIGN KEY(source_owner,task_id) REFERENCES intent_tasks(session_id,task_id),
   FOREIGN KEY(source_owner,task_input_event_id) REFERENCES source_appends(source_owner,source_event_id)
 ) STRICT;
-CREATE INDEX capture_jobs_consumer ON capture_jobs(source_owner,consumer,json_extract(payload,'$.runId'));
+CREATE INDEX capture_jobs_consumer ON capture_jobs(source_owner,consumer,boundary_run_id);
 CREATE INDEX capture_jobs_task ON capture_jobs(source_owner,consumer,task_id);
 CREATE TABLE compartments (
   job_id TEXT PRIMARY KEY REFERENCES capture_jobs(job_id), source_json TEXT NOT NULL,
@@ -639,6 +643,7 @@ CREATE TABLE provenance_refs (
   ref_id TEXT PRIMARY KEY, record_id TEXT NOT NULL REFERENCES memory_records(record_id), revision_id TEXT NOT NULL REFERENCES memory_revisions(revision_id),
   owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL, source_json TEXT NOT NULL, source_event_id TEXT NOT NULL, locator TEXT NOT NULL,
   content_hash TEXT NOT NULL, payload TEXT NOT NULL, payload_hash TEXT NOT NULL,
+  role TEXT NOT NULL CHECK(role IN ('source','context','corroboration')),
   FOREIGN KEY(record_id,revision_id) REFERENCES memory_revisions(record_id,revision_id)
 ) STRICT;
 CREATE TABLE memory_heads (
@@ -854,7 +859,7 @@ CREATE TABLE search_projection_jobs (
 CREATE TABLE feedback_events (
   feedback_id TEXT PRIMARY KEY, record_id TEXT NOT NULL, head_event_id TEXT NOT NULL, revision_id TEXT NOT NULL,
   kind TEXT NOT NULL CHECK(kind IN ('retrieved','source_revalidated','user_helpful','user_wrong','user_stale','task_outcome','negative_transfer','safety_violation')),
-  payload TEXT NOT NULL, payload_hash TEXT NOT NULL, identity_hash TEXT NOT NULL UNIQUE,
+  payload TEXT NOT NULL, payload_hash TEXT NOT NULL, identity_hash TEXT NOT NULL UNIQUE, observing_project_id TEXT,
   FOREIGN KEY(record_id,head_event_id,revision_id) REFERENCES memory_events(record_id,event_id,revision_id)
 ) STRICT;
 CREATE TABLE verification_runs (
@@ -1219,11 +1224,12 @@ export class ProbeStore {
       const [dev, ino] = file.version.split(':');
       if (!dev || !ino) return [];
       const rows = this.#db.prepare(`SELECT publication_id,rule_hash,binding_json FROM project_rule_publications
-        WHERE json_extract(binding_json,'$.projectId')=? AND json_extract(binding_json,'$.identity.dev')=?
-          AND json_extract(binding_json,'$.identity.ino')=? ORDER BY publication_id`).all(projectId, dev, ino);
+        WHERE project_id=? AND dev=? AND ino=? ORDER BY publication_id`).all(projectId, dev, ino);
       const lines = file.text.split(/\r?\n/u).map(line => sha256(line));
       return rows.flatMap(row => {
         const binding = JSON.parse(String(row.binding_json));
+        check(binding.projectId === projectId && binding.identity?.dev === dev && binding.identity?.ino === ino,
+          'file-cleanup-evidence-gap');
         if (binding.ownerId !== this.#binding.ownerId || relative(binding.path, file.locator) !== ''
           || !binding.publicationReceipt || !lines.some(line => sha256(row.publication_id + ':' + line) === row.rule_hash)) return [];
         return [sourceEventId('observed-rule', String(row.publication_id), binding.publicationReceipt.completedEventId, file.version)];
@@ -3194,7 +3200,7 @@ export class ProbeStore {
       const envelopeDigest = sha256(JSON.stringify(rebuild));
       // The existing job row is both the unique source/consumer binding and the durable envelope receipt.
       const rows = this.#db.prepare(`SELECT job_id,payload,payload_hash FROM capture_jobs WHERE consumer='memory' AND
-        ((source_owner=? AND source_event_id=?) OR json_extract(payload,'$.rebuild.originalSourceIdentity')=?)`).all(source.binding.sessionId,eventId,originalSourceIdentity);
+        ((source_owner=? AND source_event_id=?) OR original_source_identity=?)`).all(source.binding.sessionId,eventId,originalSourceIdentity);
       if (rows.length) {
         const row = rows[0]!, payload = JSON.parse(String(row.payload));
         check(rows.length === 1 && row.payload_hash === sha256(String(row.payload)) && payload.envelopeDigest === envelopeDigest
@@ -3269,11 +3275,15 @@ export class ProbeStore {
       check(ledger.attempts.every(attempt => attempt.outcome === 'received'), 'historian-boundary-incomplete');
       const endResponse = state.terminal === 'completed' ? state.responses.length : state.responses.length - 1;
       if (endResponse <= 0) return null;
-      const previous = this.#db.prepare(`SELECT job_id,payload,payload_hash FROM capture_jobs
-        WHERE source_owner=? AND consumer='historian' AND json_extract(payload,'$.runId')=? ORDER BY rowid DESC LIMIT 1`)
+      const previous = this.#db.prepare(`SELECT job_id,payload,payload_hash,end_response FROM capture_jobs
+        WHERE source_owner=? AND consumer='historian' AND boundary_run_id=? ORDER BY rowid DESC LIMIT 1`)
         .get(this.#binding.sessionId, runId);
-      if (previous) check(sha256(String(previous.payload)) === previous.payload_hash, 'capture-evidence-gap');
-      const firstResponse = previous ? Number(JSON.parse(String(previous.payload)).endResponse) : 0;
+      if (previous) {
+        const saved = JSON.parse(String(previous.payload));
+        check(sha256(String(previous.payload)) === previous.payload_hash && saved.runId === runId
+          && saved.endResponse === previous.end_response, 'capture-evidence-gap');
+      }
+      const firstResponse = previous ? Number(previous.end_response) : 0;
       if (firstResponse === endResponse) return this.#captureJob(String(previous!.job_id));
       check(firstResponse < endResponse, 'historian-boundary-stale');
       const range: SourceAck[] = [];
@@ -3388,8 +3398,8 @@ export class ProbeStore {
       const selected: Compartment[] = [], unavailable: { jobId: string; reason: string }[] = [];
       let bytes = 0;
       const rows = this.#db.prepare(`SELECT j.job_id FROM capture_jobs j JOIN compartments c ON c.job_id=j.job_id
-        WHERE j.source_owner=? AND j.consumer='historian' AND json_extract(j.payload,'$.runId')=?
-        AND json_extract(j.payload,'$.endResponse')<=? ORDER BY j.rowid DESC LIMIT 32`).all(this.#binding.sessionId, runId, throughResponse);
+        WHERE j.source_owner=? AND j.consumer='historian' AND j.boundary_run_id=?
+        AND j.end_response<=? ORDER BY j.rowid DESC LIMIT 32`).all(this.#binding.sessionId, runId, throughResponse);
       for (const row of rows) {
         try {
           const compartment = this.readCompartment(activity, String(row.job_id));
@@ -3494,10 +3504,14 @@ export class ProbeStore {
   #insertCaptureJob(jobId: string, source: SourceAck, recordId: string | null, status: 'pending' | 'complete',
     payload: string, consumer: CaptureJob['consumer'] = 'memory', taskInput: SourceAck | null = null): void {
     const task = this.#sourceCaptureTask(source)?.task ?? null;
-    const bytes = JSON.stringify({ ...JSON.parse(payload), taskId: task, taskInput });
-    this.#db.prepare('INSERT INTO capture_jobs VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+    const job = { ...JSON.parse(payload), taskId: task, taskInput };
+    const bytes = JSON.stringify(job);
+    this.#db.prepare(`INSERT INTO capture_jobs (job_id,source_event_id,record_id,status,payload,payload_hash,created_at,
+      source_owner,consumer,task_id,task_input_event_id,source_project_id,scope_kind,boundary_run_id,end_response,original_source_identity)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
       .run(jobId, source.eventId, recordId, status, bytes, sha256(bytes), new Date().toISOString(), source.binding.sessionId,
-        consumer, task, taskInput?.eventId ?? null);
+        consumer, task, taskInput?.eventId ?? null, source.binding.projectId, job.scope?.kind ?? null, job.runId ?? null,
+        job.endResponse ?? null, job.rebuild?.originalSourceIdentity ?? null);
   }
 
   #coveredCaptureSource(ref: SourceAck, authority: { row: Record<string, unknown>; task: string | null; projectId: string; cut: number }, jobId: string): boolean {
@@ -3660,10 +3674,10 @@ export class ProbeStore {
       check(Number.isSafeInteger(limit) && limit > 0 && limit <= 32, 'invalid-capture-limit');
       return this.#db.prepare(`SELECT j.job_id FROM capture_jobs j JOIN session_scopes s ON s.session_id=j.source_owner
         LEFT JOIN capture_work w ON w.job_id=j.job_id
-        WHERE s.owner_id=? AND (coalesce((SELECT project_id FROM capture_scope_resolutions sr WHERE sr.job_id=j.job_id),json_extract(j.payload,'$.source.binding.projectId')) IS ?
-          OR (j.source_owner=? AND json_extract(j.payload,'$.source.binding.projectId') IS NULL)) AND j.consumer=? AND (?=0 OR ((j.status='pending' OR EXISTS(SELECT 1 FROM capture_scope_resolutions sr WHERE sr.job_id=j.job_id)) AND (w.stage IS NULL OR w.stage IN ('pending','proposing','verifying','comparing'))
+        WHERE s.owner_id=? AND (coalesce((SELECT project_id FROM capture_scope_resolutions sr WHERE sr.job_id=j.job_id),j.source_project_id) IS ?
+          OR (j.source_owner=? AND j.source_project_id IS NULL)) AND j.consumer=? AND (?=0 OR ((j.status='pending' OR EXISTS(SELECT 1 FROM capture_scope_resolutions sr WHERE sr.job_id=j.job_id)) AND (w.stage IS NULL OR w.stage IN ('pending','proposing','verifying','comparing'))
           AND ${runnableCaptureJob}))
-          AND (json_extract(j.payload,'$.scope.kind') IS NOT 'session' OR j.source_owner=?
+          AND (j.scope_kind IS NOT 'session' OR j.source_owner=?
             OR EXISTS(SELECT 1 FROM capture_scope_resolutions sr WHERE sr.job_id=j.job_id))
           AND (j.consumer='memory' OR j.source_owner=?)
         ORDER BY j.rowid LIMIT ?`)
@@ -3676,7 +3690,10 @@ export class ProbeStore {
     const row = this.#db.prepare('SELECT * FROM capture_jobs WHERE job_id=?').get(jobId);
     check(row && sha256(String(row.payload)) === row.payload_hash, 'capture-evidence-gap');
     const payload = JSON.parse(String(row.payload));
-    check(payload.taskId === row.task_id && (payload.taskInput?.eventId ?? null) === row.task_input_event_id
+    check(payload.source?.binding?.projectId === row.source_project_id && (payload.scope?.kind ?? null) === row.scope_kind
+      && (payload.runId ?? null) === row.boundary_run_id && (payload.endResponse ?? null) === row.end_response
+      && (payload.rebuild?.originalSourceIdentity ?? null) === row.original_source_identity
+      && payload.taskId === row.task_id && (payload.taskInput?.eventId ?? null) === row.task_input_event_id
       && (!payload.taskInput || payload.lane === 'normal-capture' && payload.taskInput.binding.sessionId === row.source_owner
         && payload.range.some((ref: SourceAck) => sameSourceAck(ref, payload.taskInput))), 'capture-evidence-gap');
     this.#checkCaptureTask(row.task_id as string | null, String(row.source_owner));
@@ -3886,7 +3903,7 @@ export class ProbeStore {
     const steps = this.#db.prepare(`SELECT e.payload,e.hash FROM request_events e
       JOIN capture_work w ON w.run_id=e.run_id JOIN capture_jobs j ON j.job_id=w.job_id
       JOIN sessions s ON s.session_id=j.source_owner
-      WHERE e.kind='capture/step@v1' AND e.source_event_id=? AND s.owner_id=? AND coalesce((SELECT project_id FROM capture_scope_resolutions sr WHERE sr.job_id=j.job_id),json_extract(j.payload,'$.source.binding.projectId')) IS ?`)
+      WHERE e.kind='capture/step@v1' AND e.source_event_id=? AND s.owner_id=? AND coalesce((SELECT project_id FROM capture_scope_resolutions sr WHERE sr.job_id=j.job_id),j.source_project_id) IS ?`)
       .all(ref.eventId, ref.binding.ownerId, ref.binding.projectId);
     if (steps.length) return steps.some(row => {
       check(sha256(String(row.payload)) === row.hash, 'capture-evidence-gap');
@@ -3898,7 +3915,7 @@ export class ProbeStore {
       JOIN sessions s ON s.session_id=j.source_owner
       JOIN request_runs r ON r.run_id=a.run_id JOIN execution_streams x ON x.stream_id=r.stream_id
       WHERE a.attempt_id=? AND s.owner_id=? AND x.project_id IS ? AND x.origin_host_id=?
-        AND coalesce((SELECT project_id FROM capture_scope_resolutions sr WHERE sr.job_id=j.job_id),json_extract(j.payload,'$.source.binding.projectId')) IS ?`)
+        AND coalesce((SELECT project_id FROM capture_scope_resolutions sr WHERE sr.job_id=j.job_id),j.source_project_id) IS ?`)
       .get(ref.eventId, ref.binding.ownerId, ref.binding.projectId, ref.binding.hostId, ref.binding.projectId);
   }
 
@@ -5839,8 +5856,8 @@ export class ProbeStore {
     const payload = JSON.stringify({ schema: 'memory-feedback-receipt@1', feedbackId: id, kind, recordId: record.recordId,
       revisionId: record.revisionId, headEventId: record.headEventId, evidence, observingProjectId: this.#binding.projectId,
       sessionId: this.#binding.sessionId, observedAt: new Date().toISOString(), identity });
-    this.#db.prepare('INSERT INTO feedback_events VALUES (?,?,?,?,?,?,?,?)')
-      .run(id, record.recordId, record.headEventId, record.revisionId, kind, payload, sha256(payload), sha256(identity));
+    this.#db.prepare('INSERT INTO feedback_events VALUES (?,?,?,?,?,?,?,?,?)')
+      .run(id, record.recordId, record.headEventId, record.revisionId, kind, payload, sha256(payload), sha256(identity), this.#binding.projectId);
     return id;
   }
 
@@ -6010,6 +6027,7 @@ export class ProbeStore {
     check(sha256(String(row.payload)) === row.payload_hash, 'feedback-evidence-gap');
     const payload = JSON.parse(String(row.payload));
     check(payload.schema === 'memory-feedback-receipt@1' && payload.feedbackId === row.feedback_id && payload.kind === row.kind
+      && payload.observingProjectId === row.observing_project_id
       && typeof payload.identity === 'string' && sha256(payload.identity) === row.identity_hash
       && payload.recordId === row.record_id && payload.revisionId === row.revision_id && payload.headEventId === row.head_event_id, 'feedback-evidence-gap');
     return { feedbackId: String(row.feedback_id), kind: String(row.kind), revisionId: String(row.revision_id),
@@ -6020,7 +6038,7 @@ export class ProbeStore {
     return this.withActivity(activity, () => {
       this.#readMemoryHead(recordId);
       const events = this.#db.prepare(`SELECT * FROM feedback_events WHERE record_id=?
-        AND json_extract(payload,'$.observingProjectId')=? ORDER BY rowid`).all(recordId, this.#binding.projectId)
+        AND observing_project_id=? ORDER BY rowid`).all(recordId, this.#binding.projectId)
         .map(row => this.#readFeedbackReceipt(row));
       const runs = this.#db.prepare(`SELECT DISTINCT a.run_id FROM request_assemblies a JOIN request_runs r ON r.run_id=a.run_id
         JOIN execution_streams s ON s.stream_id=r.stream_id JOIN json_each(a.used_memories) u
@@ -6794,7 +6812,7 @@ export class ProbeStore {
   /** A later owner input already attached to an existing claim resolves to that claim on replay. */
   #corroboratedRecord(input: SourceAck): MemoryRecord | null {
     const row = this.#db.prepare(`SELECT * FROM provenance_refs WHERE owner_id=? AND source_event_id=?
-      AND json_extract(payload,'$.role')='corroboration' ORDER BY rowid LIMIT 1`).get(input.binding.sessionId, input.eventId);
+      AND role='corroboration' ORDER BY rowid LIMIT 1`).get(input.binding.sessionId, input.eventId);
     if (!row) return null;
     const source = this.#readProvenance(row, 'capture-evidence-gap');
     check(source.hash === input.hash && source.contentHash === input.contentHash, 'capture-evidence-gap');
@@ -6811,9 +6829,9 @@ export class ProbeStore {
     const provenance = { schema: 'provenance-ref@1', recordId: record.recordId, revisionId: record.revisionId,
       ownerKind: 'session', ownerId: source.binding.sessionId, source, ...(role === 'source' ? {} : { role }) };
     const payload = JSON.stringify(provenance);
-    this.#db.prepare('INSERT INTO provenance_refs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    this.#db.prepare('INSERT INTO provenance_refs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
       .run(randomUUID(), record.recordId, record.revisionId, 'session', source.binding.sessionId, JSON.stringify(source),
-        source.eventId, source.locator, source.contentHash, payload, sha256(payload));
+        source.eventId, source.locator, source.contentHash, payload, sha256(payload), role);
   }
 
   #saveVerification(record: MemoryRecord, result: 'pass' | 'block' | 'evidence-gap', evidence: SourceAck[],
@@ -6839,7 +6857,7 @@ export class ProbeStore {
       && value.ownerKind === 'session' && value.ownerKind === row.owner_kind && value.ownerId === row.owner_id
       && value.ownerId === value.source.binding.sessionId && JSON.stringify(value.source) === row.source_json
       && value.source.eventId === row.source_event_id && value.source.locator === row.locator && value.source.contentHash === row.content_hash
-      && (value.role === undefined || value.role === 'context' || value.role === 'corroboration'), reason);
+      && (value.role ?? 'source') === row.role && (value.role === undefined || value.role === 'context' || value.role === 'corroboration'), reason);
     return value.source;
   }
   #memorySources(record: MemoryRecord): SourceAck[] {
@@ -8796,8 +8814,11 @@ export class ProbeStore {
     const binding = JSON.stringify({ ownerId, projectId, root, parent, path, identity, publicationReceipt });
     const memoryRefs = JSON.stringify(file.memoryRefs ?? []);
     const prior = db.prepare('SELECT * FROM project_rule_publications WHERE publication_id=?').get(file.callId);
-    if (prior) check(prior.rule_hash === file.ruleHash && prior.binding_json === binding && prior.memory_refs === memoryRefs, 'file-cleanup-evidence-gap');
-    else db.prepare('INSERT INTO project_rule_publications VALUES (?,?,?,?)').run(file.callId, file.ruleHash!, binding, memoryRefs);
+    if (prior) check(prior.rule_hash === file.ruleHash && prior.binding_json === binding && prior.memory_refs === memoryRefs
+      && prior.project_id === projectId && prior.dev === (identity?.dev ?? null) && prior.ino === (identity?.ino ?? null),
+      'file-cleanup-evidence-gap');
+    else db.prepare('INSERT INTO project_rule_publications VALUES (?,?,?,?,?,?,?)')
+      .run(file.callId, file.ruleHash!, binding, memoryRefs, projectId, identity?.dev ?? null, identity?.ino ?? null);
   }
 
   #controlledFiles(database = this.#db): ControlledFile[] {
