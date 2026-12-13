@@ -299,6 +299,7 @@ const runnableCaptureJob = `NOT EXISTS(SELECT 1 FROM store_recovered_owners WHER
     AND i.owner_id=j.job_id AND i.operation_id=(SELECT operation_id FROM store_recovery_events ORDER BY rowid DESC LIMIT 1)
     AND i.purpose='worker' AND i.digest=euler_job_issue_digest(j.job_id,i.operation_id)))`;
 
+const searchFTS = "fts5(content, content='search_documents', content_rowid='rowid')";
 const DDL = `
 CREATE TABLE schema_meta (
   singleton INTEGER PRIMARY KEY CHECK(singleton=1), store_id TEXT NOT NULL REFERENCES owner_fences(store_id),
@@ -374,6 +375,8 @@ CREATE TABLE owner_activities (
   root_path TEXT NOT NULL, root_dev TEXT NOT NULL, root_ino TEXT NOT NULL,
   stream_id TEXT NOT NULL,
   stop_state TEXT CHECK(stop_state IN ('alive','absent','unknown')), stop_observed_at TEXT, stop_method TEXT,
+  projection_until INTEGER CHECK(projection_until>0), projection_token TEXT,
+  CHECK((projection_token IS NULL)=(projection_until IS NULL)),
   CHECK((pid IS NULL AND incarnation IS NULL AND started_at IS NULL AND parent_id IS NOT NULL)
     OR (pid IS NOT NULL AND incarnation IS NOT NULL AND started_at IS NOT NULL)),
   CHECK(launch_pid IS NULL OR (parent_id IS NOT NULL AND (pid IS NULL OR pid=launch_pid))),
@@ -382,6 +385,7 @@ CREATE TABLE owner_activities (
   FOREIGN KEY(store_id,stream_id) REFERENCES execution_streams(store_id,stream_id),
   FOREIGN KEY(store_id, root_path, root_dev, root_ino) REFERENCES owner_fences(store_id, root_path, root_dev, root_ino)
 ) STRICT;
+CREATE UNIQUE INDEX projection_worker ON owner_activities(store_id,epoch) WHERE projection_until IS NOT NULL;
 CREATE TABLE owner_policies (
   version INTEGER PRIMARY KEY CHECK(version>0), store_id TEXT NOT NULL REFERENCES owner_fences(store_id),
   owner_id TEXT NOT NULL, content_hash TEXT NOT NULL, body TEXT NOT NULL
@@ -818,7 +822,7 @@ CREATE TRIGGER source_document_delete AFTER DELETE ON search_documents
 WHEN OLD.owner_kind IN ('session','proposal') BEGIN
   INSERT OR REPLACE INTO source_projection_health VALUES (OLD.project_id,1);
 END;
-CREATE VIRTUAL TABLE search_fts USING fts5(content, content='search_documents', content_rowid='rowid');
+CREATE VIRTUAL TABLE search_fts USING ${searchFTS};
 CREATE TABLE search_projection_jobs (
   job_id TEXT PRIMARY KEY REFERENCES projection_jobs(job_id), status TEXT NOT NULL CHECK(status IN ('done','failed')),
   processed_generation INTEGER NOT NULL CHECK(processed_generation > 0), processed_at TEXT NOT NULL, reason TEXT
@@ -4716,9 +4720,35 @@ export class ProbeStore {
     return before;
   }
 
-  drainSearchProjection(activity: Activity, limit = 32): SearchProjectionReceipt[] {
+  // Both outboxes write the same FTS. Commit the lease before reading jobs; a new
+  // maintenance epoch fences every earlier holder, including a restored snapshot's.
+  #projectBatch<T>(activity: Activity, limit: number, leaseMs: number, apply: () => T): T {
+    check(this.#depth === 0, 'projection-requires-own-transaction');
+    check(Number.isSafeInteger(limit) && limit > 0 && limit <= 128, 'invalid-projection-limit');
+    check(Number.isSafeInteger(leaseMs) && leaseMs > 0 && leaseMs <= 30000, 'invalid-projection-lease');
+    const token = randomUUID();
+    this.withActivity(activity, () => {
+      const now = Date.now();
+      this.#db.prepare(`UPDATE owner_activities SET projection_until=NULL,projection_token=NULL
+        WHERE store_id=? AND epoch=? AND projection_until<=?`).run(this.#storeId, activity.epoch, now);
+      const claim = this.#db.prepare(`UPDATE owner_activities SET projection_until=?,projection_token=? WHERE id=?
+        AND NOT EXISTS (SELECT 1 FROM owner_activities WHERE store_id=? AND epoch=? AND projection_until IS NOT NULL)`)
+        .run(now + leaseMs, token, activity.id, this.#storeId, activity.epoch);
+      check(claim.changes === 1, 'projection-lease-busy');
+    });
     return this.withActivity(activity, () => {
-      check(Number.isSafeInteger(limit) && limit > 0 && limit <= 128, 'invalid-projection-limit');
+      check(this.#db.prepare('SELECT 1 FROM owner_activities WHERE id=? AND projection_token=? AND projection_until>?')
+        .get(activity.id, token, Date.now()), 'projection-lease-stale');
+      const result = apply();
+      const release = this.#db.prepare(`UPDATE owner_activities SET projection_until=NULL,projection_token=NULL
+        WHERE id=? AND projection_token=? AND projection_until>?`).run(activity.id, token, Date.now());
+      check(release.changes === 1, 'projection-lease-stale');
+      return result;
+    });
+  }
+
+  drainSearchProjection(activity: Activity, limit = 32, leaseMs = 30000): SearchProjectionReceipt[] {
+    return this.#projectBatch(activity, limit, leaseMs, () => {
       const jobs = this.#db.prepare(`SELECT j.*, j.rowid AS projection_rowid FROM projection_jobs j
         LEFT JOIN search_projection_jobs p ON p.job_id=j.job_id
         WHERE j.kind='search' AND p.job_id IS NULL AND j.owner_id=? AND ${this.#visibleScopeSql('j')}
@@ -4772,38 +4802,51 @@ export class ProbeStore {
           record.verification, exposure, indexed, record.contentHash, record.revision, 'latin-cjk@3', generation, 'memory');
         receipts.push({ jobId: '', eventId: record.headEventId, status: 'done', generation, reason: 'rebuild' });
       }
-      this.#db.exec(`DROP TABLE search_fts;
-        CREATE VIRTUAL TABLE search_fts USING fts5(content, content='search_documents', content_rowid='rowid');
-        INSERT INTO search_fts(search_fts) VALUES ('rebuild');`);
+      this.#replaceSearchIndex();
       return receipts;
     });
   }
 
-  #indexSourceUnit(unitId: string): void {
+  // Rebuild only the caller's documents, but carry all other slices into the
+  // shared index. The surrounding transaction also rolls back a failed switch.
+  #replaceSearchIndex(): void {
+    this.#db.exec(`CREATE VIRTUAL TABLE search_fts_next USING ${searchFTS};
+      INSERT INTO search_fts_next(search_fts_next) VALUES ('rebuild');`);
+    this.#db.exec("INSERT INTO search_fts_next(search_fts_next,rank) VALUES ('integrity-check',1)");
+    this.#db.exec('DROP TABLE search_fts; ALTER TABLE search_fts_next RENAME TO search_fts;');
+  }
+
+  #indexSourceUnit(unitId: string, mode: 'batch' | 'rebuild'): void {
     const { unit, text } = this.#sourceUnit(unitId);
     const indexed = `${normalizeSearchText(text)} ${cjkBigrams(text)}`.trim();
-    const old = this.#db.prepare("SELECT rowid FROM search_documents WHERE unit_id=? AND owner_kind='session'").get(unit.unitId);
-    if (old) this.#db.prepare('DELETE FROM search_fts WHERE rowid=?').run(Number(old.rowid));
-    this.#db.prepare("DELETE FROM search_documents WHERE unit_id=? AND owner_kind='session'").run(unit.unitId);
+    if (mode === 'batch') {
+      const old = this.#db.prepare("SELECT rowid FROM search_documents WHERE unit_id=? AND owner_kind='session'").get(unit.unitId);
+      if (old) this.#db.prepare('DELETE FROM search_fts WHERE rowid=?').run(Number(old.rowid));
+      this.#db.prepare("DELETE FROM search_documents WHERE unit_id=? AND owner_kind='session'").run(unit.unitId);
+    }
     this.#db.prepare('INSERT INTO search_documents VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
       .run(unit.unitId, unit.ref.binding.sessionId, unit.unitId, unit.unitId, unit.projectId, 'project', unit.projectId,
         'published', 'unverified', 'normal', indexed, unit.contentHash, unit.version, 'latin-cjk@3', unit.version, 'session');
+    if (mode === 'rebuild') return;
     const projected = this.#db.prepare('SELECT rowid FROM search_documents WHERE unit_id=? AND owner_kind=\'session\'').get(unit.unitId)!;
     this.#db.prepare('INSERT INTO search_fts(rowid,content) VALUES (?,?)').run(Number(projected.rowid), indexed);
   }
 
-  #indexProposal(proposalId: string, projects: readonly string[]): void {
+  #indexProposal(proposalId: string, projects: readonly string[], mode: 'batch' | 'rebuild'): void {
     const proposal = this.#proposalForProjects(proposalId, projects);
     check(proposal.scope.kind === 'project', 'proposal-scope-unavailable');
     const content = `${proposal.target} ${proposal.expectedChange}`;
     const indexed = `${normalizeSearchText(content)} ${cjkBigrams(content)}`.trim();
-    const old = this.#db.prepare("SELECT rowid FROM search_documents WHERE unit_id=? AND owner_kind='proposal'").get(proposal.proposalId);
-    if (old) this.#db.prepare('DELETE FROM search_fts WHERE rowid=?').run(Number(old.rowid));
-    this.#db.prepare("DELETE FROM search_documents WHERE unit_id=? AND owner_kind='proposal'").run(proposal.proposalId);
+    if (mode === 'batch') {
+      const old = this.#db.prepare("SELECT rowid FROM search_documents WHERE unit_id=? AND owner_kind='proposal'").get(proposal.proposalId);
+      if (old) this.#db.prepare('DELETE FROM search_fts WHERE rowid=?').run(Number(old.rowid));
+      this.#db.prepare("DELETE FROM search_documents WHERE unit_id=? AND owner_kind='proposal'").run(proposal.proposalId);
+    }
     this.#db.prepare('INSERT INTO search_documents VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
       .run(proposal.proposalId, proposal.proposalId, proposal.proposalId, proposal.proposalId,
         proposal.scope.id, 'project', proposal.scope.id, 'published', 'unverified', 'normal', indexed,
         proposal.hash, proposal.version, 'latin-cjk@3', proposal.version, 'proposal');
+    if (mode === 'rebuild') return;
     const projected = this.#db.prepare("SELECT rowid FROM search_documents WHERE unit_id=? AND owner_kind='proposal'").get(proposal.proposalId)!;
     this.#db.prepare('INSERT INTO search_fts(rowid,content) VALUES (?,?)').run(Number(projected.rowid), indexed);
   }
@@ -4823,7 +4866,7 @@ export class ProbeStore {
         .run(projectId, this.#binding.ownerId, projectId, this.#binding.ownerId, projectId);
       for (const row of sources) {
         const unitId = String(row.unit_id);
-        this.#indexSourceUnit(unitId);
+        this.#indexSourceUnit(unitId, 'rebuild');
         const canonical = this.#sourceUnit(unitId).unit;
         this.#db.prepare(`UPDATE source_projection_jobs SET status='done',processed_at=?,reason='rebuild'
           WHERE owner_kind='session' AND unit_id=? AND generation=? AND content_hash=? AND status IN ('pending','failed')`)
@@ -4831,15 +4874,13 @@ export class ProbeStore {
       }
       for (const row of proposals) {
         const proposalId = String(row.proposal_id);
-        this.#indexProposal(proposalId, [projectId]);
+        this.#indexProposal(proposalId, [projectId], 'rebuild');
         const canonical = this.#proposalForProjects(proposalId, [projectId]);
         this.#db.prepare(`UPDATE source_projection_jobs SET status='done',processed_at=?,reason='rebuild'
           WHERE owner_kind='proposal' AND unit_id=? AND generation=? AND content_hash=? AND status IN ('pending','failed')`)
           .run(new Date().toISOString(), proposalId, canonical.version, canonical.hash);
       }
-      this.#db.exec(`DROP TABLE search_fts;
-        CREATE VIRTUAL TABLE search_fts USING fts5(content, content='search_documents', content_rowid='rowid');
-        INSERT INTO search_fts(search_fts) VALUES ('rebuild');`);
+      this.#replaceSearchIndex();
       this.#db.prepare('INSERT OR REPLACE INTO source_projection_health VALUES (?,0)').run(projectId);
       return sources.length + proposals.length;
     });
@@ -4894,9 +4935,8 @@ export class ProbeStore {
     return true;
   }
 
-  drainSourceProjection(activity: Activity, limit = 32): number {
-    return this.withActivity(activity, () => {
-      check(Number.isSafeInteger(limit) && limit > 0 && limit <= 128, 'invalid-projection-limit');
+  drainSourceProjection(activity: Activity, limit = 32, leaseMs = 30000): number {
+    return this.#projectBatch(activity, limit, leaseMs, () => {
       const jobs = this.#db.prepare(`SELECT * FROM source_projection_jobs
         WHERE status='pending' ORDER BY rowid LIMIT ?`).all(limit);
       const projects = new Set<string>();
@@ -4908,12 +4948,12 @@ export class ProbeStore {
             const canonical = this.#sourceUnit(String(job.unit_id)).unit;
             check(canonical.projectId === projectId && canonical.version === Number(job.generation)
               && canonical.contentHash === String(job.content_hash), 'source-projection-job-stale');
-            this.#indexSourceUnit(canonical.unitId);
+            this.#indexSourceUnit(canonical.unitId, 'batch');
           } else {
             const canonical = this.#proposalForProjects(String(job.unit_id), [projectId]);
             check(canonical.scope.kind === 'project' && canonical.scope.id === projectId
               && canonical.version === Number(job.generation) && canonical.hash === String(job.content_hash), 'source-projection-job-stale');
-            this.#indexProposal(canonical.proposalId, [projectId]);
+            this.#indexProposal(canonical.proposalId, [projectId], 'batch');
           }
           check(this.#db.prepare(`UPDATE source_projection_jobs
             SET status='done',processed_at=?,reason=NULL
