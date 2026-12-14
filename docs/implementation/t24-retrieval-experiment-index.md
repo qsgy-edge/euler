@@ -106,4 +106,4 @@ Windows `f66ed96`，普通 9 工具、新预览、实发一次。`deepseek-flash
 
 三份 `attempt-N/test.log` 均为 1 pass / 0 fail / 0 cancelled；三份 `maintenance.jsonl` 均为 `acquired: true`、`participantCount: 2`、`residualCount: 8`。参与者／残留数是 probe 的观测字段，acquired=true 的运行没有提供原失败的拒绝判定。首次被清理的 sandbox 未找回，三次复跑不能解释原拒绝。
 
-本索引记录开发实验和 B5 取证。B4 的 [Windows 新批独立首测](t24-retrieval-acceptance-plan.md#windows-新批独立首测结果)通过；[旧集复验](t24-first-cli-acceptance.md#同一封存集的-windows-独立复验)保留原判。B5 [第五案（PR #78 Windows Info 恢复拒绝）](t24-first-cli-acceptance.md#pr-78-windows-info-恢复拒绝)的同库续办与原件复算见 `artifacts/t24-b5-case5/check.py` 和 `audit.jsonl`。owner 已逐案接受五案的时序或可用性余险，原失败仍未归因。仅剩 [B3 的 DeepSeek 官方路由核验](t24-retrieval-acceptance-plan.md#b3零外发复算与剩余实验前置) 阻塞。
+本索引记录开发实验和 B5 取证。B4 的 [Windows 新批独立首测](t24-retrieval-acceptance-plan.md#windows-新批独立首测结果)通过；[旧集复验](t24-first-cli-acceptance.md#同一封存集的-windows-独立复验)保留原判。B5 [第五案（PR #78 Windows Info 恢复拒绝）](t24-first-cli-acceptance.md#pr-78-windows-info-恢复拒绝)的同库续办与原件复算见 `artifacts/t24-b5-case5/check.py` 和 `audit.jsonl`。owner 已逐案接受五案的时序或可用性余险，原失败仍未归因。[B3 的 DeepSeek 官方三组配对](t24-first-cli-acceptance.md#2026-12-14-官方三组配对)已补齐；整卡状态见[放行条件](t24-first-cli-acceptance.md#放行条件与支持范围)。

@@ -4,7 +4,7 @@
 
 ## 后续真实模型路由
 
-**首次 CLI：DeepSeek 官方固定路由、单一凭据域。** 首发选择不启用真实流量，也不授予预算。[既有官方对照](t24-first-cli-acceptance.md#g7x-14-deepseek-官方-owner-policy-双首包)使用 `deepseek-flash` 和 `https://api.deepseek.com/chat/completions`，仅作为对应批次的证据。[X-06 按不可查分支验收](#b3零外发复算与剩余实验前置)。[X-14 官方复测](t24-first-cli-acceptance.md#2026-12-13-官方复测)已封账，四条件的前缀和换代机制通过，模型终答偏差单列。[官方补测](t24-first-cli-acceptance.md#2026-12-13-官方补测)补齐五组，另三组仍缺完整收据；其他供应商的测量不替代官方路由核验。
+**首次 CLI：DeepSeek 官方固定路由、单一凭据域。** 首发选择不启用真实流量，也不授予预算。[既有官方对照](t24-first-cli-acceptance.md#g7x-14-deepseek-官方-owner-policy-双首包)使用 `deepseek-flash` 和 `https://api.deepseek.com/chat/completions`，仅作为对应批次的证据。[X-06 按不可查分支验收](#b3零外发复算与剩余实验前置)。[X-14 官方复测](t24-first-cli-acceptance.md#2026-12-13-官方复测)已封账，四条件的前缀和换代机制通过，模型终答偏差单列。[官方补测](t24-first-cli-acceptance.md#2026-12-13-官方补测)补齐五组，[独立批次](t24-first-cli-acceptance.md#2026-12-14-官方三组配对)补齐另三组；其他供应商的测量不替代官方路由核验。
 
 合成测试的默认路由仍为 `xyapi / deepseek-v4.1-flash-1017`，不回退到 Mistral。[owner policy 官方对照](#deepseek-官方-owner-policy-首包配对)是独立预算的已结算批次，不切换项目默认配置。普通 CLI 通过 `--transport-config docs/implementation/t24-xyapi-transport.json` 显式选择[项目配置](t24-xyapi-transport.json)；未指定时仍按原入口运行。配置只接受进程环境变量 `EULER_XYAPI_KEY`，不含密钥；使用该路由也须由测试宿主提供对应的[独立绑定](t23-provider-measurement.md#host-binding)，不能沿用首发绑定。旧批次的脚本、报价、额度和收据保留原身份，不用于新调用。
 
@@ -206,7 +206,9 @@ G3 的[新询问样本](t24-first-cli-acceptance.md#g3-deepseek-官方询问支�
 
 [官方复测](t24-first-cli-acceptance.md#2026-12-13-官方复测)另获最多 33 次、$0.40，实发 12 次，估算 $0.00119709，未核账单。新收据含执行时架构；第 12 包换窗终答不符，采集器在 Host 收讫前停发。固定任务保留失败，换窗机制独立核验通过，不为终答重跑。后八组 21 个名额未用封存。
 
-[官方补测](t24-first-cli-acceptance.md#2026-12-13-官方补测)另获最多 21 次、$0.23，实发 15 次，估算 $0.001998324，未核账单。紧急失效首包未按夹具选择工具，未触发待测机制；未用 6 个名额封存。三批额度均不可复用；按[已确认停点](https://github.com/qsgy-edge/euler/issues/25#issuecomment-7431203600)不排新的付费请求。
+[官方补测](t24-first-cli-acceptance.md#2026-12-13-官方补测)另获最多 21 次、$0.23，实发 15 次，估算 $0.001998324，未核账单。紧急失效首包未按夹具选择工具，未触发待测机制；未用 6 个名额封存。三批额度均不可复用。
+
+[官方三组配对](t24-first-cli-acceptance.md#2026-12-14-官方三组配对)另获最多 7 次、$0.08，实发 7 次，零重试，按官方峰价估算 $0.00343614，未核账单。该批已封账，不复用额度；按[已确认停点](https://github.com/qsgy-edge/euler/issues/25#issuecomment-7431203600)不排新的付费请求。
 
 ## G3/X-09 最小批次
 
@@ -278,9 +280,9 @@ Windows `a39d703` 上的无项目合成会话使用 CLI Agent pump、`HttpModelT
 
 Windows `a39d703` 复用 `node scripts/evidence-provider.ts --repetitions 1`。固定 workload 的四条件双臂共 24 次请求，八组 identity 共 26 次回环，外部模型请求为零。缓存计量两臂的 12 对请求中有 11 对逐字节一致，换窗末包只差各自的 run/window ID。四种条件的双臂均得到相同完成状态和工具判定。`local-audit-20261114.json` 复算了 178 份原件、八组 identity 的 SQLite 与公开 OpenAPI 摘要，SHA-256 为 `9ec236d53b46090deef54198a885018b419a1bf7528eeac6442d60ef88c57beb`。原件在 `D:/GithubRepositories/Agent/euler-t15-g3-conflict/artifacts/t24-x14-remaining/`。单独运行 `node --test --test-concurrency=4` 和 `apps/cli/test/` 下的 `provider-measurement.test.ts`、`context-authority.test.ts`、`context-window.test.ts`、`historian.test.ts`，35 项均通过。日志 `local-targeted-tests-20261114.log` 的 SHA-256 为 `1e86c54daa2fcbb271f68af604ade7065f70eff92ea1e52840967e5b1e5c2c9f`。
 
-**官方仍缺的证据。** [首批槽 13–33](t24-first-cli-acceptance.md#2026-12-12-官方首批)已实发，八份收据均缺发送进程的同期架构。[补测](t24-first-cli-acceptance.md#2026-12-13-官方补测)以独立收据覆盖工具 schema/顺序、Host 账本重试、同前缀换窗、AGENTS 与 Skill 释放。这里的同前缀换窗与四条件中 P1 改变的换窗是两项。仍缺紧急失效、固定工具绑定及 Historian；沿用原夹具分别需要 2、2、3 次新实发，不接续旧 attempt。新收据须从实际发送进程记录架构并关联各组原件，不回填历史收据。外发须另行授权。
+**官方配对证据。** [首批槽 13–33](t24-first-cli-acceptance.md#2026-12-12-官方首批)已实发，八份收据均缺发送进程的同期架构。[补测](t24-first-cli-acceptance.md#2026-12-13-官方补测)以独立收据覆盖工具 schema/顺序、Host 账本重试、同前缀换窗、AGENTS 与 Skill 释放。这里的同前缀换窗与四条件中 P1 改变的换窗是两项。[独立批次](t24-first-cli-acceptance.md#2026-12-14-官方三组配对)沿用原夹具，覆盖固定工具绑定 2 次、Historian 3 次、紧急失效 2 次。新收据从实际发送进程记录架构并关联各组原件，不回填历史收据。
 
-下表的配对结果限于原收据标明的路由；[DeepSeek 官方首发实测与缺项](t24-first-cli-acceptance.md#x-14-首发路由证据)单列。
+下表的配对结果限于原收据标明的路由；[DeepSeek 官方首发实测与边界](t24-first-cli-acceptance.md#x-14-首发路由证据)单列。
 
 | 待验项 | 本机或既有真实证据 | 尚需的真实条件 |
 |---|---|---|
