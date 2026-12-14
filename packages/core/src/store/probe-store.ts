@@ -43,9 +43,13 @@ function legacyCountingAttempt(attempt: RequestAttempt, ledger: RequestStatus): 
 function requestFacts(kind: RequestEventKind, payload: Record<string, unknown>) {
   const agent = kind === 'agent/event@v1' ? payload.event as AgentEvent : null;
   const step = kind === 'capture/step@v1' ? payload as Record<string, unknown> & CaptureStep : null;
+  const usage = kind === 'model/request-attempt-finished@v1'
+    ? payload.usage as { inputTokens?: number; outputTokens?: number; finishReason?: string } | null : null;
   const source = step ? step.source
     : agent?.kind === 'tool-result' ? agent.result.source : agent?.kind === 'response' ? agent.source : null;
   return {
+    assembly_id: kind === 'context/assembly@v1' ? payload.assemblyId as string : null,
+    input_tokens: usage?.inputTokens ?? null, output_tokens: usage?.outputTokens ?? null, finish_reason: usage?.finishReason ?? null,
     step_phase: step?.phase ?? null, step_kind: step?.kind ?? null, step_outcome: step?.outcome ?? null,
     step_claim_head_id: step?.claimHeadEventId ?? null, step_call_id: step?.callId ?? null,
     step_fallback_ordinal: step?.fallbackOrdinal ?? null,
@@ -64,11 +68,15 @@ function requestFacts(kind: RequestEventKind, payload: Record<string, unknown>) 
   };
 }
 
-function matchesCaptureRoute(route: string, phase: unknown, fallbackOrdinal: unknown): boolean {
-  try {
-    const frozen = JSON.parse(route);
-    return frozen?.role === phase && frozen?.fallbackOrdinal === fallbackOrdinal;
-  } catch { return false; }
+function captureOutputId(attemptId: string, callId: string | null): string {
+  return callId === null ? attemptId : captureToolEventId(attemptId, callId);
+}
+
+function captureRouteFacts(route: string) {
+  const frozen = JSON.parse(route);
+  check(['proposer','verifier','historian'].includes(frozen?.role) && Number.isInteger(frozen.fallbackOrdinal)
+    && frozen.fallbackOrdinal >= 0 && frozen.fallbackOrdinal <= 2, 'capture-route-mismatch');
+  return { phase: frozen.role as CaptureStep['phase'], ordinal: frozen.fallbackOrdinal as number };
 }
 
 function checkRequestFacts(row: Record<string, unknown>, payload: Record<string, unknown>) {
@@ -80,12 +88,12 @@ function checkRequestFacts(row: Record<string, unknown>, payload: Record<string,
   if (kind === 'capture/step@v1') {
     check(row.attempt_id === payload.attemptId && row.step_call_id === payload.callId
       && row.step_claim_head_id === payload.claimHeadEventId, 'ledger-evidence-gap');
-    const outputId = row.step_kind === 'tool' ? captureToolEventId(String(row.attempt_id), String(row.step_call_id)) : row.attempt_id;
+    const outputId = captureOutputId(String(row.attempt_id), row.step_call_id as string | null);
     check(row.source_event_id === outputId, 'ledger-evidence-gap');
   }
   if (facts.agent_kind === 'response') {
     const response = payload.event as Extract<AgentEvent, { kind: 'response' }>;
-    check(row.attempt_id === response.attemptId && Array.isArray(response.calls)
+    check(row.attempt_id === response.attemptId && row.source_event_id === response.attemptId && Array.isArray(response.calls)
       && (response.calls.length > 0) === (facts.response_stop === 'tools'), 'ledger-evidence-gap');
   }
   check(Object.entries(facts).every(([key, value]) => row[key] === value), 'ledger-evidence-gap');
@@ -592,6 +600,10 @@ CREATE TABLE request_events (
   step_claim_head_id TEXT REFERENCES memory_events(event_id), step_call_id TEXT,
   step_fallback_ordinal INTEGER CHECK(step_fallback_ordinal BETWEEN 0 AND 2),
   response_stop TEXT CHECK(response_stop IN ('end','tools','length','error')),
+  assembly_id TEXT UNIQUE REFERENCES request_assemblies(assembly_id),
+  finish_reason TEXT CHECK(finish_reason IN ('end','tools','length','error')),
+  input_tokens INTEGER CHECK(input_tokens BETWEEN 0 AND 1000000),
+  output_tokens INTEGER CHECK(output_tokens BETWEEN 0 AND 1000000),
   file_observed INTEGER CHECK(file_observed IN (0,1)),
   tool_outcome TEXT CHECK(tool_outcome IN ('success','failure','cancelled','timeout','unavailable','unknown')),
   source_owner TEXT, source_event_id TEXT, discovery_grant_id TEXT, cache_epoch TEXT,
@@ -600,6 +612,9 @@ CREATE TABLE request_events (
   FOREIGN KEY(run_id,attempt_id) REFERENCES request_attempts(run_id,attempt_id),
   CHECK((attempt_id IS NOT NULL)=(agent_kind IS 'response' OR (kind='capture/step@v1' AND payload IS NOT NULL)
     OR kind IN ('model/request-attempt-started@v1','model/request-attempt-finished@v1','model/request-attempt-reconciled@v1'))),
+  CHECK((assembly_id IS NOT NULL)=(kind='context/assembly@v1' AND payload IS NOT NULL)),
+  CHECK((finish_reason IS NULL AND input_tokens IS NULL AND output_tokens IS NULL)
+    OR (kind='model/request-attempt-finished@v1' AND payload IS NOT NULL)),
   CHECK((step_phase IS NOT NULL)=(kind='capture/step@v1' AND payload IS NOT NULL)),
   CHECK((step_kind IS NULL)=(step_phase IS NULL) AND (step_outcome IS NULL)=(step_phase IS NULL)
     AND (step_fallback_ordinal IS NULL)=(step_phase IS NULL)),
@@ -620,6 +635,10 @@ CREATE TABLE request_events (
   CHECK((guidance_only IS NOT NULL)=(kind='run-authorized' AND payload IS NOT NULL)),
   CHECK((reconciliation IS NOT NULL)=(kind='model/request-attempt-reconciled@v1' AND payload IS NOT NULL))
 ) STRICT;
+CREATE UNIQUE INDEX request_attempt_event_once ON request_events(attempt_id,kind)
+  WHERE kind IN ('model/request-attempt-started@v1','model/request-attempt-finished@v1','model/request-attempt-reconciled@v1');
+CREATE UNIQUE INDEX request_response_once ON request_events(attempt_id) WHERE agent_kind='response' OR step_kind='response';
+CREATE UNIQUE INDEX request_capture_tool_once ON request_events(attempt_id,step_call_id) WHERE step_kind='tool';
 CREATE INDEX request_source_access ON request_events(source_owner,source_event_id) WHERE agent_kind='source-access';
 CREATE TABLE request_assemblies (
   assembly_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES request_runs(run_id), epoch INTEGER NOT NULL,
@@ -630,6 +649,9 @@ CREATE TABLE request_assemblies (
   intent_event_id TEXT, intent_hash TEXT, zones TEXT, selection TEXT, degradation TEXT,
   state TEXT NOT NULL CHECK(state IN ('not-dispatched','unknown-sent','finished')),
   claim_head_event_id TEXT REFERENCES memory_events(event_id), context TEXT,
+  capture_phase TEXT CHECK(capture_phase IN ('proposer','verifier','historian')),
+  fallback_ordinal INTEGER CHECK(fallback_ordinal BETWEEN 0 AND 2),
+  CHECK((capture_phase IS NULL)=(fallback_ordinal IS NULL)),
   UNIQUE(run_id,identity_hash)
 ) STRICT;
 CREATE TABLE request_assembly_memories (
@@ -744,6 +766,7 @@ CREATE TABLE capture_jobs (
   source_owner TEXT NOT NULL REFERENCES sessions(session_id), consumer TEXT NOT NULL DEFAULT 'memory' CHECK(consumer IN ('memory','historian')),
   task_id TEXT, task_input_event_id TEXT,
   source_project_id TEXT, scope_kind TEXT NOT NULL CHECK(scope_kind IN ('personal','workspace','project','session')),
+  scope_id TEXT NOT NULL, scope_resolved INTEGER NOT NULL CHECK(scope_resolved IN (0,1)),
   boundary_run_id TEXT, end_response INTEGER CHECK(end_response>0), original_source_identity TEXT UNIQUE,
   lane TEXT CHECK(lane IS NULL OR lane IN ('normal-capture','historian','reverification','owner-untyped','owner-fast-lane','synthetic-fresh-rebuild')),
   target_record_id TEXT REFERENCES memory_records(record_id),
@@ -755,6 +778,7 @@ CREATE TABLE capture_jobs (
   CHECK(expected_head_id IS NULL OR target_record_id IS NOT NULL),
   UNIQUE(source_owner,source_event_id,consumer), CHECK((status='pending')=(record_id IS NULL)),
   CHECK(task_input_event_id IS NULL OR task_id IS NOT NULL),
+  FOREIGN KEY(scope_kind,scope_id,scope_resolved) REFERENCES memory_scopes(kind,scope_id,resolved),
   FOREIGN KEY(source_owner,task_id) REFERENCES intent_tasks(session_id,task_id),
   FOREIGN KEY(source_owner,task_input_event_id) REFERENCES source_appends(source_owner,source_event_id),
   FOREIGN KEY(target_record_id,expected_head_id) REFERENCES memory_events(record_id,event_id)
@@ -2214,11 +2238,12 @@ export class ProbeStore {
     this.#db.prepare(`INSERT INTO request_events (event_id,run_id,seq,kind,attempt_id,activity_id,created_at,payload,hash,
       agent_kind,agent_terminal,agent_route,file_observed,tool_outcome,source_owner,source_event_id,discovery_grant_id,
       cache_epoch,guidance_only,reconciliation,response_stop,step_phase,step_kind,step_outcome,step_claim_head_id,step_call_id,
-      step_fallback_ordinal) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      step_fallback_ordinal,assembly_id,input_tokens,output_tokens,finish_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
       .run(eventId, runId, seq, kind, attemptId, activityId, createdAt, payload, hash, facts.agent_kind,
         facts.agent_terminal, facts.agent_route, facts.file_observed, facts.tool_outcome, facts.source_owner,
         facts.source_event_id, facts.discovery_grant_id, facts.cache_epoch, facts.guidance_only, facts.reconciliation, facts.response_stop ?? null,
-        facts.step_phase, facts.step_kind, facts.step_outcome, facts.step_claim_head_id, facts.step_call_id, facts.step_fallback_ordinal);
+        facts.step_phase, facts.step_kind, facts.step_outcome, facts.step_claim_head_id, facts.step_call_id, facts.step_fallback_ordinal,
+        facts.assembly_id, facts.input_tokens, facts.output_tokens, facts.finish_reason);
     if (facts.agent_kind === 'source-access') {
       const event = parsed.event as Extract<AgentEvent, { kind: 'source-access' }>;
       for (const [ordinal, grant] of (event.sourceGrantIds ?? []).entries())
@@ -2575,12 +2600,13 @@ export class ProbeStore {
         return this.#requestAssembly(existing);
       }
       const assemblyId = randomUUID();
-      this.#db.prepare('INSERT INTO request_assemblies VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+      const capture = run.ownerKind === 'job' ? captureRouteFacts(input.route) : null;
+      this.#db.prepare('INSERT INTO request_assemblies VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
         .run(assemblyId, input.runId, input.epoch, input.route, input.model, input.policyHash, input.estimator,
           identityHash, input.payloadHash, input.byteLength, input.estimatedTokens, JSON.stringify(input.budget),
           JSON.stringify(input.sources), JSON.stringify(usedMemories), input.intent?.eventId ?? null, input.intent?.hash ?? null,
           JSON.stringify(input.zones), JSON.stringify(input.selection), input.degradation, 'not-dispatched', input.claimHeadEventId ?? null,
-          input.context ? JSON.stringify(input.context) : null);
+          input.context ? JSON.stringify(input.context) : null, capture?.phase ?? null, capture?.ordinal ?? null);
       for (const [ordinal, use] of usedMemories.entries()) {
         this.#db.prepare('INSERT INTO request_assembly_memories VALUES (?,?,?,?,?,?)')
           .run(assemblyId, ordinal, use.recordId, use.revisionId, use.headEventId, use.reason);
@@ -3085,7 +3111,7 @@ export class ProbeStore {
           const assembly = assemblies.find(item => item.assembly_id === attempt.assembly_id);
           check(run.ownerKind === 'job' && payload.jobId === run.ownerId && payload.inputHash === attempt.payload_hash
             && assembly && assembly.route === payload.route && assembly.claim_head_event_id === row.step_claim_head_id
-            && matchesCaptureRoute(String(assembly.route), row.step_phase, row.step_fallback_ordinal), 'ledger-evidence-gap');
+            && assembly.capture_phase === row.step_phase && assembly.fallback_ordinal === row.step_fallback_ordinal, 'ledger-evidence-gap');
           steps.set(String(row.event_id), {
             phase: row.step_phase as CaptureStep['phase'], kind: row.step_kind as CaptureStep['kind'],
             outcome: row.step_outcome as CaptureStep['outcome'], claimHeadEventId: row.step_claim_head_id as string | null,
@@ -3094,7 +3120,7 @@ export class ProbeStore {
           });
         }
       } else if (row.kind === 'context/assembly@v1') {
-        check(row.attempt_id === null && assemblies.some(assembly => assembly.assembly_id === payload.assemblyId), 'ledger-evidence-gap');
+        check(row.attempt_id === null && assemblies.some(assembly => assembly.assembly_id === row.assembly_id), 'ledger-evidence-gap');
       } else if (row.kind === 'model/request-attempt-started@v1' || row.kind === 'model/request-attempt-finished@v1' || row.kind === 'model/request-attempt-reconciled@v1') {
         check(row.attempt_id === payload.attemptId && attempts.some(attempt => attempt.attempt_id === row.attempt_id), 'ledger-evidence-gap');
       } else check(row.attempt_id === null, 'ledger-evidence-gap');
@@ -3106,7 +3132,7 @@ export class ProbeStore {
     const startedEvents = new Set(startedList.map(row => String(row.attempt_id)));
     const finishedEvents = new Set(finishedList.map(row => String(row.attempt_id)));
     const reconciledEvents = new Set(reconciledList.map(row => String(row.attempt_id)));
-    const assemblyEvents = new Set(assemblyList.map(row => (JSON.parse(String(row.payload)) as { assemblyId: string }).assemblyId));
+    const assemblyEvents = new Set(assemblyList.map(row => String(row.assembly_id)));
     check(startedList.length === startedEvents.size && finishedList.length === finishedEvents.size
       && reconciledList.length === reconciledEvents.size && assemblyList.length === assemblyEvents.size
       && assemblyEvents.size === assemblies.length
@@ -3117,8 +3143,9 @@ export class ProbeStore {
     for (const assembly of assemblies) {
       const decodedAssembly = this.#requestAssembly(assembly);
       check(assemblyIdentityHash(decodedAssembly) === assembly.identity_hash, 'ledger-evidence-gap');
-      const receipt = events.find(event => event.kind === 'context/assembly@v1'
-        && (JSON.parse(String(event.payload)) as { assemblyId: string }).assemblyId === assembly.assembly_id);
+      const capture = run.ownerKind === 'job' ? captureRouteFacts(decodedAssembly.route) : null;
+      check(assembly.capture_phase === (capture?.phase ?? null) && assembly.fallback_ordinal === (capture?.ordinal ?? null), 'ledger-evidence-gap');
+      const receipt = assemblyList.find(event => event.assembly_id === assembly.assembly_id);
       check(receipt, 'ledger-evidence-gap');
       const assemblyPayload = JSON.parse(String(receipt.payload));
       for (const key of ['runId', 'epoch', 'route', 'model', 'policyHash', 'estimator', 'payloadHash', 'byteLength',
@@ -3147,7 +3174,8 @@ export class ProbeStore {
         const finished = events.find(event => event.kind === 'model/request-attempt-finished@v1' && event.attempt_id === attempt.attempt_id);
         if (finished) {
           const payload = JSON.parse(String(finished.payload));
-          check(payload.outcome === attempt.outcome && payload.finishedAt === attempt.finished_at
+          check(payload.assemblyId === attempt.assembly_id && payload.ordinal === attempt.ordinal
+            && payload.outcome === attempt.outcome && payload.finishedAt === attempt.finished_at
             && finished.activity_id === ownership.activity_id, 'ledger-evidence-gap');
         }
         check((attempt.outcome === 'unknown-sent') === !finishedEvents.has(String(attempt.attempt_id)), 'ledger-evidence-gap');
@@ -3162,6 +3190,9 @@ export class ProbeStore {
         kind: String(row.kind) as RequestEventKind, attemptId: row.attempt_id ? String(row.attempt_id) : null,
         activityId: String(row.activity_id), createdAt: String(row.created_at),
         payload: String(row.payload), hash: String(row.hash),
+        ...(row.input_tokens != null ? { inputTokens: Number(row.input_tokens) } : {}),
+        ...(row.output_tokens != null ? { outputTokens: Number(row.output_tokens) } : {}),
+        ...(row.finish_reason != null ? { finishReason: String(row.finish_reason) } : {}),
         ...(row.kind === 'capture/step@v1' ? { step: steps.get(String(row.event_id))! } : {}) })),
       assemblies: assemblies.map(row => ({ ...this.#requestAssembly(row), state: String(row.state) as RequestStatus['assemblies'][number]['state'] })),
       attempts: attempts.map(row => this.#requestAttempt(row, run)),
@@ -3233,7 +3264,8 @@ export class ProbeStore {
       const events = agentEvents.map(item => JSON.parse(item.payload).event as AgentEvent);
       if (event.kind === 'response') {
         const raw = this.#archiveRef(event.source);
-        check(raw.role === 'assistant', 'invalid-model-response');
+        check(raw.role === 'assistant' && event.source.eventId === event.attemptId
+          && event.source.binding.sessionId === ledger.run.ownerId, 'invalid-model-response');
         const reply = JSON.parse(raw.text);
         check(typeof reply.text === 'string' && ['end','tools','length','error'].includes(reply.stop) && Array.isArray(reply.calls)
           && reply.calls.length === event.calls.length && (event.calls.length > 0) === (reply.stop === 'tools'), 'invalid-model-response');
@@ -3327,8 +3359,10 @@ export class ProbeStore {
     const final = state.responses.at(-1);
     if (state.terminal === 'completed' && final) {
       const finished = ledger.events.find(event => event.kind === 'model/request-attempt-finished@v1' && event.attemptId === final.attemptId);
-      const reason = finished && JSON.parse(finished.payload).usage?.finishReason;
-      check(finished && (reason === undefined || reason === 'end'), 'ledger-evidence-gap');
+      const attempt = ledger.attempts.find(item => item.attemptId === final.attemptId);
+      check(finished && attempt && final.source.binding.sessionId === ledger.run.ownerId
+        && (finished.finishReason === 'end' || finished.finishReason === undefined
+          && (attempt.adapterVersion === 'local-counting@1' || legacyCountingAttempt(attempt, ledger))), 'ledger-evidence-gap');
       if (!requireArchive && ledger.recovery && (!this.#readSource || !recoveryAllowsRead(this.#db, final.source))) return;
       const source = this.#archiveRef(final.source);
       const reply = JSON.parse(source.text);
@@ -3912,12 +3946,12 @@ export class ProbeStore {
     const bytes = JSON.stringify(job);
     this.#db.prepare(`INSERT INTO capture_jobs (job_id,source_event_id,record_id,status,payload,payload_hash,created_at,
       source_owner,consumer,task_id,task_input_event_id,source_project_id,scope_kind,boundary_run_id,end_response,
-      original_source_identity,lane,target_record_id,expected_head_id)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      original_source_identity,lane,target_record_id,expected_head_id,scope_id,scope_resolved)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
       .run(jobId, source.eventId, recordId, status, bytes, sha256(bytes), new Date().toISOString(), source.binding.sessionId,
         consumer, task, taskInput?.eventId ?? null, source.binding.projectId, job.scope?.kind ?? null, job.runId ?? null,
         job.endResponse ?? null, job.rebuild?.originalSourceIdentity ?? null, job.lane ?? null,
-        job.recordId ?? recordId ?? null, job.expectedHead ?? null);
+        job.recordId ?? recordId ?? null, job.expectedHead ?? null, job.scope.id, Number(job.scope.resolved));
     const insert = this.#db.prepare('INSERT INTO capture_job_sources VALUES (?,?,?,?,?,?)');
     for (const [ordinal, ref] of (job.range as SourceAck[]).entries()) {
       const json = JSON.stringify(ref);
@@ -4120,7 +4154,8 @@ export class ProbeStore {
     check(row && sha256(String(row.payload)) === row.payload_hash, 'capture-evidence-gap');
     const payload = JSON.parse(String(row.payload));
     payload.range = this.#captureJobSources(jobId, payload.range);
-    check(payload.source?.binding?.projectId === row.source_project_id && (payload.scope?.kind ?? null) === row.scope_kind
+    check(payload.source?.binding?.projectId === row.source_project_id && payload.scope?.kind === row.scope_kind
+      && payload.scope.id === row.scope_id && payload.scope.resolved === Boolean(row.scope_resolved)
       && (payload.runId ?? null) === row.boundary_run_id && (payload.endResponse ?? null) === row.end_response
       && (payload.rebuild?.originalSourceIdentity ?? null) === row.original_source_identity
       && (payload.lane ?? null) === row.lane && (payload.recordId ?? null) === row.target_record_id
@@ -4151,7 +4186,9 @@ export class ProbeStore {
         else throw error;
       }
     }
-    const scope: MemoryScope = this.#scopeResolution(jobId)?.scope ?? payload.scope;
+    const scope: MemoryScope = this.#scopeResolution(jobId)?.scope ?? {
+      kind: row.scope_kind as MemoryScopeKind, id: String(row.scope_id), resolved: Boolean(row.scope_resolved),
+    };
     this.#validateScope(scope, localProjects(binding), binding);
     if ((work?.stage ?? row.status) !== 'complete'
       && this.#requestRecoveryStatus('job', jobId).recovery) unavailable = 'recovered_with_gap';
@@ -4416,21 +4453,27 @@ export class ProbeStore {
       const attempt = ledger.attempts.find(item => item.attemptId === input.attemptId);
       check(attempt?.outcome === 'received', 'response-not-received');
       const assembly = ledger.assemblies.find(item => item.assemblyId === attempt.assemblyId)!;
+      const route = this.#db.prepare('SELECT capture_phase,fallback_ordinal FROM request_assemblies WHERE assembly_id=?').get(assembly.assemblyId);
       check(input.route === assembly.route && input.inputHash === attempt.payloadHash
-        && matchesCaptureRoute(assembly.route, input.phase, input.fallbackOrdinal), 'capture-route-mismatch');
+        && route?.capture_phase === input.phase && route.fallback_ordinal === input.fallbackOrdinal, 'capture-route-mismatch');
       check(this.#archiveRef(input.source).role === (input.kind === 'response' ? 'assistant' : 'tool'), 'capture-output-role-mismatch');
       check((input.failureClass == null || ['temporary-unavailable','timeout','rate-limit','protocol','permanent','structured-output'].includes(input.failureClass))
         && (input.responseHash == null || /^[a-f0-9]{64}$/.test(input.responseHash)), 'invalid-capture-transport');
       const callId = input.callId ?? null;
       check(callId === null || typeof callId === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(callId), 'invalid-tool-call');
-      this.#requestEvent(ledger.run.runId, 'capture/step@v1', input.attemptId, JSON.stringify({ schema: 'capture/step@v1', runId: ledger.run.runId,
+      check((input.kind === 'tool') === (callId !== null) && captureOutputId(input.attemptId, callId) === input.source.eventId,
+        'capture-output-identity');
+      const payload = JSON.stringify({ schema: 'capture/step@v1', runId: ledger.run.runId,
         jobId: job.jobId, phase: input.phase, kind: input.kind, source: input.source, attemptId: input.attemptId,
         route: input.route, fallbackOrdinal: input.fallbackOrdinal, configHash: input.configHash, inputHash: input.inputHash,
         outputHash: input.source.contentHash, outcome: input.outcome, callId, failureClass: input.failureClass ?? null,
         transportResponseHash: input.responseHash ?? null, ttftMs: null, cache: null,
         claimHeadEventId: assembly.claimHeadEventId ?? null,
         promptVersion: input.phase === 'historian' ? 'historian-prompts@1' : 'capture-prompts@2',
-        schemaVersion: input.phase === 'historian' ? 'historian-output@1' : 'capture-output@2', adapterVersion: attempt.adapterVersion, modelVersion: 'unknown' }), lease.activity.id);
+        schemaVersion: input.phase === 'historian' ? 'historian-output@1' : 'capture-output@2', adapterVersion: attempt.adapterVersion, modelVersion: 'unknown' });
+      const prior = ledger.events.find(event => event.attemptId === input.attemptId && event.step?.callId === callId);
+      if (prior) check(prior.payload === payload, 'capture-step-conflict');
+      else this.#requestEvent(ledger.run.runId, 'capture/step@v1', input.attemptId, payload, lease.activity.id);
     });
   }
 

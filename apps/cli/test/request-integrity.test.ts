@@ -32,6 +32,18 @@ test('a changed authorization mode cannot be used as a valid request receipt', t
   assert.equal(probe.transport.count, 0);
 });
 
+for (const column of ['input_tokens', 'output_tokens', 'finish_reason']) test(`a changed typed ${column} cannot settle an attempt`, t => {
+  const sandbox = createSandbox(), probe = openProbe(sandbox);
+  const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'));
+  t.after(() => { db.close(); probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); });
+  const { attemptId } = probe.session.dispatch(probe.session.prepare(randomUUID(), 'count'));
+  db.function('euler_store_writer', () => 1);
+  db.exec('DROP TRIGGER immutable_request_events_update');
+  assert.equal(db.prepare(`UPDATE request_events SET ${column}=? WHERE kind='model/request-attempt-finished@v1' AND attempt_id=?`)
+    .run(column === 'finish_reason' ? 'end' : 42, attemptId).changes, 1);
+  assert.throws(() => probe.store.requestStatus(probe.activity, probe.session.runId), /ledger-evidence-gap/);
+});
+
 for (const resign of [false, true]) test(`canonical assembly damage blocks status and admission (resign=${resign})`, () => {
   const sandbox = createSandbox();
   const probe = openProbe(sandbox);

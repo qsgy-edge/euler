@@ -208,7 +208,7 @@ test('episode verification enforces typed run terminal and successful tool outco
       event({ kind: 'admitted', eventIds: [prepared.input.eventId] });
       event({ kind: 'bound', assemblyId: prepared.assemblyId, eventIds: [prepared.input.eventId] });
       const receipt = session.dispatch(prepared), callId = randomUUID(), argumentsHash = sha256(JSON.stringify({ query: 'logs' }));
-      const response = probe.archive.append(randomUUID(), JSON.stringify({ text: '', calls: [{ callId, name: 'source.search', argumentsHash }], stop: 'tools' }), 'assistant');
+      const response = probe.archive.append(receipt.attemptId, JSON.stringify({ text: '', calls: [{ callId, name: 'source.search', argumentsHash }], stop: 'tools' }), 'assistant');
       event({ kind: 'response', attemptId: receipt.attemptId, source: response, calls: [{ callId, name: 'source.search', argumentsHash }] });
       event({ kind: 'tool-started', callId });
       toolSource = probe.archive.append(randomUUID(), JSON.stringify({ callId, outcome: 'success', modelResult: 'build-ok' }), 'tool');
@@ -248,7 +248,7 @@ function contradictReply(db: DatabaseSync, runId: string, fault: 'truncated repl
   if (fault === 'truncated reply')
     corruptLastEvent(db, runId, "agent_kind='response'", "response_stop='end',payload=json_set(payload,'$.event.stop','end')");
   else
-    corruptLastEvent(db, runId, "kind='model/request-attempt-finished@v1'", "payload=json_set(payload,'$.usage',json_object('count',1,'finishReason','length'))");
+    corruptLastEvent(db, runId, "kind='model/request-attempt-finished@v1'", "finish_reason='length',payload=json_set(payload,'$.usage',json_object('count',1,'finishReason','length'))");
 }
 
 for (const fault of ['truncated reply', 'contradictory finish reason'] as const)
@@ -279,14 +279,18 @@ test('response without text and duplicate contradictory attempt finished receipt
   const sandbox = createSandbox(), probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
   try {
     const session = new ProbeSession(probe.store, probe.activity,
-      { version: API_VERSION, binding: bindingOf(sandbox), source: probe.archive, transport: probe.transport }, DEFAULT_BUDGET);
+      { version: API_VERSION, binding: bindingOf(sandbox), source: probe.archive, transport: probe.transport },
+      { ...DEFAULT_BUDGET, maxModelAttempts: 2, maxTotalTokens: 65536 });
     let attemptId!: string;
     try {
       const event = (value: Parameters<typeof probe.store.appendAgentEvent>[2]) => probe.store.appendAgentEvent(probe.activity, session.runId, value);
       event({ kind: 'opened', route: { provider: 'synthetic', model: 'none', route: 'local-counting', authNamespace: 'synthetic' } });
       attemptId = session.dispatch(session.prepare(randomUUID(), '总结本轮结果')).attemptId;
-      const missingText = probe.archive.append(randomUUID(), JSON.stringify({ stop: 'end', calls: [] }), 'assistant');
+      const missingText = probe.archive.append(attemptId, JSON.stringify({ stop: 'end', calls: [] }), 'assistant');
       assert.throws(() => event({ kind: 'response', attemptId, source: missingText, calls: [] }), /invalid-model-response/);
+      attemptId = session.dispatch(session.prepare(randomUUID(), '再总结本轮结果')).attemptId;
+      const unrelated = probe.archive.append(randomUUID(), JSON.stringify({ text: '旧答复', stop: 'end', calls: [] }), 'assistant');
+      assert.throws(() => event({ kind: 'response', attemptId, source: unrelated, calls: [] }), /invalid-model-response/);
       const source = probe.archive.append(attemptId, JSON.stringify({ text: '结果', calls: [], stop: 'end' }), 'assistant');
       event({ kind: 'response', attemptId, source, calls: [] });
       event({ kind: 'terminal', terminal: 'completed' });
@@ -294,12 +298,15 @@ test('response without text and duplicate contradictory attempt finished receipt
     const db = new DatabaseSync(resourcesOf(sandbox).store.path);
     try {
       db.function('euler_store_writer', () => 1);
-      const finished = db.prepare("SELECT * FROM request_events WHERE run_id=? AND kind='model/request-attempt-finished@v1'").get(session.runId)!;
+      const finished = db.prepare("SELECT * FROM request_events WHERE attempt_id=? AND kind='model/request-attempt-finished@v1'").get(attemptId)!;
       const maxSeq = Number(db.prepare('SELECT MAX(seq) AS s FROM request_events WHERE run_id=?').get(session.runId)!.s);
       const dupPayload = JSON.stringify({ ...JSON.parse(String(finished.payload)), usage: { count: 1, finishReason: 'length' } });
-      db.prepare(`INSERT INTO request_events (event_id,run_id,seq,kind,attempt_id,activity_id,created_at,payload,hash)
-        VALUES (?,?,?,?,?,?,?,?,?)`).run(randomUUID(), session.runId, maxSeq + 1, 'model/request-attempt-finished@v1',
+      const duplicate = () => db.prepare(`INSERT INTO request_events (event_id,run_id,seq,kind,attempt_id,activity_id,created_at,payload,hash,finish_reason)
+        VALUES (?,?,?,?,?,?,?,?,?,'length')`).run(randomUUID(), session.runId, maxSeq + 1, 'model/request-attempt-finished@v1',
         attemptId, finished.activity_id!, finished.created_at!, dupPayload, sha256(dupPayload));
+      assert.throws(duplicate, /UNIQUE/);
+      db.exec('DROP INDEX request_attempt_event_once');
+      duplicate();
     } finally { db.close(); }
     assert.throws(() => probe.store.agentStatus(probe.activity, session.runId), /ledger-evidence-gap/);
     assert.throws(() => probe.store.auditStore(probe.activity), /ledger-evidence-gap/);
@@ -325,7 +332,7 @@ for (const fault of ['unknown tool outcome', 'missing final reply', 'truncated r
         event({ kind: 'bound', assemblyId: prepared.assemblyId, eventIds: [prepared.input.eventId] });
         const receipt = session.dispatch(prepared), okCall = randomUUID(), unknownCall = randomUUID(), argumentsHash = sha256(JSON.stringify({ query: 'logs' }));
         attemptId = receipt.attemptId;
-        const response = probe.archive.append(randomUUID(), JSON.stringify({
+        const response = probe.archive.append(attemptId, JSON.stringify({
           text: '', calls: [{ callId: okCall, name: 'source.search', argumentsHash }, { callId: unknownCall, name: 'source.search', argumentsHash }], stop: 'tools',
         }), 'assistant');
         event({ kind: 'response', attemptId: receipt.attemptId, source: response,
@@ -339,7 +346,7 @@ for (const fault of ['unknown tool outcome', 'missing final reply', 'truncated r
         if (fault === 'missing final reply') event({ kind: 'terminal', terminal: 'failed' });
         else if (fault === 'truncated reply') {
           const final = session.dispatch(session.prepare(randomUUID(), '总结本轮工具结果'));
-          const source = probe.archive.append(randomUUID(), JSON.stringify({ text: '未完', calls: [], stop: 'length' }), 'assistant');
+          const source = probe.archive.append(final.attemptId, JSON.stringify({ text: '未完', calls: [], stop: 'length' }), 'assistant');
           event({ kind: 'response', attemptId: final.attemptId, source, calls: [] });
           event({ kind: 'terminal', terminal: 'needs-input' });
         } else completeToolRun(probe, session);

@@ -80,6 +80,7 @@ export interface CaptureStep {
 }
 export interface RequestEvent {
   step?: CaptureStep;
+  inputTokens?: number; outputTokens?: number; finishReason?: string;
   eventId: string; runId: string; seq: number; kind: RequestEventKind;
   attemptId: string | null; activityId: string; createdAt: string;
   payload: string; hash: string;
@@ -96,7 +97,7 @@ export interface RequestStatus {
 
 export function chargedRequestTokens(status: Pick<RequestStatus, 'run' | 'events' | 'attempts'>): number {
   const usage = new Map(status.events.filter(event => event.kind === 'model/request-attempt-finished@v1')
-    .map(event => [event.attemptId, JSON.parse(event.payload).usage as { inputTokens?: number; outputTokens?: number } | null]));
+    .map(event => [event.attemptId, event]));
   return status.attempts.reduce((total, attempt) => {
     const actual = usage.get(attempt.attemptId);
     return total + Math.max(attempt.byteLength, actual?.inputTokens ?? 0)

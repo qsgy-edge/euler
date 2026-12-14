@@ -94,7 +94,9 @@ function inspectQuiescentPreparation(layout: ShadowLayout,fresh: Snapshot,origin
       check(row && row.stage === 'complete' && sha256(String(row.payload)) === row.payload_hash,'shadow-job-not-complete');
       const data = JSON.parse(String(row.payload)); const envelope = data.rebuild;
       check(JSON.stringify(data.source) === expectedRefs.get(entry.eventId)
-        && data.scope.id === entry.projectId && data.scope.resolved && row.source_owner === fixture.sessionId, 'shadow-original-ack-mismatch');
+        && data.scope.kind === 'project' && data.scope.id === entry.projectId && data.scope.resolved === true
+        && row.scope_kind === 'project' && row.scope_id === entry.projectId && row.scope_resolved === 1
+        && row.source_owner === fixture.sessionId, 'shadow-original-ack-mismatch');
       check(row.lane === data.lane && row.original_source_identity === entry.originalSourceIdentity
         && row.source_project_id === entry.projectId && envelope.originalSourceIdentity === entry.originalSourceIdentity && envelope.rawHash === entry.rawHash && envelope.locator === entry.locator
         && envelope.origin === entry.origin && envelope.contentHash === entry.contentHash && envelope.eventId === entry.eventId

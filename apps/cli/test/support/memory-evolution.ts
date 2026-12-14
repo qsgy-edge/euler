@@ -24,7 +24,7 @@ export function observedTask(probe: Probe, sandbox: Sandbox, selected: MemoryRec
     event({ kind: 'admitted', eventIds: [prepared.input.eventId] });
     event({ kind: 'bound', assemblyId: prepared.assemblyId, eventIds: [prepared.input.eventId] });
     const receipt = session.dispatch(prepared);
-    const response = probe.archive.append(randomUUID(), JSON.stringify({ text: answer, calls: [], stop: terminal === 'completed' ? 'end' : 'error' }), 'assistant');
+    const response = probe.archive.append(receipt.attemptId, JSON.stringify({ text: answer, calls: [], stop: terminal === 'completed' ? 'end' : 'error' }), 'assistant');
     event({ kind: 'response', attemptId: receipt.attemptId, source: response, calls: [] });
     event({ kind: 'terminal', terminal });
     const payload = probe.archive.append(randomUUID(), prepared.payload, 'tool');
@@ -74,7 +74,7 @@ export function verifiedCandidate(probe: Probe, content: string,
 
 export function completeToolRun(probe: Probe, session: ProbeSession) {
   const final = session.dispatch(session.prepare(randomUUID(), '总结本轮工具结果'));
-  const source = probe.archive.append(randomUUID(), JSON.stringify({ text: '已记录观测结果', calls: [], stop: 'end' }), 'assistant');
+  const source = probe.archive.append(final.attemptId, JSON.stringify({ text: '已记录观测结果', calls: [], stop: 'end' }), 'assistant');
   probe.store.appendAgentEvent(probe.activity, session.runId, { kind: 'response', attemptId: final.attemptId, source, calls: [] });
   probe.store.appendAgentEvent(probe.activity, session.runId, { kind: 'terminal', terminal: 'completed' });
 }
@@ -93,7 +93,7 @@ export function observedFact(probe: Probe, sandbox: Sandbox, content: string, bo
     event({ kind: 'bound', assemblyId: prepared.assemblyId, eventIds: [prepared.input.eventId] });
     const receipt = session.dispatch(prepared), callId = randomUUID(), argumentsHash = sha256(JSON.stringify({ path }));
     const calls = [{ callId, name: 'file.read', argumentsHash }];
-    const response = probe.archive.append(randomUUID(), JSON.stringify({ text: '', calls, stop: 'tools' }), 'assistant');
+    const response = probe.archive.append(receipt.attemptId, JSON.stringify({ text: '', calls, stop: 'tools' }), 'assistant');
     event({ kind: 'response', attemptId: receipt.attemptId, source: response, calls });
     event({ kind: 'tool-started', callId });
     const text = readFileSync(path, 'utf8'), source = probe.archive.append(randomUUID(), text, 'tool');

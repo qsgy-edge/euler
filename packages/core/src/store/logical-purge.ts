@@ -1802,13 +1802,14 @@ export function applyLogicalPurge(db: DatabaseSync, plan: PurgePlan): void {
     // Keep the model ledger link for subsequent attempt rotation, not the response or capture output links.
     db.prepare(`UPDATE request_events SET payload=NULL,hash=NULL,attempt_id=CASE WHEN kind IN (?,?) THEN NULL ELSE attempt_id END,
       agent_kind=NULL,agent_terminal=NULL,response_stop=NULL,
+      assembly_id=NULL,input_tokens=NULL,output_tokens=NULL,finish_reason=NULL,
       step_phase=NULL,step_kind=NULL,step_outcome=NULL,step_claim_head_id=NULL,step_call_id=NULL,step_fallback_ordinal=NULL,
       agent_route=NULL,file_observed=NULL,tool_outcome=NULL,source_owner=NULL,
       source_event_id=NULL,discovery_grant_id=NULL,cache_epoch=NULL,guidance_only=NULL,reconciliation=NULL WHERE run_id=?`)
       .run(...clearAttemptOnRedaction, run.run_id!);
     db.prepare(`UPDATE request_assemblies SET route=NULL,model=NULL,policy_hash=NULL,estimator=NULL,identity_hash=NULL,
       payload_hash=NULL,budget=NULL,sources=NULL,used_memories=NULL,intent_event_id=NULL,intent_hash=NULL,zones=NULL,
-      selection=NULL,degradation=NULL,claim_head_event_id=NULL,context=NULL WHERE run_id=?`).run(run.run_id!);
+      selection=NULL,degradation=NULL,claim_head_event_id=NULL,context=NULL,capture_phase=NULL,fallback_ordinal=NULL WHERE run_id=?`).run(run.run_id!);
     db.prepare('UPDATE request_attempts SET payload_hash=NULL,encoding=NULL,hash_algorithm=NULL,adapter_version=NULL WHERE run_id=?').run(run.run_id!);
     db.prepare(`UPDATE request_runs SET state='sealed',redacted=1,budget='{}',budget_hash=NULL,
       context_limit=NULL,output_reserve=NULL,safety_margin=NULL,max_model_attempts=NULL,max_tool_calls=NULL,

@@ -12,7 +12,7 @@ import { rebuildShadow } from '../src/shadow-rebuild.ts';
 import { sha256 } from '@euler/core';
 import { consumePreparation, sealPreparation, tableInventory, verifyPreparation } from '../../../scripts/shadow-receipt.ts';
 
-for (const field of ['ordinal', 'digest', 'expanded_hash', 'job source', 'range project', 'source byte length', 'archive binding', 'missing trailing newline', 'duplicate archive event', 'non-canonical archive line', 'archive size limit', 'lane', 'original_source_identity', 'source_project_id'] as const)
+for (const field of ['ordinal', 'digest', 'expanded_hash', 'job source', 'range project', 'source byte length', 'archive binding', 'missing trailing newline', 'duplicate archive event', 'non-canonical archive line', 'archive size limit', 'lane', 'original_source_identity', 'source_project_id', 'scope_id'] as const)
   test(`shadow sealing independently rejects a mismatched ${field}`, async () => {
     const layout = createShadowLayout();
     try {
@@ -66,6 +66,9 @@ for (const field of ['ordinal', 'digest', 'expanded_hash', 'job source', 'range 
           db.prepare('UPDATE capture_jobs SET payload=?,payload_hash=? WHERE job_id=?').run(payload, sha256(payload), job.job_id!);
         } else if (field === 'original_source_identity' || field === 'source_project_id') {
           db.exec(`DROP TRIGGER immutable_capture_jobs_update; UPDATE capture_jobs SET ${field}=NULL`);
+        } else if (field === 'scope_id') {
+          db.exec(`DROP TRIGGER immutable_capture_jobs_update;
+            UPDATE capture_jobs SET scope_kind='session',scope_id=source_owner,scope_resolved=0`);
         } else if (field === 'lane') {
           db.exec('DROP TRIGGER immutable_capture_jobs_update');
           for (const job of db.prepare('SELECT job_id,payload FROM capture_jobs').all()) {
@@ -77,7 +80,7 @@ for (const field of ['ordinal', 'digest', 'expanded_hash', 'job source', 'range 
           assert.ok(db.prepare(`UPDATE capture_work_sources SET ${field}=${value} WHERE expanded=1`).run().changes);
         }
       } finally { db.close(); }
-      assert.throws(() => sealPreparation(layout, source), ['source byte length', 'archive binding', 'missing trailing newline', 'duplicate archive event', 'non-canonical archive line', 'archive size limit'].includes(field)
+      assert.throws(() => sealPreparation(layout, source), ['scope_id', 'source byte length', 'archive binding', 'missing trailing newline', 'duplicate archive event', 'non-canonical archive line', 'archive size limit'].includes(field)
         ? /shadow-original-ack-mismatch/
         : /shadow-(verifier-scope|range-mismatch|import-binding)/);
     } finally { rmSync(layout.root, { recursive: true, force: true }); }

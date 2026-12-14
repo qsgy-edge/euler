@@ -62,6 +62,21 @@ for (const gate of ['admission', 'send'] as const) for (const fault of ['budget'
       payloadHash: request.payloadHash, byteLength: Buffer.byteLength(request.payload), adapterVersion: 'capture-adapter@1' }), /capture-evidence-gap/);
   });
 
+test('capture rejects an unrelated response and cannot count a replay twice', t => {
+  const { probe, lease, run, request } = prepareCapture(t);
+  const attempt = run.startModel(request, request.payload);
+  assert(run.maySend(attempt.attemptId, request.payload));
+  run.finishModel(attempt.attemptId, { text: 'invalid JSON', calls: [], stop: 'end' });
+  const steps = () => probe.store.requestStatus(lease.activity, run.runId).events.filter(e => e.step);
+  const step = JSON.parse(steps()[0]!.payload);
+  const source = probe.archive.append(randomUUID(), 'unrelated', 'assistant');
+  assert.throws(() => probe.store.recordCaptureStep(lease, { ...step, source }), /capture-output-identity/);
+  probe.store.recordCaptureStep(lease, step);
+  assert.equal(steps().length, 1);
+  assert.throws(() => probe.store.recordCaptureStep(lease, { ...step, outcome: 'response' }), /capture-step-conflict/);
+  assert.equal(steps().length, 1);
+});
+
 for (const fault of ['write ordinal', 'phase', 'fallback ordinal'] as const)
   test(`capture step must match the frozen route: ${fault}`, t => {
     const { sandbox, probe, lease, run, request } = prepareCapture(t);
