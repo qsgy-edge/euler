@@ -66,7 +66,7 @@ test('a different FTS tokenizer cannot turn a pending two-character hit into an 
   assert.deepEqual(read().results.map(hit => hit.unitId), [record.recordId]);
 });
 
-test('read-through does not overwrite a damaged hash while a revision is pending', t => {
+test('read-through does not overwrite a damaged projection while a revision is pending', t => {
   const sandbox = createSandbox(), probe = openProbe(sandbox);
   const db = new DatabaseSync(`${sandbox.root}/probe.sqlite`);
   t.after(() => { db.close(); probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); });
@@ -83,6 +83,10 @@ test('read-through does not overwrite a damaged hash while a revision is pending
   assert.deepEqual(page.results, []);
   assert.equal(db.prepare('SELECT content_hash FROM search_documents').get()!.content_hash, '0'.repeat(64));
   update.run(first.contentHash, first.recordId);
+  db.exec('UPDATE search_documents SET source_seq=source_seq+1');
+  assert.equal(store.retrieveMemories(activity, { query: 'Atlas' }).status, 'dirty');
+  assert.equal(db.prepare('SELECT source_seq FROM search_documents').get()!.source_seq, first.revision + 1);
+  db.exec('UPDATE search_documents SET source_seq=source_seq-1');
   const repaired = store.retrieveMemories(activity, { query: 'Atlas' });
   const hit = repaired.results[0];
   assert.ok(hit?.kind === 'memory');

@@ -5486,7 +5486,7 @@ export class ProbeStore {
         const damaged = this.#db.prepare(`SELECT 1 FROM search_documents d
           LEFT JOIN memory_revisions v ON v.revision_id=d.revision_id AND v.record_id=d.record_id
           WHERE (d.unit_id=? OR d.record_id=?) AND (d.owner_kind!='memory' OR d.owner_id!=? OR d.unit_id IS NOT d.record_id
-            OR v.revision_id IS NULL OR d.content_hash!=v.content_hash OR d.tokenizer_version!='latin-cjk@3'
+            OR v.revision_id IS NULL OR d.source_seq!=v.revision OR d.content_hash!=v.content_hash OR d.tokenizer_version!='latin-cjk@3'
             OR NOT euler_memory_text_matches(v.content,v.content_hash,d.content))`);
         if (jobs.some(job => damaged.get(job.record_id!, job.record_id!, this.#binding.ownerId))) return [];
       }
