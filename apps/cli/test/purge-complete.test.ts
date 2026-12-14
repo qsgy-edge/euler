@@ -63,7 +63,7 @@ test('the real purge CLI completes once, survives restart and permits a clean no
     assert.equal(backup.status, 'created');
     const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'), { readOnly: true });
     try {
-      assert.equal(db.prepare("SELECT count(*) n FROM memory_events WHERE kind='purge-controlled-complete'").get()!.n, 1);
+      assert.equal(db.prepare("SELECT count(*) n FROM purge_receipts").get()!.n, 1);
       assert.equal(db.prepare('SELECT state FROM owner_fences').get()!.state, 'open');
       assert.equal(db.prepare('SELECT count(*) n FROM memory_records WHERE record_id=?').get(fixture.otherId)!.n, 1);
     } finally { db.close(); }

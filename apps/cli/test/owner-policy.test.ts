@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -78,6 +79,26 @@ test(`owner activation blocks a frozen request at ${boundary}; only v2 reaches H
   } finally {
     server.close(); probe.close(); rmSync(dir, { recursive: true, force: true }); rmSync(sandbox.root, { recursive: true, force: true });
   }
+});
+
+for (const target of ['request_assembly_contexts', 'request_events']) test(`loss of the typed policy binding in ${target} blocks a frozen request and its replay`, () => {
+  const sandbox = createSessionSandbox(randomUUID(), randomUUID());
+  const probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+  try {
+    probe.store.activatePolicy(probe.activity, probe.binding.ownerId, 'Synthetic local policy');
+    const run = new AgentRun(probe.store, probe.activity, { binding: probe.binding, source: probe.archive },
+      { provider: 'fixture', model: 'test', route: 'local', authNamespace: 'local' }, { ...DEFAULT_BUDGET, contextLimit: 20000, maxTotalTokens: 60000 });
+    run.receive(randomUUID(), 'Check policy consistency.');
+    const frozen = run.nextModel()!;
+    const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'));
+    try {
+      db.exec(`DROP TRIGGER immutable_${target}_update`);
+      assert.equal(db.prepare(`UPDATE ${target} SET policy_version=NULL,policy_content_hash=NULL WHERE policy_version=1`).run().changes, 1);
+      assert.throws(() => run.startModel(frozen, frozen.payload), /ledger-evidence-gap/);
+      assert.equal(db.prepare('SELECT count(*) n FROM request_attempts').get()!.n, 0);
+      assert.throws(() => probe.store.auditStore(probe.activity), /ledger-evidence-gap/);
+    } finally { db.close(); }
+  } finally { probe.store.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
 });
 
 test('activation does not resolve or resend a previously handed-off unknown attempt', async () => {

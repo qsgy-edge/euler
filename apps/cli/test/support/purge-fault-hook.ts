@@ -76,7 +76,7 @@ DatabaseSync.prototype.exec = function (sql) {
 const prepare = DatabaseSync.prototype.prepare;
 DatabaseSync.prototype.prepare = function (sql) {
   const statement = prepare.call(this, sql);
-  if (point === 'completion-before' && sql.startsWith('INSERT INTO memory_events') && sql.includes("'purge-controlled-complete'")) {
+  if (point === 'completion-before' && sql.startsWith('INSERT INTO purge_receipts')) {
     statement.run = () => crash();
   }
   return statement;

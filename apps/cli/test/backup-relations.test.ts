@@ -615,7 +615,7 @@ test('dropping a corroboration source from forget suppression payload JSON canno
   } finally { probe.close(); discardFixture(sandbox.root); }
 });
 
-for (const target of ['request-budget', 'assembly-memories', 'verification-source-units'] as const)
+for (const target of ['request-budget', 'assembly-sources', 'assembly-memories', 'verification-source-units'] as const)
   test(`tampering typed ${target} fails closed`, t => {
     const sandbox = fixture(t.name);
     const initial = bindingOf(sandbox);
@@ -639,6 +639,12 @@ for (const target of ['request-budget', 'assembly-memories', 'verification-sourc
       if (target === 'request-budget') {
         damage(sandbox.root, 'request_runs', db => {
           assert.equal(db.prepare('UPDATE request_runs SET max_tool_calls=max_tool_calls+1 WHERE run_id=?').run(runId).changes, 1);
+        });
+        assert.throws(() => probe.store.requestStatus(probe.activity, runId), /ledger-evidence-gap/);
+        assert.throws(() => probe.store.auditStore(probe.activity), /ledger-evidence-gap/);
+      } else if (target === 'assembly-sources') {
+        damage(sandbox.root, 'request_assembly_sources', db => {
+          assert.equal(db.prepare("UPDATE request_assembly_sources SET locator='different'").run().changes, 1);
         });
         assert.throws(() => probe.store.requestStatus(probe.activity, runId), /ledger-evidence-gap/);
         assert.throws(() => probe.store.auditStore(probe.activity), /ledger-evidence-gap/);
