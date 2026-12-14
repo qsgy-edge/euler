@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { rmSync } from 'node:fs';
 import test from 'node:test';
-import { AgentRun, DEFAULT_BUDGET, MemoryCorrections } from '@euler/core';
+import { AgentRun, DEFAULT_BUDGET, MemoryCorrections, sourceEventId } from '@euler/core';
 import { pumpAgent } from '../src/agent-pump.ts';
 import { bindingOf } from '../src/sandbox.ts';
 import { openProbe } from '../src/probe.ts';
@@ -51,6 +51,7 @@ test('mixed settled memory operations remain bounded after restart without resto
     for (const token of tokens) {
       probe.store.acknowledgeCorrectionOwner(probe.activity, token);
       const delivery = probe.store.correctionDelivery(probe.activity, token);
+      assert.equal(delivery.summaryEventId, sourceEventId('correction-summary', delivery.operationId));
       const summary = probe.store.correctionSummary(probe.activity, token);
       probe.store.acknowledgeCorrectionModel(probe.activity, token,
         probe.archive.append(delivery.summaryEventId, JSON.stringify(summary), 'tool'));

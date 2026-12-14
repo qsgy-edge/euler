@@ -24,7 +24,7 @@ export function observedTask(probe: Probe, sandbox: Sandbox, selected: MemoryRec
     event({ kind: 'admitted', eventIds: [prepared.input.eventId] });
     event({ kind: 'bound', assemblyId: prepared.assemblyId, eventIds: [prepared.input.eventId] });
     const receipt = session.dispatch(prepared);
-    const response = probe.archive.append(randomUUID(), JSON.stringify({ text: answer, calls: [], stop: terminal === 'completed' ? 'end' : 'error' }), 'assistant');
+    const response = probe.archive.append(receipt.attemptId, JSON.stringify({ text: answer, calls: [], stop: terminal === 'completed' ? 'end' : 'error' }), 'assistant');
     event({ kind: 'response', attemptId: receipt.attemptId, source: response, calls: [] });
     event({ kind: 'terminal', terminal });
     const payload = probe.archive.append(randomUUID(), prepared.payload, 'tool');
@@ -72,6 +72,13 @@ export function verifiedCandidate(probe: Probe, content: string,
   return probe.store.completeCaptureVerification(lease, { result: 'pass', evidence: [source, ...evidence] });
 }
 
+export function completeToolRun(probe: Probe, session: ProbeSession) {
+  const final = session.dispatch(session.prepare(randomUUID(), '总结本轮工具结果'));
+  const source = probe.archive.append(final.attemptId, JSON.stringify({ text: '已记录观测结果', calls: [], stop: 'end' }), 'assistant');
+  probe.store.appendAgentEvent(probe.activity, session.runId, { kind: 'response', attemptId: final.attemptId, source, calls: [] });
+  probe.store.appendAgentEvent(probe.activity, session.runId, { kind: 'terminal', terminal: 'completed' });
+}
+
 export function observedFact(probe: Probe, sandbox: Sandbox, content: string, bounds: { validFrom: string; validUntil: string }) {
   const path = join(sandbox.root, 'observed-resource.txt');
   writeFileSync(path, JSON.stringify({ content, ...bounds }));
@@ -86,13 +93,13 @@ export function observedFact(probe: Probe, sandbox: Sandbox, content: string, bo
     event({ kind: 'bound', assemblyId: prepared.assemblyId, eventIds: [prepared.input.eventId] });
     const receipt = session.dispatch(prepared), callId = randomUUID(), argumentsHash = sha256(JSON.stringify({ path }));
     const calls = [{ callId, name: 'file.read', argumentsHash }];
-    const response = probe.archive.append(randomUUID(), JSON.stringify({ text: '', calls, stop: 'tools' }), 'assistant');
+    const response = probe.archive.append(receipt.attemptId, JSON.stringify({ text: '', calls, stop: 'tools' }), 'assistant');
     event({ kind: 'response', attemptId: receipt.attemptId, source: response, calls });
     event({ kind: 'tool-started', callId });
     const text = readFileSync(path, 'utf8'), source = probe.archive.append(randomUUID(), text, 'tool');
     event({ kind: 'tool-result', result: { callId, argumentsHash, executionState: 'started', outcome: 'success', errorClass: null,
       source, file: { identity: fileIdentity(path), text, byteLength: Buffer.byteLength(text) } } });
-    event({ kind: 'terminal', terminal: 'completed' });
+    completeToolRun(probe, session);
     probe.store.publishSourceUnit(probe.activity, approvedSourceUnit(probe, { ref: source, projectId: requireProject(sandbox.fixture),
       kind: 'report-section', offset: 0, length: Array.from(text).length }));
     probe.store.drainSourceProjection(probe.activity);

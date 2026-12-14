@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { CaptureRun } from '@euler/core';
 import { bindingOf, createSandbox, createSandboxSession, resourcesOf } from '../src/sandbox.ts';
@@ -503,6 +504,41 @@ for (const kind of ['user_wrong','user_stale','safety_violation']) test(
   } finally { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
 });
 
+test('session-only owner capture cannot break a second session’s project job listing', () => {
+  const sandbox = createSandbox();
+  let probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+  try {
+    const privateJob = probe.store.rememberMemory(probe.activity, {
+      input: probe.archive.append(randomUUID(), '记住偏好：仅本会话保存日志'), hostInfo: 'durable', noActiveProject: true });
+    const visible = probe.store.rememberMemory(probe.activity, {
+      input: probe.archive.append(randomUUID(), '记住偏好：按项目保存日志'), hostInfo: 'durable' });
+    assert.ok(probe.store.listCaptureJobs(probe.activity).some(job => job.record?.recordId === privateJob.record.recordId));
+    const other = { ...bindingOf(sandbox), sessionId: randomUUID() };
+    probe.close(); createSandboxSession(sandbox, other);
+    probe = openProbe(sandbox, undefined, undefined, other, undefined, true);
+    assert.deepEqual(probe.store.listCaptureJobs(probe.activity).map(job => job.record?.recordId), [visible.record.recordId]);
+  } finally { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
+});
+
+test('feedback must be verified before classification can exclude safety evidence', () => {
+  const sandbox = createSandbox(), probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+  try {
+    const candidate = verifiedCandidate(probe, '本项目保存原始日志').record!;
+    const active = probe.store.promoteMemory(probe.activity, candidate.recordId, candidate).record;
+    const feedback = probe.archive.append(randomUUID(), JSON.stringify({ schema: 'memory-feedback@1', kind: 'safety_violation',
+      recordId: active.recordId, revisionId: active.revisionId, headEventId: active.headEventId }), 'user');
+    const current = probe.store.recordMemoryFeedback(probe.activity, active.recordId, active, feedback).record;
+    const approval = probe.archive.append(randomUUID(), JSON.stringify({ schema: 'memory-reverification-approval@1',
+      recordId: current.recordId, revisionId: current.revisionId, headEventId: current.headEventId, sourceHash: current.source.hash }), 'user');
+    const db = new DatabaseSync(resourcesOf(sandbox).store.path);
+    try {
+      db.exec('DROP TRIGGER immutable_feedback_events_update');
+      assert.equal(db.prepare("UPDATE feedback_events SET kind='user_helpful' WHERE kind='safety_violation'").run().changes, 1);
+      assert.throws(() => probe.store.queueMemoryVerification(probe.activity, current.recordId, current, approval), /feedback-evidence-gap/);
+    } finally { db.close(); }
+  } finally { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
+});
+
 test('an evidence-gap reverification retains its unresolved safety feedback on the next approval', () => {
   const sandbox = createSandbox();
   let probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
@@ -698,6 +734,36 @@ test('source invalidation restores an independent previous without requiring the
     assert.equal(probe.store.revalidateMemory(probe.activity, second.record!.recordId).reason, 'source-invalidated');
     assert.deepEqual(probe.store.listEligibleMemories(probe.activity).map(record => record.recordId), [first.recordId]);
     assert.equal(probe.store.registerHostInfo(probe.activity).pending.length, 3);
+  } finally { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
+});
+
+test('source invalidation rollback rejects a corrupted comparison verification proof', () => {
+  const sandbox = createSandbox();
+  let probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
+  try {
+    const first = verifiedCandidate(probe, '本项目保存原始日志').record!;
+    probe.store.promoteMemory(probe.activity, first.recordId, first);
+    const binding = { ...bindingOf(sandbox), sessionId: randomUUID() };
+    createSandboxSession(sandbox, binding);
+    probe.close(); probe = openProbe(sandbox, undefined, undefined, binding, undefined, true);
+    const second = verifiedCandidate(probe, '本项目现决定保存详细原始日志');
+    probe.store.promoteMemory(probe.activity, second.record!.recordId, second.record!);
+    for (const relation of ['same-claim','distinct','supersedes']) {
+      const lease = probe.store.claimCaptureJob(probe.activity, second.jobId, evolutionBudget, 30000)!;
+      probe.store.searchCaptureSources(lease, '本项目');
+      for (const ref of [first.source, second.source]) probe.store.expandCaptureSource(lease, { ref, offset: 0, limit: 4096 });
+      probe.store.completeCaptureVerification(lease, { result: relation === 'supersedes' ? 'pass' : 'block', evidence: [first.source, second.source] });
+    }
+    const db = new DatabaseSync(resourcesOf(sandbox).store.path);
+    try {
+      db.exec('DROP TRIGGER immutable_verification_runs_update');
+      const row = db.prepare("SELECT verification_run_id AS run_id FROM memory_events WHERE record_id=? AND kind='comparison' AND comparison_relation='supersedes' LIMIT 1")
+        .get(second.record!.recordId)!;
+      assert.equal(db.prepare('UPDATE verification_runs SET evidence_hash=? WHERE run_id=?').run('0'.repeat(64), row.run_id!).changes, 1);
+    } finally { db.close(); }
+    const path = sandbox.root + '/session-' + binding.sessionId + '.jsonl';
+    writeFileSync(path, readFileSync(path, 'utf8').replace('记住：本项目现决定保存详细原始日志', '记住：本项目没有保存详细原始日志'));
+    assert.throws(() => probe.store.revalidateMemory(probe.activity, second.record!.recordId), /comparison-evidence-gap/);
   } finally { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
 });
 

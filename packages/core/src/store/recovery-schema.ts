@@ -1,6 +1,5 @@
-import type { DatabaseSync } from 'node:sqlite';
-import { check, sha256 } from '../contracts.ts';
-import { fileProvenanceDDL } from './file-provenance.ts';
+import { DatabaseSync } from 'node:sqlite';
+import { check } from '../contracts.ts';
 
 const receiptGuard = `CREATE TRIGGER immutable_recovery_receipt BEFORE UPDATE OF receipt,digest,operation_id ON store_recovery_events
 BEGIN SELECT RAISE(ABORT,'append-only'); END;`;
@@ -51,52 +50,41 @@ CREATE TRIGGER immutable_store_owner_issues_delete BEFORE DELETE ON store_owner_
 WHEN euler_purge_writer()!=1 BEGIN SELECT RAISE(ABORT,'append-only'); END;`;
 export const recoveryReadDDL = readTables + receiptGuard + ownerSeals + ownerIssues;
 
-// Only exact historical stores are admitted, and only through the restore entry point.
-const legacy = new Map([
-  [38, ['97902c7ca3bf9c279af128bb50412014324363aeffa7e2ac2f57d1ceb62f9088', '7c3c68c94850c43c316b9bb2c3bde55aaa883a5690702286d14578f3357cd19e']],
-  [37, ['bfd6724d57d5e9333b9ee86ae3d048838285ef8cb837d5f043892f408144ee85', '4b66ead33e87f1aa5b12cff331c5bb74897ba54cbb08c9d24ad73a1115f73aa1']],
-  [34, ['68e9a8ea46fca0ba00ab083e11a96695347878a4480c31ba21c5198d7baf8220', '504bed1cbc975b28fce4bd57c7d9b6086780aaedf606907b0dec2e0c1b2df523']],
-  [35, ['c418460f69df526cdf6632200a0de68c01a4027475a4dbe50ebfcaf7931e64c4', 'b003096270620af5a872b8b6237b417941c61343c7239b1aa435656b2c974d6a']],
-  [36, ['cc4cac6925ee20fc712af2be179a22ef0641e86e9b68f003a6520c4e5e2589e3', '5c7125a30268feb38c6030f16e80ea7e243551c2e662ef532be7af79d299a945']],
-]);
-export function checkStoreSchema(db: DatabaseSync, currentDigest: string, storeId: string, appId: string, osUser: string, allowLegacy: boolean) {
-  const version = Number(db.prepare('PRAGMA user_version').get()!.user_version);
-  const old = allowLegacy ? legacy.get(version) : undefined;
-  check(version === 39 || old, 'unsupported-probe-schema');
-  const row = db.prepare('SELECT * FROM schema_meta WHERE singleton=1').get();
-  check(row && row.store_id === storeId && row.schema_version === version && row.app_id === appId && row.os_user === osUser
-    && row.ddl_hash === (old ? old[0] : currentDigest), 'store-schema-identity-mismatch');
-  if (old) {
-    const objects = db.prepare('SELECT type,name,sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY type,name').all();
-    check(old.slice(1).includes(sha256(JSON.stringify(objects))), 'unsupported-probe-schema');
+export const probeSchemaVersion = 40;
+
+function catalog(db: DatabaseSync) {
+  const objects = db.prepare(`SELECT type,name,tbl_name,sql FROM sqlite_schema
+    WHERE name NOT GLOB 'sqlite_stat[1-4]' ORDER BY type,name`).all();
+  // Switching the rebuilt FTS table quotes its name and the names of its shadow tables.
+  for (const row of objects) if (row.type === 'table' && typeof row.sql === 'string') {
+    row.sql = row.sql.replace(/^(CREATE (?:VIRTUAL )?TABLE )(['"])(search_fts(?:_\w+)?)\2/, '$1$3');
   }
-  return version;
+  const ftsTable = (row: typeof objects[number]) => row.type === 'table' && /^search_fts(?:_\w+)?$/.test(String(row.name));
+  return {
+    canonical: JSON.stringify(objects.filter(row => !ftsTable(row))),
+    fts: JSON.stringify(objects.filter(ftsTable)),
+  };
 }
 
-// The selected private stage takes its read history from the validated current store.
-export function convertRecoveryStage(stage: DatabaseSync, currentDigest: string) {
-  const meta = stage.prepare('SELECT * FROM schema_meta').get()!;
-  const schema = stage.prepare("SELECT sql FROM sqlite_schema WHERE name='schema_meta'").get()!;
-  const guards = stage.prepare("SELECT sql FROM sqlite_schema WHERE tbl_name='schema_meta' AND type='trigger'").all();
-  stage.exec('DROP TABLE schema_meta');
-  stage.exec(String(schema.sql).replace(`CHECK(schema_version=${meta.schema_version})`, 'CHECK(schema_version=39)'));
-  for (const guard of guards) stage.exec(String(guard.sql));
-  stage.prepare('INSERT INTO schema_meta VALUES (1,?,39,?,?,?)').run(meta.store_id!, currentDigest, meta.app_id!, meta.os_user!);
-  if (Number(meta.schema_version) < 37) {
-    if (meta.schema_version !== 34) stage.exec('DROP TABLE store_recovery_reads');
-    else stage.exec(receiptGuard);
-    stage.exec(readTables);
+const expectedCatalogs = new Map<string, ReturnType<typeof catalog>>();
+export function checkStoreConstraints(db: DatabaseSync, ddl: string, scope: 'canonical' | 'all' = 'all') {
+  if (!expectedCatalogs.has(ddl)) {
+    const reference = new DatabaseSync(':memory:');
+    try {
+      reference.exec(ddl);
+      expectedCatalogs.set(ddl, catalog(reference));
+    } finally { reference.close(); }
   }
-  if (Number(meta.schema_version) < 38) stage.exec(ownerSeals);
-  stage.exec(ownerIssues);
-  if (Number(meta.schema_version) < 36) {
-    const writes = stage.prepare('SELECT * FROM controlled_file_writes').all();
-    stage.exec('DROP TABLE controlled_file_writes');
-    stage.exec(fileProvenanceDDL);
-    for (const row of writes) {
-      stage.prepare('INSERT INTO file_versions VALUES (?,?,?,?)').run(row.run_id!,row.call_id!,row.registration!,row.digest!);
-      stage.prepare('INSERT INTO controlled_file_writes VALUES (?,?)').run(row.run_id!,row.call_id!);
-    }
-  }
-  stage.exec('PRAGMA user_version=39');
+  const actual = catalog(db), expected = expectedCatalogs.get(ddl)!;
+  check(actual.canonical === expected.canonical, 'store-schema-constraints-mismatch');
+  if (actual.fts === expected.fts) return 'healthy';
+  check(scope === 'canonical', 'store-schema-constraints-mismatch');
+  return 'projection-failed';
+}
+
+export function checkStoreSchema(db: DatabaseSync, currentDigest: string, storeId: string, appId: string, osUser: string) {
+  check(db.prepare('PRAGMA user_version').get()!.user_version === probeSchemaVersion, 'unsupported-probe-schema');
+  const row = db.prepare('SELECT * FROM schema_meta WHERE singleton=1').get();
+  check(row && row.store_id === storeId && row.schema_version === probeSchemaVersion && row.app_id === appId
+    && row.os_user === osUser && row.ddl_hash === currentDigest, 'store-schema-identity-mismatch');
 }

@@ -5,7 +5,7 @@ import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { platform, release, arch } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
-import { sha256 } from '@euler/core';
+import { sha256, sourceEventId } from '@euler/core';
 import { createSandbox, resourcesOf } from '../apps/cli/src/sandbox.ts';
 import type { Sandbox } from '../apps/cli/src/sandbox.ts';
 
@@ -114,6 +114,13 @@ for (const entry of fixture.cases) {
             if (envelope.p2.length === 0) assert.equal(envelope.p3.intent.step, 'verifier');
           }
         }
+        const toolSteps = db.prepare("SELECT * FROM request_events WHERE run_id=? AND step_kind='tool'").all(String(run.run_id));
+        assert.equal(toolSteps.length, archive.events.filter(item => item.event.role === 'tool').length);
+        for (const step of toolSteps) {
+          const id = sourceEventId('capture-tool', String(step.attempt_id), String(step.step_call_id));
+          assert.equal(step.source_event_id, id);
+          assert.deepEqual(JSON.parse(String(step.payload)).source, archive.ack(id));
+        }
         const activated = entry.verification === 'verified' ? 1 : 0;
         assert.equal(db.prepare("SELECT count(*) AS n FROM memory_heads WHERE lifecycle='active'").get()!.n, activated);
         assert.equal(db.prepare("SELECT count(*) AS n FROM host_info_batches WHERE delivery='delivered'").get()!.n, activated);
@@ -208,8 +215,8 @@ const git = (...args: string[]) => execFileSync('git', ['--no-optional-locks', .
 const passed = assertions.length === 10 && assertions.every(item => item.passed);
 const receipt = { schema: 't13-capture-evidence@1', status: passed ? 'evidence-gap' : 'failed', syntheticChecksPassed: passed,
   command: [process.execPath, ...process.argv.slice(1)], startedAt, endedAt: new Date().toISOString(), exitCode: passed ? 0 : 1,
-  implementation: { commit: git('rev-parse', 'HEAD'), dirty: git('status', '--porcelain').length > 0, diffHash: sha256(git('diff', 'HEAD')) },
-  environment: { platform: platform(), release: release(), arch: arch(), node: process.version }, fixtureDigest: sha256(fixtureBytes),
+  implementation: { commit: git('rev-parse', 'HEAD'), tree: git('rev-parse', 'HEAD^{tree}'), dirty: git('status', '--porcelain').length > 0, diffHash: sha256(git('diff', 'HEAD')) },
+  environment: { platform: platform(), release: release(), arch: arch(), node: process.version, sqlite: process.versions.sqlite }, fixtureDigest: sha256(fixtureBytes),
   commands, assertions, artifactDigests: artifacts, controlledSideEffects: { retainedSyntheticRoots: roots },
   evidenceGaps: ['real-provider-and-model-quality', 'non-cli-host-integration', 't20-backup-and-recovery-owner',
     't22-controlled-purge-closure', 't24-combined-acceptance', 't11-38-torn-archive-append-faults'] };

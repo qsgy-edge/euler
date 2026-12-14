@@ -92,8 +92,7 @@ export class AgentRun {
     const ledger = this.#store.requestStatus(this.#activity, this.runId);
     const state = this.status();
     return ledger.attempts.reduce((sum, attempt) => {
-      const finished = ledger.events.find(event => event.attemptId === attempt.attemptId && event.kind === 'model/request-attempt-finished@v1');
-      const usage = finished ? JSON.parse(finished.payload).usage as { inputTokens?: number; outputTokens?: number } | null : null;
+      const usage = ledger.events.find(event => event.attemptId === attempt.attemptId && event.kind === 'model/request-attempt-finished@v1');
       const source = state.responses.find(response => response.attemptId === attempt.attemptId)?.source;
       const actualBytes = source ? Buffer.byteLength(this.#host.source.read(source).text) : 0;
       return sum + Math.max(attempt.byteLength, usage?.inputTokens ?? 0)
@@ -235,7 +234,7 @@ export class AgentRun {
             for (const grantId of this.#store.sourceGrantDependencies(this.#activity, page.results.map(hit => hit.ref), grant)) this.#sourceGrantIds.add(grantId);
           }
         } else if (call.name === 'memory.search') {
-          const page = this.#store.searchMemories(this.#activity, { ...search, ...(grant ? { grantId: grant } : {}) });
+          const page = this.#store.retrieveMemories(this.#activity, { ...search, ...(grant ? { grantId: grant } : {}) });
           const { retrieval: trace, ...modelPage } = page;
           retrieval = trace;
           const records = [...new Map(page.results.filter(hit => hit.kind === 'memory')

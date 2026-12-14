@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
 import { rmSync } from 'node:fs';
 import test from 'node:test';
 import { AgentRun, DEFAULT_BUDGET } from '@euler/core';
@@ -118,6 +119,15 @@ test('cancellation stops new admissions, durably distinguishes started unknown f
     assert.throws(() => new AgentRun(probe.store, probe.activity, { binding: bindingOf(sandbox), source: probe.archive }, route, budget), /request-recovery-required/);
     assert.throws(() => new AgentRun(probe.store, probe.activity, { binding: bindingOf(sandbox), source: probe.archive }, route, budget,
       { recovery: { relatedRunId: run.runId, acceptDuplicateRisk: false } }), /duplicate-risk-approval-required/);
+    const db = new DatabaseSync(`${sandbox.root}/probe.sqlite`);
+    try {
+      db.function('euler_store_writer', () => 1);
+      db.exec('DROP TRIGGER immutable_request_events_update');
+      assert.equal(db.prepare("UPDATE request_events SET tool_outcome='failure' WHERE tool_outcome='unknown'").run().changes, 1);
+      assert.throws(() => new AgentRun(probe.store, probe.activity,
+        { binding: bindingOf(sandbox), source: probe.archive }, route, budget), /ledger-evidence-gap/);
+      db.exec("UPDATE request_events SET tool_outcome='unknown' WHERE tool_outcome='failure'");
+    } finally { db.close(); }
     const continued = new AgentRun(probe.store, probe.activity, { binding: bindingOf(sandbox), source: probe.archive }, route, budget,
       { recovery: { relatedRunId: run.runId, acceptDuplicateRisk: true } });
     continued.receive('b31ff9d2-c26b-4d9f-b0c6-bc4d847e8b0a', 'Explicitly authorized new synthetic task');

@@ -18,9 +18,10 @@ mkdirSync(directory, { recursive: true });
 const clients: ReturnType<typeof startCli>[] = [], roots: string[] = [];
 const checks: string[] = [];
 const receipt = { commit: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+  tree: execFileSync('git', ['rev-parse', 'HEAD^{tree}'], { encoding: 'utf8' }).trim(),
   workingTree: execFileSync('git', ['status', '--short'], { encoding: 'utf8' }).trim(),
   fixtureHash: sha256(readFileSync(new URL(import.meta.url))), startedAt: new Date().toISOString(),
-  platform: process.platform, release: release(), node: process.version };
+  platform: process.platform, release: release(), arch: process.arch, node: process.version, sqlite: process.versions.sqlite };
 function start(name: string, args: string[], env?: NodeJS.ProcessEnv) {
   writeFileSync(join(directory, name + '-command.json'), JSON.stringify(args));
   const cli = startCli(args, 150000, undefined, env); clients.push(cli);
@@ -94,7 +95,7 @@ try {
   await after.close();
   snapshot(root, 'after');
   database(root, db => {
-    assert.equal(db.prepare('PRAGMA user_version').get()!.user_version, 39);
+    assert.equal(db.prepare('PRAGMA user_version').get()!.user_version, 40);
     assert.equal(db.prepare('PRAGMA integrity_check').get()!.integrity_check, 'ok');
     assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
     for (const row of original.revisions) assert.deepEqual(db.prepare('SELECT * FROM memory_revisions WHERE revision_id=?').get(row.revision_id!), row);

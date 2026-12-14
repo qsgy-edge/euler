@@ -13,6 +13,10 @@ import { approvedSourceUnit, saveApprovedProposal } from './source-publication.t
 
 const [root, action, value, point] = process.argv.slice(2);
 const sandbox = openSandbox(root!);
+if (action === 'fixed-day-backup' || action === 'backup-failure' && point === 'fixed-day') {
+  const { mock } = await import('node:test');
+  mock.timers.enable({ apis: ['Date'], now: new Date('2026-01-01T12:00:00Z') });
+}
 function crash(point: string): never {
   fs.writeSync(1, JSON.stringify({ event: 'snapshot-crash', point }) + '\n');
   process.kill(process.pid, 'SIGKILL'); throw new Error('process-was-not-killed');
@@ -142,6 +146,8 @@ if (action === 'issue-workers' || action === 'resume-workers') {
     const event = probe.store.inspectMemory(probe.activity, value!).history.find(event => event.eventId === result.eventId)!;
     console.log(JSON.stringify({ result, sources: JSON.parse(event.payload).suppression.sources, sends: probe.transport.count }));
   } finally { probe.close(); }
+} else if (action === 'fixed-day-backup') {
+  console.log((await backupSandbox(sandbox)).status);
 } else if (action === 'migration-checkpoint') {
   console.log(JSON.stringify(await backupSandbox(sandbox, 'migration')));
 } else if (action === 'queue-capture') {

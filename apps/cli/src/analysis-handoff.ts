@@ -23,7 +23,11 @@ export function runHandoffDemo(sandbox: Sandbox, scenario: string): void {
     const approval = probe.archive.append(randomUUID(), JSON.stringify({ schema: 'source-publication-approval@1',
       intentId: intent.intentId, goalEventId: intent.goalInput.eventId, ...publication }));
     const unit = probe.store.publishSourceUnit(probe.activity, { ...publication, approval });
-    probe.store.drainSourceProjection(probe.activity);
+    try { probe.store.drainSourceProjection(probe.activity); }
+    catch (error) {
+      if (!(error instanceof Error) || !['projection-lease-busy', 'projection-lease-stale'].includes(error.message)) throw error;
+      console.log(JSON.stringify({ event: 'search-projection-lag', level: 'warning', reason: error.message }));
+    }
     const selection = [{ unitId: unit.unitId, hash: unit.contentHash }];
     const exportApproval = probe.archive.append(randomUUID(), JSON.stringify({ schema: 'analysis-export-approval@1', selection }));
     const exported = artifacts.exportMarkdown({ eventId: randomUUID(), selection, approval: exportApproval });

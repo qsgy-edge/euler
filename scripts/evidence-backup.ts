@@ -7,7 +7,8 @@ import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createSandbox } from '../apps/cli/src/sandbox.ts';
 import type { Binding } from '@euler/core';
-import type { seedBackupOperations } from '../apps/cli/test/support/backup-operations.ts';
+import { removeUnclaimedJob, type seedBackupOperations } from '../apps/cli/test/support/backup-operations.ts';
+import { verifyMigration } from '../apps/cli/test/support/backup-migration.ts';
 
 const hash = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
 const fixturePath = 'fixtures/t20-backup-cases.json';
@@ -28,10 +29,12 @@ for (const scenario of fixture.cases) {
   let outputRoot: string | undefined;
   const commands: Record<string, unknown>[] = [];
   const run = (name: string, args: string[], expected: 'success' | 'error' | 'kill' = 'success', input?: string) => {
+    const startedAt = new Date().toISOString();
     const result = spawnSync(process.execPath, args, { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, ...(input === undefined ? {} : { input }) });
     if (input !== undefined) writeFileSync(join(path, name + '.stdin.txt'), input);
     writeFileSync(join(path, name + '.stdout.jsonl'), result.stdout ?? ''); writeFileSync(join(path, name + '.stderr.txt'), result.stderr ?? '');
-    commands.push({ command: [process.execPath, ...args], exitCode: result.status, signal: result.signal, stdout: name + '.stdout.jsonl', stderr: name + '.stderr.txt', ...(input === undefined ? {} : { stdin: name + '.stdin.txt' }) });
+    commands.push({ command: [process.execPath, ...args], startedAt, completedAt: new Date().toISOString(),
+      exitCode: result.status, signal: result.signal, stdout: name + '.stdout.jsonl', stderr: name + '.stderr.txt', ...(input === undefined ? {} : { stdin: name + '.stdin.txt' }) });
     assert.equal(result.error, undefined);
     if (expected === 'success') assert.equal(result.status, 0, result.stderr);
     else assert.ok(result.signal === 'SIGKILL' || result.status !== 0);
@@ -63,6 +66,7 @@ for (const scenario of fixture.cases) {
         feedback = run('feedback-seeded',['apps/cli/test/support/backup-worker.ts',sandbox.root,'seed-feedback',recordId])[0];
       }
     } else cli('setup', 'run');
+    if (scenario.startsWith('migration-')) run('migration-state', ['apps/cli/test/support/backup-worker.ts',sandbox.root,'seed-canonical-state']);
     if (scenario === 'canonical-state') canonical = run('canonical-seeded',
       ['apps/cli/test/support/backup-worker.ts',sandbox.root,'seed-canonical-state'])[0];
     if (scenario.startsWith('provenance')) provenance = run('provenance-seeded',
@@ -200,7 +204,7 @@ for (const scenario of fixture.cases) {
     const snapshotDb = new DatabaseSync(snapshotPath, { readOnly: true });
     let attempts: Record<string, unknown>[], streams: Record<string, unknown>[], snapshotEpoch: number;
     try {
-      assert.equal(snapshotDb.prepare('PRAGMA user_version').get()!.user_version, 39);
+      assert.equal(snapshotDb.prepare('PRAGMA user_version').get()!.user_version, 40);
       assert.equal(snapshotDb.prepare('PRAGMA quick_check').get()!.quick_check, 'ok');
       assert.deepEqual(snapshotDb.prepare('PRAGMA foreign_key_check').all(), []);
       attempts = snapshotDb.prepare('SELECT * FROM request_attempts ORDER BY attempt_id').all();
@@ -228,26 +232,17 @@ for (const scenario of fixture.cases) {
     if (scenario.startsWith('migration-')) {
       const candidate = join(path, 'migration.sqlite'); copyFileSync(snapshotPath, candidate);
       const point = scenario.slice('migration-'.length);
-      run('migration', ['apps/cli/test/support/backup-migration-worker.ts',candidate,point], point === 'success' ? 'success' : 'kill');
+      const events = run('migration', ['apps/cli/test/support/backup-migration-worker.ts',candidate,point], point === 'success' ? 'success' : 'kill');
+      if (point !== 'success') assert.deepEqual(events, [{ event: 'migration-crash', point }]);
       const candidateDb = new DatabaseSync(candidate);
       try {
-        const version = point === 'before-commit' ? 39 : 40;
-        assert.equal(candidateDb.prepare('PRAGMA user_version').get()!.user_version,version);
-        const metadata = candidateDb.prepare('SELECT schema_version,ddl_hash FROM schema_meta').get()!;
-        assert.equal(metadata.schema_version,version);
-        assert.ok(String(candidateDb.prepare("SELECT sql FROM sqlite_schema WHERE name='schema_meta'").get()!.sql).includes(`CHECK(schema_version=${version})`));
-        if (version === 40) assert.equal(metadata.ddl_hash,hash(JSON.stringify(candidateDb.prepare('SELECT type,name,sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY type,name').all())));
-        assert.equal(candidateDb.prepare('PRAGMA quick_check').get()!.quick_check, 'ok');
-        assert.deepEqual(candidateDb.prepare('PRAGMA foreign_key_check').all(), []);
+        const checks = verifyMigration(candidateDb, snapshotPath, point);
+        writeFileSync(join(path,'migration-checks.json'), JSON.stringify(checks, null, 2) + '\n');
       } finally { candidateDb.close(); }
       assert.equal(hash(readFileSync(snapshotPath)), saved.database.hash);
     }
     if (unclaimedJob) {
-      const damaged = new DatabaseSync(join(sandbox.root,'probe.sqlite'));
-      try {
-        damaged.exec('DROP TRIGGER immutable_capture_jobs_delete');
-        assert.equal(damaged.prepare('DELETE FROM capture_jobs WHERE job_id=?').run(unclaimedJob.jobId).changes,1);
-      } finally { damaged.close(); }
+      removeUnclaimedJob(sandbox.root,unclaimedJob.jobId);
       cpSync(sandbox.root,join(path,'damaged-sandbox'),{recursive:true});
     }
     if (memoryOperations) {
@@ -525,12 +520,13 @@ const contractConcurrency = process.platform === 'win32' ? 1 : Math.max(1, Math.
 const contractTestCommand = ['--test',`--test-concurrency=${contractConcurrency}`,'--test-reporter=tap',
   'apps/cli/test/backup.test.ts','apps/cli/test/backup-inventory.test.ts','apps/cli/test/backup-recovery.test.ts','apps/cli/test/backup-integrity.test.ts','apps/cli/test/backup-content.test.ts','apps/cli/test/backup-operations.test.ts','apps/cli/test/backup-relations.test.ts'];
 const relationEvidence = join(directory,'canonical-relations');
+const contractStarted = new Date().toISOString();
 const contractTestResult = spawnSync(process.execPath, contractTestCommand, { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024,
   env: { ...process.env, EULER_BACKUP_RELATIONS_EVIDENCE: relationEvidence } });
 writeFileSync(join(directory,'contract-tests.stdout.tap'),contractTestResult.stdout ?? '');
 writeFileSync(join(directory,'contract-tests.stderr.txt'),contractTestResult.stderr ?? '');
-const contractTests = { command: [process.execPath,...contractTestCommand], exitCode: contractTestResult.status,
-  signal: contractTestResult.signal, error: contractTestResult.error?.message ?? null,
+const contractTests = { command: [process.execPath,...contractTestCommand], startedAt: contractStarted, completedAt: new Date().toISOString(),
+  exitCode: contractTestResult.status, signal: contractTestResult.signal, error: contractTestResult.error?.message ?? null,
   stdout: 'contract-tests.stdout.tap', stderr: 'contract-tests.stderr.txt', fixtures: 'canonical-relations' };
 if (contractTestResult.status !== 0 || contractTestResult.error) failed = true;
 function files(path: string, prefix = ''): string[] {
@@ -541,7 +537,7 @@ const git = (args: string[]) => execFileSync('git',args,{encoding:'utf8'}).trim(
 const receipt = { schema: 't20-backup-receipt@1', synthetic: true, startedAt, completedAt: new Date().toISOString(),
   status: failed ? 'fail' : evidenceGaps.length ? 'evidence-gap' : 'pass', fixture: { path: fixturePath, sha256: hash(readFileSync(fixturePath)) },
   implementation: { commit: git(['rev-parse','HEAD']), tree: git(['rev-parse','HEAD^{tree}']), changes: git(['status','--short']) },
-  environment: { platform: process.platform, arch: arch(), release: release(), node: process.version },
+  environment: { platform: process.platform, arch: arch(), release: release(), node: process.version, sqlite: process.versions.sqlite },
   authority: ['issue:20','docs/architecture/issues/15-euler-v1-spec.md#i19','docs/architecture/issues/10-choose-storage-projections.md'],
   observations, contractTests, evidenceGaps, files: files(directory).map(path => ({ path, sha256: hash(readFileSync(join(directory,path))) })) };
 writeFileSync(join(directory,'receipt.json'),JSON.stringify(receipt,null,2) + '\n');

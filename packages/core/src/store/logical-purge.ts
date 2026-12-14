@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue } from 'node:sqlite';
 import { check, sameBinding, sha256, sourceEventId } from '../contracts.ts';
 import type { SourceAck } from '../contracts.ts';
+import { captureToolEventId } from './request-ledger.ts';
 import { recoveryOwnerKey, recoveryReadKey, recoverySessionDigest } from './snapshot-recovery.ts';
 import type { BoundFile, BoundSource, MemoryRecord, SourceSearchHit, SourceUnitExcerpt } from './probe-store.ts';
 import type { ControlledFile, FilePresentation, FileReceipt } from '../context/file-contract.ts';
@@ -20,12 +21,12 @@ export const PURGE_DATABASE_INVENTORY = {
     'project_resources', 'workspaces', 'workspace_projects', 'memory_scopes', 'source_projection_health',
     'store_recovery_events', 'store_recovery_sessions', 'store_recovery_reads', 'store_recovered_owners', 'store_recovery_owner_seals', 'store_owner_issues', 'execution_streams', 'execution_events', 'controlled_file_writes', 'file_versions', 'file_version_reads'],
   content: ['owner_policies', 'project_rule_publications', 'session_project_bindings', 'intent_events', 'intent_heads', 'memory_discovery_grants', 'memory_discovery_projects',
-    'memory_discovery_targets', 'source_query_receipts', 'memory_records', 'memory_revisions', 'memory_applicability',
-    'capture_scope_sources', 'capture_scope_resolutions', 'capture_jobs', 'compartments', 'capture_work', 'provenance_refs', 'memory_heads', 'memory_events',
+    'memory_discovery_targets', 'request_source_grants', 'request_assembly_memories', 'source_query_receipts', 'memory_records', 'memory_revisions', 'memory_applicability',
+    'capture_scope_sources', 'capture_scope_resolutions', 'capture_jobs', 'capture_job_sources', 'compartments', 'capture_work_sources', 'capture_work', 'provenance_refs', 'memory_heads', 'comparison_peers', 'memory_events',
     'host_presentations', 'presentation_targets', 'pending_operations', 'host_operation_delivery', 'activation_batches',
     'projection_jobs', 'host_info_batches', 'source_appends', 'source_units', 'source_projection_jobs', 'search_documents',
     'search_projection_jobs', 'feedback_events', 'verification_runs', 'conflict_sets', 'conflict_members',
-    'evolution_proposals', 'verification_evidence', 'proposal_evidence', 'proposal_source_units'],
+    'evolution_proposals', 'verification_evidence', 'verification_source_units', 'proposal_evidence', 'proposal_source_units'],
   ledger: ['request_runs', 'request_events', 'request_assemblies', 'request_attempts'],
   backup: ['store_snapshots', 'store_restores'],
 } as const;
@@ -33,23 +34,23 @@ export const PURGE_DATABASE_INVENTORY = {
 const identities: Record<string, readonly string[]> = {
   project_rule_publications: ['publication_id'], intent_events: ['event_id'], intent_heads: [],
   memory_discovery_grants: ['grant_id'], memory_discovery_projects: [], memory_discovery_targets: [],
-  source_query_receipts: ['query_id'], memory_records: ['record_id'],
-  memory_revisions: ['record_id', 'revision_id'], memory_applicability: [], capture_jobs: ['job_id'],
-  capture_scope_sources: ['job_id'], capture_scope_resolutions: ['job_id'], compartments: ['job_id'], capture_work: ['job_id'], provenance_refs: ['ref_id'], memory_heads: ['record_id'],
-  memory_events: ['event_id', 'record_id'], host_presentations: ['presentation_id', 'operation_id', 'token'],
+  request_source_grants: ['event_id'], request_assembly_memories: ['assembly_id'], source_query_receipts: ['query_id'], memory_records: ['record_id'],
+  memory_revisions: ['record_id', 'revision_id'], memory_applicability: [], capture_jobs: ['job_id'], capture_job_sources: ['job_id'],
+  capture_scope_sources: ['job_id'], capture_scope_resolutions: ['job_id'], compartments: ['job_id'], capture_work_sources: ['job_id'], capture_work: ['job_id'], provenance_refs: ['ref_id'], memory_heads: ['record_id'],
+  memory_events: ['event_id', 'record_id'], comparison_peers: [], host_presentations: ['presentation_id', 'operation_id', 'token'],
   presentation_targets: ['presentation_id', 'update_event_id'], pending_operations: ['operation_id'],
   host_operation_delivery: ['operation_id', 'summary_event_id'], activation_batches: ['batch_id'],
   projection_jobs: ['job_id'], host_info_batches: ['batch_id', 'entry_id'], source_units: ['unit_id'],
   source_projection_jobs: ['job_id'], search_documents: ['unit_id'], search_projection_jobs: [],
   feedback_events: ['feedback_id'], verification_runs: ['run_id', 'record_id'], conflict_sets: ['conflict_set_id'],
-  conflict_members: ['conflict_set_id'], evolution_proposals: ['proposal_id'], verification_evidence: ['run_id'],
+  conflict_members: ['conflict_set_id'], evolution_proposals: ['proposal_id'], verification_evidence: ['run_id'], verification_source_units: ['run_id'],
   proposal_evidence: ['proposal_id'], proposal_source_units: ['proposal_id'],
   request_runs: ['run_id'], request_events: ['event_id', 'run_id'], request_assemblies: ['assembly_id', 'run_id'],
   request_attempts: ['attempt_id', 'run_id'],
 };
 
 type Row = Record<string, SQLInputValue>;
-type InterruptedTool = { declaration: string; name: string; success: boolean; modelResult: string; source: SourceAck };
+type InterruptedTool = { producer: 'agent' | 'capture'; declaration: string; name: string; success: boolean; modelResult: string; source: SourceAck };
 export interface PurgeCarrierEntry { id: string; value: unknown; hash: string; source?: SourceAck; content?: string }
 export interface PurgeCarrier {
   role: 'source' | 'owner-info' | 'receiver' | 'project-output'; file: BoundFile; hash: string; bytes: number;
@@ -886,7 +887,7 @@ function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected:
     }
     for (const row of runs.values()) if (ownedIntents.has(row.intent_event_id)) ledgerRuns.add(String(row.run_id));
     for (const row of rows.get('capture_jobs')!) {
-      const job = JSON.parse(String(row.payload)), assignment = work.get(row.job_id), run = runs.get(assignment?.run_id);
+      const job = JSON.parse(String(row.payload)), assignment = work.get(row.job_id), run = assignment && runs.get(assignment.run_id);
       if (run?.owner_kind === 'job' && run.owner_id === row.job_id && (recordIds.has(assignment!.record_id!)
         || attributed(job.source) || job.range?.some(attributed))) ledgerRuns.add(String(run.run_id));
     }
@@ -917,7 +918,7 @@ function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected:
       if (locators.has(tool.declaration)) { locators.add(locator); continue; }
       if (!tool.success) continue;
       if (tool.name === 'source.search' || tool.name === 'source.expand') {
-        if (returnedTargetSource(tool.name, tool.modelResult, evidence, locators, publications, tool.source, 'agent')) locators.add(locator);
+        if (returnedTargetSource(tool.name, tool.modelResult, evidence, locators, publications, tool.source, tool.producer)) locators.add(locator);
       } else if (tool.name === 'memory.search') {
         const page = JSON.parse(tool.modelResult);
         check(Array.isArray(page.results), 'purge-source-evidence-gap');
@@ -1084,6 +1085,8 @@ function assertPurgeSchema(db: DatabaseSync, ddl: string, tables: string[]): voi
     'purge-unregistered-database-reference');
 }
 
+const clearAttemptOnRedaction = ['agent/event@v1', 'capture/step@v1'] as const;
+
 export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCarrier[], backups: SnapshotCleanupManifest[], ddl: string, sources: BoundSource[], ruleLines: ReadonlyMap<string, string> = new Map()): PurgePlan {
   const tables = db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
     .all().map(row => String(row.name));
@@ -1115,10 +1118,8 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
   for (const task of db.prepare('SELECT task_id FROM intent_tasks').all()) if (allSources.has(String(task.task_id)))
     qualifiedSources.set(String(task.task_id), allSources.get(String(task.task_id))!);
   for (const [table, tableRows] of rows) for (const column of identities[table] ?? []) {
-    // Job and attempt IDs deliberately name their archived output. Other object
-    // kinds cannot acquire a source event merely by sharing its UUID.
-    if (column === 'job_id' && ['capture_jobs', 'capture_work', 'compartments'].includes(table)
-      || table === 'request_attempts' && column === 'attempt_id') continue;
+    // Only an attempt directly names its archived response. A job ID is not its body address.
+    if (table === 'request_attempts' && column === 'attempt_id') continue;
     for (const row of tableRows) if (typeof row[column] === 'string' && allSources.has(row[column] as string))
       qualifiedSources.set(row[column] as string, allSources.get(row[column] as string)!);
   }
@@ -1176,7 +1177,30 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
         if (!entry?.content) continue;
         const result = JSON.parse(entry.content);
         if (result.callId !== call.callId || typeof result.modelResult !== 'string' || !['success', 'failure'].includes(result.outcome)) continue;
-        interruptedTools.set(ack.locator, { declaration: declaration.locator, name: call.name, success: result.outcome === 'success', modelResult: result.modelResult, source: ack });
+        interruptedTools.set(ack.locator, { producer: 'agent', declaration: declaration.locator, name: call.name, success: result.outcome === 'success', modelResult: result.modelResult, source: ack });
+        producers.set(ack.locator, String(row.run_id));
+      }
+    }
+  }
+  for (const row of rows.get('request_events')!) {
+    if (row.step_phase !== 'verifier' || row.step_kind !== 'response' || row.step_outcome !== 'response') continue;
+    const step = JSON.parse(String(row.payload)), declaration = exactSource(step.source, allSources);
+    if (!declaration || declaration.eventId !== row.attempt_id || declaration.binding.sessionId !== row.source_owner) continue;
+    const raw = sourceBodies.get(declaration.locator);
+    if (!raw) continue;
+    for (const call of JSON.parse(raw).calls) {
+      const id = captureToolEventId(declaration.eventId, call.id);
+      for (const ack of allSources.get(id) ?? []) {
+        if (!sameBinding(ack.binding, declaration.binding) || producers.has(ack.locator)) continue;
+        const entry = toolEntries.get(ack.locator);
+        const witness = rows.get('source_appends')!.find(w => w.source_owner === ack.binding.sessionId && w.source_event_id === id);
+        check(entry?.content && witness?.status === 'durable' && sha256(String(witness.payload)) === witness.payload_hash
+          && exactSource(JSON.parse(String(witness.payload)), allSources)?.locator === ack.locator, 'purge-source-evidence-gap');
+        const result = JSON.parse(entry.content);
+        check(result.schema === 'capture-tool@1' && result.callId === call.id && result.argumentsHash === sha256(JSON.stringify(call.arguments))
+          && typeof result.modelResult === 'string' && ['success','failure'].includes(result.outcome), 'purge-source-evidence-gap');
+        interruptedTools.set(ack.locator, { producer: 'capture', declaration: declaration.locator, name: call.name,
+          success: result.outcome === 'success', modelResult: result.modelResult, source: ack });
         producers.set(ack.locator, String(row.run_id));
       }
     }
@@ -1350,7 +1374,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
       selectedRows.add(key); (selected.get(table) ?? selected.set(table, []).get(table)!).push(row); changed = true;
       for (const column of identities[table] ?? []) if (typeof row[column] === 'string') tokens.add(row[column] as string);
       for (const [column, value] of Object.entries(row)) {
-        if (['task_hash', 'authority_hash'].includes(column) || table === 'verification_runs' && column === 'evidence_hash') continue;
+        if (['task_hash', 'authority_hash', 'budget_hash'].includes(column) || table === 'verification_runs' && column === 'evidence_hash') continue;
         // Erase shared request digests with the selected row. Follow explicit run
         // identities and actual data references to determine the deletion scope.
         if ((PURGE_DATABASE_INVENTORY.ledger as readonly string[]).includes(table)
@@ -1695,6 +1719,7 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
     if (!item) { item = { table, count: 0, rows: [] }; database.push(item); }
     for (const row of rotating) {
       const rowid = Number(row._rowid), existing = item.rows.find(r => r.rowid === rowid);
+      if (existing && table === 'request_events' && clearAttemptOnRedaction.some(kind => kind === row.kind)) continue;
       if (existing) existing.action = 'redact-and-rotate-attempt';
       else item.rows.push({ rowid, hash: sha256(JSON.stringify(row)), action: 'rotate-attempt' });
     }
@@ -1741,6 +1766,10 @@ function contentDependencies(table: string, row: Row) {
     const { publicationReceipt, ...binding } = JSON.parse(String(row.binding_json));
     return { ...row, binding_json: JSON.stringify(binding) };
   }
+  if (table === 'request_runs' || table === 'capture_work') {
+    const { budget_hash, ...dependencies } = row;
+    return dependencies;
+  }
   if (table !== 'verification_runs') return row;
   const { evidence_hash, ...dependencies } = row;
   return dependencies;
@@ -1763,6 +1792,12 @@ function safeOwnerReceipt(row: Row): boolean {
 /** Only called inside the Store's exclusive, approved privacy transaction. No filesystem writes. */
 export function applyLogicalPurge(db: DatabaseSync, plan: PurgePlan): void {
   db.exec('PRAGMA defer_foreign_keys=ON');
+  // A controlled delete and FTS rebuild must not invalidate surviving publications
+  // or clear damage that was already present before the purge.
+  const cleanProjects = new Set((plan.selected.get('search_documents') ?? [])
+    .filter(row => row.owner_kind !== 'memory').map(row => String(row.project_id)));
+  for (const id of cleanProjects)
+    if (db.prepare('SELECT 1 FROM source_projection_health WHERE project_id=? AND dirty=1').get(id)) cleanProjects.delete(id);
   for (const row of plan.selected.get('intent_events') ?? [])
     db.prepare("UPDATE intent_tasks SET content_state='purged' WHERE task_id=? AND content_state='intact'").run(row.intent_id!);
   for (const row of plan.detachBatches) {
@@ -1776,17 +1811,31 @@ export function applyLogicalPurge(db: DatabaseSync, plan: PurgePlan): void {
       if (table === 'memory_events' && safeOwnerReceipt(row)) {
         db.prepare(`UPDATE memory_events SET record_id=NULL,seq=NULL,revision_id=NULL,before_snapshot=NULL,after_snapshot=NULL,
           request_hash=NULL,origin_host_id=NULL,origin_seq=NULL,batch_id=NULL,target_event_id=NULL,payload=NULL,payload_hash=NULL,
+          verification_run_id=NULL,comparison_origin_id=NULL,comparison_relation=NULL,same_claim_candidate_id=NULL,
+          same_claim_candidate_head_id=NULL,replacement_peer_id=NULL,replacement_peer_head_id=NULL,
+          comparison_job_id=NULL,comparison_peer_id=NULL,comparison_peer_revision_id=NULL,comparison_peer_head_id=NULL,
+          comparison_peer_index=NULL,comparison_next_relation=NULL,
+          comparison_event_id=NULL,duplicate_of=NULL,superseded_by=NULL,feedback_id=NULL,lane=NULL,automatic=0,
           source_event_id=NULL,batch_ordinal=NULL,operation_id=NULL WHERE rowid=?`).run(row._rowid!);
       } else db.prepare(`DELETE FROM ${table} WHERE rowid=?`).run(row._rowid!);
     }
   }
   for (const run of plan.selected.get('request_runs') ?? []) {
-    db.prepare(`UPDATE request_events SET payload=NULL,hash=NULL WHERE run_id=?`).run(run.run_id!);
+    // Keep the model ledger link for subsequent attempt rotation, not the response or capture output links.
+    db.prepare(`UPDATE request_events SET payload=NULL,hash=NULL,attempt_id=CASE WHEN kind IN (?,?) THEN NULL ELSE attempt_id END,
+      agent_kind=NULL,agent_terminal=NULL,response_stop=NULL,
+      assembly_id=NULL,input_tokens=NULL,output_tokens=NULL,finish_reason=NULL,
+      step_phase=NULL,step_kind=NULL,step_outcome=NULL,step_claim_head_id=NULL,step_call_id=NULL,step_fallback_ordinal=NULL,
+      agent_route=NULL,file_observed=NULL,tool_outcome=NULL,source_owner=NULL,
+      source_event_id=NULL,discovery_grant_id=NULL,cache_epoch=NULL,guidance_only=NULL,reconciliation=NULL WHERE run_id=?`)
+      .run(...clearAttemptOnRedaction, run.run_id!);
     db.prepare(`UPDATE request_assemblies SET route=NULL,model=NULL,policy_hash=NULL,estimator=NULL,identity_hash=NULL,
       payload_hash=NULL,budget=NULL,sources=NULL,used_memories=NULL,intent_event_id=NULL,intent_hash=NULL,zones=NULL,
-      selection=NULL,degradation=NULL,claim_head_event_id=NULL,context=NULL WHERE run_id=?`).run(run.run_id!);
+      selection=NULL,degradation=NULL,claim_head_event_id=NULL,context=NULL,capture_phase=NULL,fallback_ordinal=NULL WHERE run_id=?`).run(run.run_id!);
     db.prepare('UPDATE request_attempts SET payload_hash=NULL,encoding=NULL,hash_algorithm=NULL,adapter_version=NULL WHERE run_id=?').run(run.run_id!);
-    db.prepare(`UPDATE request_runs SET state='sealed',redacted=1,budget='{}',authorization_id='',
+    db.prepare(`UPDATE request_runs SET state='sealed',redacted=1,budget='{}',budget_hash=NULL,
+      context_limit=NULL,output_reserve=NULL,safety_margin=NULL,max_model_attempts=NULL,max_tool_calls=NULL,
+      max_total_tokens=NULL,wall_clock_ms=NULL,tool_timeout_ms=NULL,authorization_id='',
       intent_event_id=NULL,intent_hash=NULL,related_run_id=NULL WHERE run_id=?`).run(run.run_id!);
     db.prepare("UPDATE execution_streams SET redacted=1,authorization_id=CASE WHEN owner_kind='session' THEN authorization_id ELSE '' END WHERE stream_id=?").run(run.stream_id!);
     if (run.owner_kind === 'job' && plan.tokens.has(String(run.owner_id))) {
@@ -1825,12 +1874,14 @@ export function applyLogicalPurge(db: DatabaseSync, plan: PurgePlan): void {
     check(applied, 'purge-database-postcondition-failed');
   }
   db.exec("INSERT INTO search_fts(search_fts) VALUES ('rebuild')");
+  for (const id of cleanProjects) db.prepare('UPDATE source_projection_health SET dirty=0 WHERE project_id=?').run(id);
   for (const run of plan.selected.get('request_runs') ?? []) {
     check(db.prepare("SELECT 1 FROM request_runs WHERE run_id=? AND redacted=1 AND state='sealed' AND budget='{}' AND authorization_id='' AND intent_hash IS NULL AND intent_event_id IS NULL AND related_run_id IS NULL").get(run.run_id!), 'purge-database-postcondition-failed');
     check(!db.prepare('SELECT 1 FROM request_events WHERE run_id=? AND (payload IS NOT NULL OR hash IS NOT NULL)').get(run.run_id!), 'purge-database-postcondition-failed');
     check(!db.prepare('SELECT 1 FROM request_attempts WHERE run_id=? AND (payload_hash IS NOT NULL OR encoding IS NOT NULL OR hash_algorithm IS NOT NULL OR adapter_version IS NOT NULL)').get(run.run_id!), 'purge-database-postcondition-failed');
     check(!db.prepare(`SELECT 1 FROM request_assemblies WHERE run_id=? AND (sources IS NOT NULL OR used_memories IS NOT NULL
       OR payload_hash IS NOT NULL OR identity_hash IS NOT NULL OR claim_head_event_id IS NOT NULL OR context IS NOT NULL
+      OR capture_phase IS NOT NULL OR fallback_ordinal IS NOT NULL
       OR selection IS NOT NULL OR zones IS NOT NULL OR intent_hash IS NOT NULL OR intent_event_id IS NOT NULL)`).get(run.run_id!), 'purge-database-postcondition-failed');
   }
   check(db.prepare('PRAGMA foreign_key_check').all().length === 0, 'purge-database-postcondition-failed');

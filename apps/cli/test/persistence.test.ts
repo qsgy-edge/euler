@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { rmSync, writeFileSync, readFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -166,6 +167,25 @@ test('verification keeps session evidence local and admits only explicit workspa
       }
     }
   } finally { for (const probe of [third, second, peer, first]) probe!.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
+});
+
+test('rejecting an obsolete archive identity format preserves the interrupted store and WAL', t => {
+  const sandbox = createSandbox();
+  t.after(() => rmSync(sandbox.root, { recursive: true, force: true }));
+  const file = resourcesOf(sandbox).store.path;
+  const interrupted = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { DatabaseSync } from 'node:sqlite';
+    const db = new DatabaseSync(process.argv[1]);
+    db.exec("DROP TRIGGER immutable_schema_meta_update; UPDATE schema_meta SET ddl_hash='obsolete'");
+    process.kill(process.pid, 'SIGKILL');
+  `, file], { encoding: 'utf8' });
+  assert.ifError(interrupted.error);
+  assert.ok(interrupted.signal === 'SIGKILL' || interrupted.status === 1, interrupted.stderr);
+  const main = readFileSync(file), wal = readFileSync(file + '-wal');
+  assert.ok(wal.length > 0);
+  assert.throws(() => openProbe(sandbox), /store-schema-identity-mismatch/);
+  assert.deepEqual(readFileSync(file), main);
+  assert.deepEqual(readFileSync(file + '-wal'), wal);
 });
 
 test('unknown schema and another app identity are rejected, and high-frequency filters use declared indexes', () => {

@@ -110,7 +110,10 @@ for (const relationship of ['verification-record', 'verification-revision', 'rol
         // Deliberately bypass only the writer guard to test the independent SQL relationship.
         db.function('euler_store_writer', () => 1);
         assert.throws(() => db.prepare(`INSERT INTO memory_events
-          SELECT ?,record_id,seq+100,'rollback',revision_id,before_snapshot,after_snapshot,?,origin_host_id,origin_seq+100,NULL,?,payload,payload_hash,source_event_id,created_at,NULL,NULL,NULL,NULL,NULL
+          (event_id,record_id,seq,kind,revision_id,before_snapshot,after_snapshot,request_hash,origin_host_id,origin_seq,
+            target_event_id,payload,payload_hash,source_event_id,created_at)
+          SELECT ?,record_id,seq+100,'rollback',revision_id,before_snapshot,after_snapshot,?,origin_host_id,origin_seq+100,
+            ?,payload,payload_hash,source_event_id,created_at
           FROM memory_events WHERE event_id=?`).run(randomUUID(), randomUUID(), other.record.headEventId, c.record.headEventId), /FOREIGN KEY/);
       }
     } finally { db.close(); probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }

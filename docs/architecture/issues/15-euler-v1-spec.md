@@ -120,7 +120,7 @@ v1 不加正文加密或 SQLCipher；依赖本地用户权限、秘密禁止进�
 
 scope 为 logical project、可选扁平 workspace、personal；每 project 最多一个 workspace，membership 必须显式。`applies_to` 独立表达 agent/platform/component 条件。Project 由 intent、manifest、真实 resource owner 解析；未明确时保留 session-local unresolved candidate，不因路径推断 durable scope。跨 scope 泛化创建带 derived-from 的新版本，不原地扩大旧 scope。
 
-标准 UUID 为外部稳定 ID，本地 stream 使用连续 seq/唯一约束；跨宿主保留 event ID、origin host/seq，不用机器时间作全局最新胜者。Revision 正文与 event 不原地改写，事务更新可重建 current head；每次 head/资格字段变化都以已有新 event 的 ID 更新 `head_event_id`，无 active head 也保留最后变更身份。Rollback 恢复旧 revision 与业务字段，但 head_event_id 指向新 revocation，不回到旧身份；纯曝光/no-op 不改变它。所有 mutation preview/CAS 比较完整 snapshot 与当次 head_event_id，既不额外建版本计数器，也不因恢复同样正文而新建 revision。仅保存必要 provenance、conflict、supersession 与 scope 关系，不引入通用图或主题 taxonomy。
+外部稳定 ID 遵循 [10 §9](10-choose-storage-projections.md)：独立对象和主事件分配随机 UUIDv4，幂等归档子事件按用途和持久操作身份派生 UUIDv8。重放不分配新地址，事件 ID 不替代来源归属校验。本地 stream 使用连续 seq/唯一约束；跨宿主保留 event ID、origin host/seq，不用机器时间作全局最新胜者。Revision 正文与 event 不原地改写，事务更新可重建 current head；每次 head/资格字段变化都以已有新 event 的 ID 更新 `head_event_id`，无 active head 也保留最后变更身份。Rollback 恢复旧 revision 与业务字段，但 head_event_id 指向新 revocation，不回到旧身份；纯曝光/no-op 不改变它。所有 mutation preview/CAS 比较完整 snapshot 与当次 head_event_id，既不额外建版本计数器，也不因恢复同样正文而新建 revision。仅保存必要 provenance、conflict、supersession 与 scope 关系，不引入通用图或主题 taxonomy。
 
 ### I05. Capture、模型职责与 cooperative worker
 

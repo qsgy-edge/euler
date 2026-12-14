@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { rmSync } from 'node:fs';
 import { setTimeout } from 'node:timers/promises';
 import test from 'node:test';
-import { CaptureRun, DEFAULT_BUDGET } from '@euler/core';
+import { CaptureRun, DEFAULT_BUDGET, sourceEventId } from '@euler/core';
 import { createSandbox } from '../src/sandbox.ts';
 import { openProbe } from '../src/probe.ts';
 
@@ -31,7 +31,7 @@ for (const point of ['after-raw','before-send','after-send','after-reply','after
           assert.equal(probe.store.readCompartment(probe.activity, job.jobId).body.summary, 'Synthetic result retained.'); return;
         }
         if (point === 'after-body') {
-          const orphan = probe.archive.lookup(job.jobId)!; assert.ok(orphan);
+          const orphan = probe.archive.lookup(sourceEventId('historian-body', job.jobId))!; assert.ok(orphan);
           assert.equal(probe.store.isCaptureOutput(probe.activity, orphan), true, 'unpublished derived body must not become raw evidence');
           assert.throws(() => probe.store.readCompartment(probe.activity, job.jobId), /compartment-unavailable/);
         }

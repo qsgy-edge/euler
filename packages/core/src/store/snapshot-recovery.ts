@@ -14,13 +14,7 @@ export interface SnapshotRecoveryReceipt {
 }
 // These are internal read witnesses, separate from the content-free owner receipt.
 interface SourceReadCoverage { local: string[]; restricted: string[]; projectId: string | null; prefix?: { bytes: number; key: string } }
-// Legacy arrays did not certify report dependencies or the project of a post-bind entry.
-export type RecoverySourceReads = Record<string, SourceReadCoverage | string[]>;
-type StoredRecovery = { receipt: SnapshotRecoveryReceipt; sourceReads?: RecoverySourceReads };
-function readLegacyCoverage(row: Record<string, unknown>): RecoverySourceReads {
-  check(row.digest === sha256(JSON.stringify([row.operation_id, row.coverage])), 'snapshot-recovery-evidence-gap');
-  return JSON.parse(String(row.coverage));
-}
+export type RecoverySourceReads = Record<string, SourceReadCoverage>;
 
 export function recoverySessionDigest(op: unknown, session: unknown, project: unknown, bytes: unknown, key: unknown) {
   return sha256(JSON.stringify([op, session, project, bytes, key]));
@@ -45,32 +39,22 @@ function sessionReads(db: DatabaseSync, operationId: string, sessionId: string, 
   return coverage;
 }
 
-// Arrays in older plans certify neither local reads nor publication dependencies.
-function normalizedReads(reads: RecoverySourceReads = {}) {
+function normalizedReads(reads: RecoverySourceReads) {
   return Object.fromEntries(Object.keys(reads).sort().map(id => {
     const entry = reads[id]!;
-    if (Array.isArray(entry)) return [id, { local: [], restricted: [], projectId: null }];
     return [id, { local: [...new Set(entry.local)].sort(), restricted: [...new Set(entry.restricted)].sort(),
       projectId: entry.projectId, ...(entry.prefix ? { prefix: { bytes: entry.prefix.bytes, key: entry.prefix.key } } : {}) }];
   })) as Record<string, SourceReadCoverage>;
 }
 
-export function recoveryReadDigest(reads?: RecoverySourceReads) {
+export function recoveryReadDigest(reads: RecoverySourceReads) {
   return sha256(JSON.stringify(normalizedReads(reads)));
 }
 
-// Older prepared operations may have classified less of the archive. Intersect
-// with their ceiling only after independently classifying the frozen bytes.
-export function limitLegacyReadCoverage(reads: RecoverySourceReads, ceiling: RecoverySourceReads, originalStoreSchemaVersion?: number) {
+// An installed recovery's read set is an upper bound, not a grant.
+export function limitRecoveryReadCoverage(reads: RecoverySourceReads, ceiling: RecoverySourceReads) {
   const limits = normalizedReads(ceiling);
   for (const [id, entry] of Object.entries(normalizedReads(reads))) {
-    const listed = ceiling[id];
-    if (originalStoreSchemaVersion === 34 && Array.isArray(listed)) {
-      // The old list supplies membership only. Scope and binding come from the frozen archive.
-      const keys = new Set(listed), local = entry.local.filter(key => keys.has(key));
-      reads[id] = { local, restricted: [], projectId: local.length ? entry.projectId : null };
-      continue;
-    }
     const limit = limits[id];
     const local = new Set(limit?.local), restricted = new Set(limit?.restricted);
     reads[id] = { projectId: entry.projectId === limit?.projectId ? entry.projectId : null,
@@ -103,26 +87,13 @@ export function writeRecoveryReads(db: DatabaseSync, operationId: string, reads:
   }
 }
 
-function checkedEvent(operationId: string, bytes: string, digest: unknown, legacy = false): StoredRecovery {
+function checkedEvent(operationId: string, bytes: string, digest: unknown): SnapshotRecoveryReceipt {
   check(sha256(bytes) === digest, 'snapshot-recovery-evidence-gap');
-  const value = JSON.parse(bytes);
-  const receipt = legacy && 'receipt' in value ? value.receipt : value;
+  const receipt = JSON.parse(bytes);
   check(Object.keys(receipt).sort().join(',') === 'createdAt,operationId,outcome,schema' && receipt.operationId === operationId
     && receipt.schema === 'store/recovered-from-snapshot@v1' && receipt.outcome === 'recovered_with_gap'
     && typeof receipt.createdAt === 'string', 'snapshot-recovery-evidence-gap');
-  return legacy ? { receipt, sourceReads: value.sourceReads } : { receipt };
-}
-
-function storedRecovery(db: DatabaseSync, operationId: string, bytes: string, digest: unknown): StoredRecovery {
-  const version = db.prepare('PRAGMA user_version').get()!.user_version;
-  const event = checkedEvent(operationId, bytes, digest, version === 34);
-  if (version === 34) return event;
-  const { receipt } = event;
-  if (Number(version) < 37) {
-    const row = db.prepare('SELECT * FROM store_recovery_reads WHERE operation_id=?').get(operationId);
-    return row ? { receipt, sourceReads: readLegacyCoverage(row) } : { receipt };
-  }
-  return { receipt, sourceReads: storedReads(db, operationId) };
+  return receipt;
 }
 // Only the private stage is replaced. In particular a wider historical read scope in
 // the selected snapshot may never override the current recovery control history.
@@ -131,13 +102,9 @@ export function copyRecoveryHistory(current: DatabaseSync, stage: DatabaseSync) 
   stage.function('euler_purge_writer', () => 1);
   try { stage.exec('DELETE FROM store_owner_issues; DELETE FROM store_recovery_owner_seals; DELETE FROM store_recovered_owners; DELETE FROM store_recovery_reads; DELETE FROM store_recovery_sessions; DELETE FROM store_recovery_events'); }
   finally { stage.function('euler_purge_writer', () => 0); }
-  const wrappedReceipts = current.prepare('PRAGMA user_version').get()!.user_version === 34;
-  for (const row of current.prepare('SELECT * FROM store_recovery_events ORDER BY rowid').all()) {
-    const id = String(row.operation_id), bytes = String(row.receipt);
-    const { receipt } = checkedEvent(id, bytes, row.digest, wrappedReceipts);
-    const canonical = 'receipt' in JSON.parse(bytes) ? JSON.stringify(receipt) : bytes;
-    stage.prepare('INSERT INTO store_recovery_events VALUES (?,?,?,?)').run(id, canonical, sha256(canonical), row.purged_owners_hash!);
-  }
+  const insert = stage.prepare('INSERT INTO store_recovery_events VALUES (?,?,?,?)');
+  for (const row of current.prepare('SELECT * FROM store_recovery_events ORDER BY rowid').all())
+    insert.run(row.operation_id!, row.receipt!, row.digest!, row.purged_owners_hash!);
   for (const row of current.prepare('SELECT * FROM store_recovered_owners').all())
     sealRecoveryOwner(stage, String(row.kind), String(row.owner_id), String(row.operation_id));
 }
@@ -174,7 +141,7 @@ export function ownerRecoveryReceipt(db: DatabaseSync, kind: string, id: string)
   }
   const event = db.prepare('SELECT receipt,digest FROM store_recovery_events WHERE operation_id=?').get(marker.operation_id!);
   check(event, 'snapshot-recovery-evidence-gap');
-  return checkedEvent(String(marker.operation_id), String(event.receipt), event.digest).receipt;
+  return checkedEvent(String(marker.operation_id), String(event.receipt), event.digest);
 }
 
 export function recoveryReadKey(operationId: string, sessionId: string, hash: string): string {
@@ -184,7 +151,7 @@ export function recoveryReadKey(operationId: string, sessionId: string, hash: st
 export function readRecoveryPlanMetadata(row: Record<string, unknown>): SnapshotRecoveryPlan {
   check(sha256(String(row.payload)) === row.digest, 'snapshot-recovery-evidence-gap');
   const plan = JSON.parse(String(row.payload)) as SnapshotRecoveryPlan;
-  check(plan.operationId === row.operation_id && plan.snapshot.id === row.snapshot_id
+  check(!('sourceReads' in plan) && plan.operationId === row.operation_id && plan.snapshot.id === row.snapshot_id
     && plan.receipt.operationId === plan.operationId && plan.receipt.schema === 'store/recovered-from-snapshot@v1'
     && plan.receipt.outcome === 'recovered_with_gap' && Array.isArray(plan.owners) && Array.isArray(plan.sources), 'snapshot-recovery-evidence-gap');
   for (const owner of plan.owners) {
@@ -195,20 +162,16 @@ export function readRecoveryPlanMetadata(row: Record<string, unknown>): Snapshot
 }
 
 export function recoveryReceipts(db: DatabaseSync): Map<string, SnapshotRecoveryReceipt> {
-  const version = Number(db.prepare('PRAGMA user_version').get()!.user_version);
   const latest = db.prepare('SELECT operation_id FROM store_recovery_events ORDER BY rowid DESC LIMIT 1').get()?.operation_id;
-  if (version >= 38) check(!db.prepare('SELECT 1 FROM store_recovery_sessions WHERE operation_id IS NOT ? LIMIT 1').get(latest ?? null), 'snapshot-recovery-evidence-gap');
+  check(!db.prepare('SELECT 1 FROM store_recovery_sessions WHERE operation_id IS NOT ? LIMIT 1').get(latest ?? null), 'snapshot-recovery-evidence-gap');
   const expected = new Map<string, Set<string>>(), receipts = new Map<string, SnapshotRecoveryReceipt>();
   for (const row of db.prepare(`SELECT r.*,e.receipt AS recovery_receipt,e.digest AS recovery_digest
     FROM store_restores r JOIN store_recovery_events e ON e.operation_id=r.operation_id`).all()) {
     const plan = readRecoveryPlanMetadata(row);
-    const saved = storedRecovery(db, plan.operationId, String(row.recovery_receipt), row.recovery_digest);
-    let matches: boolean;
-    if (version >= 38) matches = plan.sourceReads === undefined && (plan.operationId !== latest || plan.readSetDigest === recoveryReadDigest(saved.sourceReads));
-    else if (version === 37) matches = recoveryReadDigest(plan.sourceReads) === recoveryReadDigest(saved.sourceReads);
-    else matches = JSON.stringify(plan.sourceReads) === JSON.stringify(saved.sourceReads);
-    check(JSON.stringify(plan.receipt) === JSON.stringify(saved.receipt) && matches,
-      'snapshot-recovery-evidence-gap');
+    const receipt = checkedEvent(plan.operationId, String(row.recovery_receipt), row.recovery_digest);
+    const reads = storedReads(db, plan.operationId);
+    check(JSON.stringify(plan.receipt) === JSON.stringify(receipt)
+      && (plan.operationId !== latest || plan.readSetDigest === recoveryReadDigest(reads)), 'snapshot-recovery-evidence-gap');
     receipts.set(plan.operationId, plan.receipt);
     for (const owner of plan.owners) {
       const key = `${owner.kind}/${owner.ownerId}`;
@@ -219,11 +182,11 @@ export function recoveryReceipts(db: DatabaseSync): Map<string, SnapshotRecovery
   for (const row of db.prepare(`SELECT * FROM store_recovery_events e WHERE NOT EXISTS
     (SELECT 1 FROM store_restores r WHERE r.operation_id=e.operation_id)`).all()) {
     const owners = db.prepare('SELECT kind,owner_id FROM store_recovered_owners WHERE operation_id=? ORDER BY kind,owner_id').all(row.operation_id!);
-    check(row.purged_owners_hash !== null && row.purged_owners_hash === sha256(JSON.stringify(owners))
-      && sha256(String(row.receipt)) === row.digest, 'snapshot-recovery-evidence-gap');
-    const { receipt } = storedRecovery(db, String(row.operation_id), String(row.receipt), row.digest);
-    check(receipt.schema === 'store/recovered-from-snapshot@v1' && receipt.operationId === row.operation_id
-      && receipt.outcome === 'recovered_with_gap', 'snapshot-recovery-evidence-gap');
+    check(row.purged_owners_hash !== null && row.purged_owners_hash === sha256(JSON.stringify(owners)),
+      'snapshot-recovery-evidence-gap');
+    const receipt = checkedEvent(String(row.operation_id), String(row.receipt), row.digest);
+    // A purged plan no longer has a full read-set digest; surviving entries still have individual proofs.
+    storedReads(db, receipt.operationId);
     receipts.set(receipt.operationId, receipt);
     for (const owner of owners) {
       const key = `${String(owner.kind)}/${String(owner.owner_id)}`, operations = expected.get(key) ?? new Set<string>();
@@ -236,57 +199,38 @@ export function recoveryReceipts(db: DatabaseSync): Map<string, SnapshotRecovery
     check(expected.get(key)?.has(operationId), 'snapshot-recovery-evidence-gap');
     result.set(key, receipts.get(operationId)!);
   }
-  if (version >= 39) {
-    const issued = new Set<string>();
-    for (const issue of db.prepare('SELECT * FROM store_owner_issues').all()) {
-      const key = `${issue.kind}/${issue.owner_id}`;
-      check(issue.operation_id === latest && issue.digest === ownerIssueDigest(String(issue.kind), String(issue.owner_id), String(latest), String(issue.purpose))
-        && !expected.has(key), 'snapshot-recovery-evidence-gap');
-      issued.add(key);
-    }
-    if (latest) {
-      for (const row of db.prepare(`SELECT owner_kind AS kind,owner_id FROM execution_streams WHERE redacted=0 AND owner_kind!='session'
-        UNION SELECT 'job',job_id FROM capture_jobs`).all()) {
-        const key = `${row.kind}/${row.owner_id}`;
-        check(result.has(key) || issued.has(key), 'snapshot-recovery-evidence-gap');
-      }
-      for (const row of db.prepare('SELECT session_id,registered_after_recovery FROM sessions').all())
-        check(result.has('session/' + row.session_id) || row.registered_after_recovery === latest, 'snapshot-recovery-evidence-gap');
-    }
+  const issued = new Set<string>();
+  for (const issue of db.prepare('SELECT * FROM store_owner_issues').all()) {
+    const key = `${issue.kind}/${issue.owner_id}`;
+    check(issue.operation_id === latest && issue.digest === ownerIssueDigest(String(issue.kind), String(issue.owner_id), String(latest), String(issue.purpose))
+      && !expected.has(key), 'snapshot-recovery-evidence-gap');
+    issued.add(key);
   }
-  if (version >= 38) {
-    const seals = db.prepare('SELECT owner_key,operation_id FROM store_recovery_owner_seals').all();
-    check(seals.length === result.size, 'snapshot-recovery-evidence-gap');
-    const byKey = new Map([...result].map(([key, receipt]) => {
-      const [kind, id] = key.split('/');
-      return [recoveryOwnerKey(kind!, id!), receipt.operationId];
-    }));
-    for (const seal of seals) check(byKey.get(String(seal.owner_key)) === seal.operation_id, 'snapshot-recovery-evidence-gap');
+  if (latest) {
+    for (const row of db.prepare(`SELECT owner_kind AS kind,owner_id FROM execution_streams WHERE redacted=0 AND owner_kind!='session'
+      UNION SELECT 'job',job_id FROM capture_jobs`).all()) {
+      const key = `${row.kind}/${row.owner_id}`;
+      check(result.has(key) || issued.has(key), 'snapshot-recovery-evidence-gap');
+    }
+    for (const row of db.prepare('SELECT session_id,registered_after_recovery FROM sessions').all())
+      check(result.has('session/' + row.session_id) || row.registered_after_recovery === latest, 'snapshot-recovery-evidence-gap');
   }
+  const seals = db.prepare('SELECT owner_key,operation_id FROM store_recovery_owner_seals').all();
+  check(seals.length === result.size, 'snapshot-recovery-evidence-gap');
+  const byKey = new Map([...result].map(([key, receipt]) => {
+    const [kind, id] = key.split('/');
+    return [recoveryOwnerKey(kind!, id!), receipt.operationId];
+  }));
+  for (const seal of seals) check(byKey.get(String(seal.owner_key)) === seal.operation_id, 'snapshot-recovery-evidence-gap');
   check(result.size === expected.size, 'snapshot-recovery-evidence-gap');
   return result;
-}
-
-function legacyCoverage(db: DatabaseSync, sessionId: string) {
-  if (!db.prepare("SELECT 1 FROM store_recovered_owners WHERE kind='session' AND owner_id=?").get(sessionId)) {
-    // A missing marker is not proof of a new session. Check the recorded owner set before using normal reads.
-    if (db.prepare('SELECT 1 FROM store_recovery_events LIMIT 1').get()) recoveryReceipts(db);
-    return null;
-  }
-  // Each restore covers every surviving archive. Missing proof in the newest operation cannot fall back to an older grant.
-  const row = db.prepare('SELECT operation_id,receipt,digest FROM store_recovery_events ORDER BY rowid DESC LIMIT 1').get();
-  const entry = row && storedRecovery(db, String(row.operation_id), String(row.receipt), row.digest).sourceReads?.[sessionId];
-  if (row && entry && !Array.isArray(entry)) return { operationId: String(row.operation_id), entry };
-  return { operationId: '', entry: { local: [], restricted: [], projectId: null } as SourceReadCoverage };
 }
 
 // Use the newest operation only. An absent owner marker cannot turn a pre-restore
 // session into a fresh one: new sessions bind their registration to that operation.
 function typedCoverage(db: DatabaseSync, sessionId: string) {
   const latest = db.prepare('SELECT operation_id,receipt,digest FROM store_recovery_events ORDER BY rowid DESC LIMIT 1').get();
-  const owner = Number(db.prepare('PRAGMA user_version').get()!.user_version) >= 38
-    ? ownerRecoveryReceipt(db, 'session', sessionId)
-    : db.prepare("SELECT 1 FROM store_recovered_owners WHERE kind='session' AND owner_id=?").get(sessionId);
+  const owner = ownerRecoveryReceipt(db, 'session', sessionId);
   if (!latest) { check(!owner, 'snapshot-recovery-evidence-gap'); return null; }
   checkedEvent(String(latest.operation_id), String(latest.receipt), latest.digest);
   if (!owner) {
@@ -300,14 +244,13 @@ function typedCoverage(db: DatabaseSync, sessionId: string) {
 }
 
 function previousCoverage(db: DatabaseSync, sessionId: string) {
-  if (Number(db.prepare('PRAGMA user_version').get()!.user_version) < 37) return legacyCoverage(db, sessionId);
   const prior = typedCoverage(db, sessionId);
   if (prior?.witnessed) sessionReads(db, prior.operationId, sessionId, prior.entry);
   return prior;
 }
 
 export function recoveryReadProject(db: DatabaseSync, sessionId: string): string | null {
-  const prior = Number(db.prepare('PRAGMA user_version').get()!.user_version) >= 37 ? typedCoverage(db, sessionId) : legacyCoverage(db, sessionId);
+  const prior = typedCoverage(db, sessionId);
   return prior?.entry.projectId ?? null;
 }
 export function recoveryAllowsRead(db: DatabaseSync, ref: SourceAck, publishedEvidence = false): boolean {
@@ -465,7 +408,7 @@ export function freezeSourceReads(operationId: string, db: DatabaseSync, current
 
 export interface SnapshotRecoveryPlan {
   operationId: string; snapshot: StoreSnapshot; original: BoundFile; stage: BoundFile;
-  originals: SnapshotFile[]; sources: BoundSource[]; readSetDigest?: string; sourceReads?: RecoverySourceReads; controlledFiles: ControlledFile[]; receipt: SnapshotRecoveryReceipt;
+  originals: SnapshotFile[]; sources: BoundSource[]; readSetDigest?: string; controlledFiles: ControlledFile[]; receipt: SnapshotRecoveryReceipt;
   owners: { kind: 'session' | 'job' | 'maintenance' | 'migration'; ownerId: string }[];
 }
 export interface SnapshotRecoveryPreparation {

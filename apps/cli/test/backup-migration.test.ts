@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { ProbeStore } from '@euler/core';
+import { verifyMigration } from './support/backup-migration.ts';
 import { createSandbox, resourcesOf, bindingOf } from '../src/sandbox.ts';
 
 for (const point of ['success', 'before-commit', 'after-commit']) test(`a disposable forward migration has a verified recovery point at ${point}`, () => {
@@ -14,32 +15,42 @@ for (const point of ['success', 'before-commit', 'after-commit']) test(`a dispos
   try {
     const setup = spawnSync(process.execPath, ['apps/cli/src/main.ts', 'run', '--sandbox', sandbox.root], { encoding: 'utf8' });
     assert.equal(setup.status, 0, setup.stderr);
+    const seeded = spawnSync(process.execPath, ['apps/cli/test/support/backup-worker.ts', sandbox.root, 'seed-canonical-state'], { encoding: 'utf8' });
+    assert.equal(seeded.status, 0, seeded.stderr);
     const backup = spawnSync(process.execPath, ['apps/cli/test/support/backup-worker.ts', sandbox.root, 'migration-checkpoint'], { encoding: 'utf8' });
     assert.equal(backup.status, 0, backup.stderr);
     const saved = JSON.parse(backup.stdout).snapshot;
     assert.equal(saved.kind, 'migration');
-    const source = readFileSync(join(saved.directory.path, 'store.sqlite'));
-    const candidate = join(copies, 'candidate.sqlite'); copyFileSync(join(saved.directory.path, 'store.sqlite'), candidate);
+    const snapshotPath = join(saved.directory.path, 'store.sqlite');
+    const source = readFileSync(snapshotPath);
+    const candidate = join(copies, 'candidate.sqlite'); copyFileSync(snapshotPath, candidate);
     const migration = spawnSync(process.execPath, ['apps/cli/test/support/backup-migration-worker.ts', candidate, point], { encoding: 'utf8' });
     assert.equal(migration.error, undefined); assert.doesNotMatch(migration.stderr, /Error:|ERR_/);
-    if (point === 'success') assert.equal(migration.status, 0); else assert.ok(migration.signal === 'SIGKILL' || migration.status !== 0);
+    if (point === 'success') assert.equal(migration.status, 0);
+    else {
+      assert.ok(migration.signal === 'SIGKILL' || migration.status !== 0);
+      assert.deepEqual(JSON.parse(migration.stdout), { event: 'migration-crash', point });
+    }
     const db = new DatabaseSync(candidate);
     try {
-      assert.equal(db.prepare('PRAGMA quick_check').get()!.quick_check, 'ok');
-      assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
-      const version = point === 'before-commit' ? 39 : 40;
-      assert.equal(db.prepare('PRAGMA user_version').get()!.user_version,version);
-      const metadata = db.prepare('SELECT schema_version,ddl_hash FROM schema_meta').get()!;
-      assert.equal(metadata.schema_version,version);
-      assert.ok(String(db.prepare("SELECT sql FROM sqlite_schema WHERE name='schema_meta'").get()!.sql).includes(`CHECK(schema_version=${version})`));
-      if (version === 40) {
-        const schema = db.prepare('SELECT type,name,sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY type,name').all();
-        assert.equal(metadata.ddl_hash,createHash('sha256').update(JSON.stringify(schema)).digest('hex'));
+      verifyMigration(db, snapshotPath, point);
+      if (point === 'success') {
+        db.function('euler_purge_writer', () => 1);
+        db.function('euler_store_writer', () => 1);
+        for (const [table, change] of [
+          ['execution_events', `run_id='${randomUUID()}'`],
+          ['memory_heads', "lifecycle='tombstoned'"],
+        ]) {
+          db.exec('BEGIN');
+          assert.equal(db.prepare(`UPDATE ${table} SET ${change} WHERE rowid=(SELECT min(rowid) FROM ${table})`).run().changes, 1);
+          assert.equal(db.prepare('PRAGMA quick_check').get()!.quick_check, 'ok');
+          assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+          assert.throws(() => verifyMigration(db, snapshotPath, point), new RegExp(`migration changed ${table}`));
+          db.exec('ROLLBACK');
+        }
       }
-      assert.equal(Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='synthetic_migration_probe'").get()), point !== 'before-commit');
-      assert.equal(db.prepare('SELECT count(*) AS n FROM request_attempts').get()!.n, 1);
     } finally { db.close(); }
-    assert.deepEqual(readFileSync(join(saved.directory.path, 'store.sqlite')), source);
+    assert.deepEqual(readFileSync(snapshotPath), source);
     const store = new ProbeStore(resourcesOf(sandbox), sandbox.storeId, bindingOf(sandbox));
     try {
       const coordinator = randomUUID(); store.beginMaintenance(coordinator); assert.equal(store.acquireMaintenance(coordinator).acquired, true);

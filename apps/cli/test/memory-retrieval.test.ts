@@ -1238,6 +1238,37 @@ test('X08: a conflicted claim emits one bounded status without either fact body'
   } finally { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
 });
 
+for (const pending of [1, 33]) test(`memory.search reads through only one bounded local batch (${pending} activations)`, t => {
+  const sandbox = createSandbox(), probe = openProbe(sandbox);
+  const db = new DatabaseSync(`${sandbox.root}/probe.sqlite`, { readOnly: true });
+  t.after(() => { db.close(); probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); });
+  const { store, activity, binding, archive } = probe;
+  for (let n = 0; n < pending; n++) {
+    store.rememberMemory(activity, { input: archive.append(randomUUID(), `记住决定：Atlas marker ${n}`, 'user'), hostInfo: 'durable' });
+  }
+  assert.equal(store.searchMemories(activity, { query: 'Atlas' }).status, 'dirty');
+  const run = new AgentRun(store, activity, { binding, source: archive },
+    { provider: 'fixture', model: 'lookup', route: 'fixture', authNamespace: 'synthetic' }, AGENT_BUDGET);
+  run.receive(randomUUID(), 'Check the earlier marker');
+  const request = run.nextModel()!, attempt = run.startModel(request, request.payload);
+  assert.ok(run.maySend(attempt.attemptId, request.payload));
+  run.finishModel(attempt.attemptId, { text: '', stop: 'tools', calls: [{ id: 'lookup', name: 'memory.search',
+    arguments: { query: 'Atlas' } }] });
+  run.startTool('lookup');
+  const result = run.coreToolResult('lookup')!;
+  assert.equal(result.outcome, 'success', result.modelResult);
+  const page = JSON.parse(result.modelResult);
+  if (pending === 1) {
+    assert.equal(page.status, 'ready');
+    assert.equal(page.results.length, 1);
+    assert.match(page.results[0].record.content, /Atlas marker 0/);
+    assert.equal(store.drainSearchProjection(activity).length, 0);
+  } else {
+    assert.deepEqual([page.status, page.coverage.reason, page.results], ['dirty', 'index-lag', []]);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM search_projection_jobs').get()!.n, 0);
+  }
+});
+
 test('X06/X07: pending projection is not an authoritative empty answer, and rebuild restores results', () => {
   const sandbox = createSandbox();
   const probe = openProbe(sandbox);

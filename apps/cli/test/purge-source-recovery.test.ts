@@ -11,6 +11,7 @@ import { openProbe } from '../src/probe.ts';
 import { openMaintenanceStore } from '../src/backup.ts';
 import { readPurgeCarriers } from '../src/purge.ts';
 import { runBackupCli } from './support/backup-cli.ts';
+import { skipPurgeMutation } from './support/purge-skipped-mutation.ts';
 import { createSandbox, createSessionSandbox, createSandboxSession } from '../src/sandbox.ts';
 import type { Binding } from '@euler/core';
 import { startCli, sendCommand } from '../src/process-driver.ts';
@@ -197,6 +198,17 @@ test('an unrelated purge preserves the restored archive read boundary after clea
       }
     } finally { probe.close(); }
   }
+
+  const auditor = openProbe(sandbox, undefined, undefined, later.binding, undefined, true);
+  try {
+    const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'));
+    try {
+      assert.equal(db.prepare('SELECT 1 FROM store_restores WHERE operation_id=?').get(receipt.operationId), undefined);
+      db.function('euler_purge_writer', () => 1);
+      assert.ok(db.prepare("UPDATE store_recovery_reads SET digest='broken' WHERE operation_id=?").run(receipt.operationId).changes);
+    } finally { db.close(); }
+    assert.throws(() => auditor.store.auditStore(auditor.activity), /snapshot-recovery-evidence-gap/);
+  } finally { auditor.close(); }
 });
 
 for (const [table, mutation] of [['store_recovery_reads', 'DELETE'], ['store_recovery_sessions', 'UPDATE']])
@@ -211,10 +223,10 @@ for (const [table, mutation] of [['store_recovery_reads', 'DELETE'], ['store_rec
     const snapshot = saved.events.find(item => item.event === 'backup-result').snapshot;
     const restored = runBackupCli(sandbox.root, 'restore-snapshot', ['--snapshot', snapshot.id]);
     assert.equal(restored.status, 0, restored.stderr);
-    const store = openMaintenanceStore(sandbox), coordinator = randomUUID(), db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'));
+    const store = openMaintenanceStore(sandbox), coordinator = randomUUID();
     try {
       store.beginMaintenance(coordinator); assert.ok(store.acquireMaintenance(coordinator).acquired);
-      db.exec(`CREATE TRIGGER test_skip BEFORE ${mutation} ON ${table} BEGIN SELECT RAISE(IGNORE); END`);
+      t.after(skipPurgeMutation(table!, mutation!));
       const carriers = () => readPurgeCarriers(sandbox, store, coordinator);
       const preview = store.previewPurge(coordinator, recordId, carriers());
       assert.ok(preview.manifest.database.some(item => item.table === table && item.count > 0));
@@ -223,7 +235,7 @@ for (const [table, mutation] of [['store_recovery_reads', 'DELETE'], ['store_rec
         /purge-database-postcondition-failed/);
       assert.equal(store.purgeStatus(coordinator), null);
       assert.equal(store.previewPurge(coordinator, recordId, carriers()).digest, preview.digest);
-    } finally { db.close(); store.close(); }
+    } finally { store.close(); }
   });
 
 for (const { crash, related, discard, restoreCrash } of [

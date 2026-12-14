@@ -20,6 +20,8 @@ for (const local of [true, false]) test(`legacy absence is usable only for a pro
     const assembly = local ? localAssembly : probe.store.appendRequestAssembly(probe.activity, {
       ...localAssembly, route: 'http://127.0.0.1/v1', payload: turn.payload,
     });
+    if (!local) assert.throws(() => probe.store.startRequestAttempt(probe.activity, { runId, assemblyId: assembly.assemblyId,
+      payloadHash: assembly.payloadHash, byteLength: assembly.byteLength, adapterVersion: 'local-counting@1' }), /invalid-attempt/);
     const attempt = probe.store.startRequestAttempt(probe.activity, { runId, assemblyId: assembly.assemblyId,
       payloadHash: assembly.payloadHash, byteLength: assembly.byteLength, adapterVersion: API_VERSION });
     probe.store.sealRequestRun(probe.activity, runId);
@@ -35,7 +37,9 @@ for (const local of [true, false]) test(`legacy absence is usable only for a pro
     const fixture = new DatabaseSync(join(sandbox.root, 'probe.sqlite'));
     try {
       fixture.function('euler_store_writer', () => 1);
-      fixture.prepare('INSERT INTO request_events VALUES (?,?,?,?,?,?,?,?,?)').run(randomUUID(), runId, ledger.events.length + 1,
+      fixture.prepare(`INSERT INTO request_events
+        (event_id,run_id,seq,kind,attempt_id,activity_id,created_at,payload,hash,reconciliation)
+        VALUES (?,?,?,?,?,?,?,?,?,'not-received')`).run(randomUUID(), runId, ledger.events.length + 1,
         kind, attempt.attemptId, probe.activity.id, reconciledAt, payload, sha256(payload));
     } finally { fixture.close(); }
     const before = probe.store.requestStatus(probe.activity, runId);

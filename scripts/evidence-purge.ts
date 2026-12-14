@@ -36,9 +36,16 @@ for (const scenario of fixture.cases) {
   const cli = (name: string, command: string, args: string[] = [], expected = 0) =>
     run(name, ['apps/cli/src/main.ts', command, '--sandbox', sandbox.root, ...args], expected);
   const start = (name: string, args: string[] = []) => {
-    const child = startCli(['purge', '--sandbox', sandbox.root, ...args]);
+    const hook = new URL('../apps/cli/test/support/purge-fault-hook.ts', import.meta.url);
+    const injection = scenario === 'postcondition-failure' ? {
+      env: { EULER_PURGE_TEST_POINT: scenario, NODE_OPTIONS: '--import=' + hook.href },
+      hookSha256: sha256(readFileSync(hook)), mutationSha256: sha256(readFileSync(new URL('purge-skipped-mutation.ts', hook))),
+    } : undefined;
+    const fault = injection && { ...process.env, ...injection.env,
+      NODE_OPTIONS: [process.env.NODE_OPTIONS, injection.env.NODE_OPTIONS].filter(Boolean).join(' ') };
+    const child = startCli(['purge', '--sandbox', sandbox.root, ...args], undefined, undefined, fault);
     const log = { name, cli: child, input: [] as string[] }; children.push(log);
-    commands.push({ command: [process.execPath, 'apps/cli/src/main.ts', 'purge', '--sandbox', sandbox.root, ...args], stdout: name + '.stdout.jsonl', stderr: name + '.stderr.txt', stdin: name + '.stdin.txt' });
+    commands.push({ command: [process.execPath, 'apps/cli/src/main.ts', 'purge', '--sandbox', sandbox.root, ...args], injection, stdout: name + '.stdout.jsonl', stderr: name + '.stderr.txt', stdin: name + '.stdin.txt' });
     return child;
   };
   const send = (child: ReturnType<typeof startCli>, input: string, event: string) => {
@@ -66,7 +73,6 @@ for (const scenario of fixture.cases) {
       snapshotId = cli('backup', 'backup').find(event => event.event === 'backup-result').snapshot.id;
       if (scenario === 'recovery') cli('recovery', 'restore-snapshot', ['--snapshot', snapshotId!]);
     }
-    if (scenario === 'postcondition-failure') fault('CREATE TRIGGER purge_test_ignore BEFORE DELETE ON memory_records BEGIN SELECT RAISE(IGNORE); END');
     if (scenario === 'unknown-carrier') writeFileSync(join(sandbox.root, 'unregistered-copy.json'), JSON.stringify(seeded.target));
     if (scenario === 'unhealthy-canonical') fault("UPDATE owner_fences SET health='failed'");
     if (scenario === 'broken-stream') { fault('DROP TRIGGER immutable_execution_events_update'); fault('UPDATE execution_events SET seq=seq+1'); }
@@ -171,7 +177,7 @@ for (const scenario of fixture.cases) {
     assert.deepEqual(result.receipt, { schema: 'purge/logical-commit@1', operationId: preview.operationId, status: 'logical-commit' });
     unchanged();
     inspect(db => {
-      assert.equal(db.prepare('PRAGMA user_version').get()!.user_version, 39);
+      assert.equal(db.prepare('PRAGMA user_version').get()!.user_version, 40);
       assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
       for (const record of preview.manifest.records) for (const table of ['memory_records', 'memory_revisions', 'memory_heads', 'provenance_refs', 'verification_runs', 'feedback_events', 'search_documents'])
         assert.equal(db.prepare('SELECT count(*) n FROM ' + table + ' WHERE record_id=?').get(record.recordId)!.n, 0, table);
@@ -229,7 +235,7 @@ const git = (args: string[]) => execFileSync('git', args, { encoding: 'utf8' }).
 const receipt = { schema: 't21-logical-purge-receipt@1', synthetic: true, startedAt, completedAt: new Date().toISOString(),
   status: failed ? 'fail' : evidenceGaps.length ? 'evidence-gap' : 'pass', fixture: { path: fixturePath, sha256: sha256(readFileSync(fixturePath)) },
   implementation: { commit: git(['rev-parse', 'HEAD']), tree: git(['rev-parse', 'HEAD^{tree}']), changes: git(['status', '--short']) },
-  environment: { platform: process.platform, arch: arch(), release: release(), node: process.version },
+  environment: { platform: process.platform, arch: arch(), release: release(), node: process.version, sqlite: process.versions.sqlite },
   authority: ['issue:21', 'docs/architecture/issues/15-euler-v1-spec.md#i18', 'docs/architecture/issues/10-choose-storage-projections.md'],
   scope: 'Logical database commit and continuation for the implemented synthetic carriers; cleanup remains incomplete.',
   evidenceCopies: { owner: 'independent-synthetic-evidence-runner', path: directory, controlledByPurge: false },

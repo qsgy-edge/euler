@@ -8,6 +8,42 @@ import { API_VERSION, assemblyIdentityHash } from '@euler/core';
 import { createSandbox } from '../src/sandbox.ts';
 import { openProbe } from '../src/probe.ts';
 
+test('an invalid terminal value cannot settle a run even through an untyped caller', t => {
+  const sandbox = createSandbox(), probe = openProbe(sandbox);
+  t.after(() => { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); });
+  const { store, activity, session } = probe;
+  store.appendAgentEvent(activity, session.runId, {
+    kind: 'opened', route: { provider: 'fake', model: 'controlled', route: 'fixture', authNamespace: 'synthetic' },
+  });
+  assert.throws(() => store.appendAgentEvent(activity, session.runId,
+    { kind: 'terminal', terminal: null as never }), /invalid-run-terminal/);
+  assert.equal(store.agentStatus(activity, session.runId).terminal, null);
+});
+
+test('a changed authorization mode cannot be used as a valid request receipt', t => {
+  const sandbox = createSandbox(), probe = openProbe(sandbox);
+  const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'));
+  t.after(() => { db.close(); probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); });
+  db.function('euler_store_writer', () => 1);
+  db.exec('DROP TRIGGER immutable_request_events_update');
+  const runId = probe.session.runId;
+  assert.equal(db.prepare('UPDATE request_events SET guidance_only=1 WHERE run_id=? AND seq=1').run(runId).changes, 1);
+  assert.throws(() => probe.store.requestStatus(probe.activity, runId), /ledger-evidence-gap/);
+  assert.equal(probe.transport.count, 0);
+});
+
+for (const column of ['input_tokens', 'output_tokens', 'finish_reason']) test(`a changed typed ${column} cannot settle an attempt`, t => {
+  const sandbox = createSandbox(), probe = openProbe(sandbox);
+  const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'));
+  t.after(() => { db.close(); probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); });
+  const { attemptId } = probe.session.dispatch(probe.session.prepare(randomUUID(), 'count'));
+  db.function('euler_store_writer', () => 1);
+  db.exec('DROP TRIGGER immutable_request_events_update');
+  assert.equal(db.prepare(`UPDATE request_events SET ${column}=? WHERE kind='model/request-attempt-finished@v1' AND attempt_id=?`)
+    .run(column === 'finish_reason' ? 'end' : 42, attemptId).changes, 1);
+  assert.throws(() => probe.store.requestStatus(probe.activity, probe.session.runId), /ledger-evidence-gap/);
+});
+
 for (const resign of [false, true]) test(`canonical assembly damage blocks status and admission (resign=${resign})`, () => {
   const sandbox = createSandbox();
   const probe = openProbe(sandbox);

@@ -1,12 +1,12 @@
 import { basename, join } from 'node:path';
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
-import { check, fileIdentity, probeSchemaDigest, sameFile, sha256 } from '@euler/core';
+import { check, fileIdentity, probeSchemaDigest, sameFile, sha256, uuid } from '@euler/core';
 import type { SourceAck } from '@euler/core';
 import { inspectShadowLayout, openQuiescentDatabase, reopenShadow, withQuiescentShadow } from '../apps/cli/src/shadow-stage.ts';
 import type { ShadowLayout } from '../apps/cli/src/shadow-stage.ts';
 import { freezeShadowSources, inspectShadowOriginals } from '../apps/cli/src/shadow-source.ts';
-import { fixture } from '../apps/cli/src/sandbox.ts';
+import { bindingOf, fixture } from '../apps/cli/src/sandbox.ts';
 
 type Snapshot = ReturnType<typeof freezeShadowSources>;
 const same = (a: unknown,b: unknown) => JSON.stringify(a) === JSON.stringify(b);
@@ -49,32 +49,92 @@ function inspectQuiescentPreparation(layout: ShadowLayout,fresh: Snapshot,origin
       check(typeof s.session_id === 'string' && /^[a-f0-9-]{36}$/.test(s.session_id) && s.owner_id === fixture.ownerId && s.project_id === fixture.projectId && s.host_id === fixture.hostId,'shadow-session-scope');
       const path = join(layout.stage,s.session_id === fixture.sessionId ? 'session.jsonl' : `session-${s.session_id}.jsonl`);
       check(s.source_path === path,'shadow-carrier-location'); sameFile(path,{dev:String(s.source_dev),ino:String(s.source_ino)});
+      check(statSync(path).size <= 1_048_576, 'shadow-original-ack-mismatch');
       return {sessionId:s.session_id,...artifact(path)};
     });
     check(carriers.length === readdirSync(layout.stage).filter(name=>/^session(?:-|\.)/.test(name)).length,'shadow-unregistered-carrier');
-    const rawArchive = readFileSync(join(layout.stage,'session.jsonl'),'utf8').trimEnd().split('\n').slice(1);
-    const raw = new Map(rawArchive.map(line=>[JSON.parse(line).eventId,line]));
-    const allJobs = db.prepare("SELECT j.*,w.stage,w.reason,w.record_id AS captured,w.searched_refs,w.expanded_refs,w.run_id FROM capture_jobs j LEFT JOIN capture_work w USING(job_id) WHERE json_extract(payload,'$.lane')='synthetic-fresh-rebuild' ORDER BY j.rowid").all();
+    const rawBytes = readFileSync(join(layout.stage,'session.jsonl'));
+    check(rawBytes.length <= 1_048_576 && rawBytes.at(-1) === 10, 'shadow-original-ack-mismatch');
+    const [first, ...rawArchive] = new TextDecoder('utf-8', { fatal: true }).decode(rawBytes).slice(0, -1).split('\n');
+    const header = JSON.parse(first!);
+    check(header.schema === 'cli-session@1' && isDeepStrictEqual(header.binding, bindingOf(sandbox)), 'shadow-original-ack-mismatch');
+    const raw = new Map<string, { role: string; text: string; projectId: string | null; hash: string; byteLength: number }>();
+    for (const line of rawArchive) {
+      if (/^ +$/.test(line)) continue;
+      check(line.length > 0, 'shadow-original-ack-mismatch');
+      const event = JSON.parse(line);
+      uuid(event.eventId);
+      check(event.schema === 'cli-input@1' && ['user', 'assistant', 'tool'].includes(event.role)
+        && typeof event.text === 'string' && event.text.length > 0 && Buffer.byteLength(event.text) <= 65536,
+        'shadow-original-ack-mismatch');
+      const projectId = event.projectId === undefined ? header.binding.projectId : event.projectId;
+      if (projectId !== null) uuid(projectId);
+      check(line === JSON.stringify({ schema: event.schema, eventId: event.eventId, role: event.role, text: event.text,
+        ...(event.projectId === undefined ? {} : { projectId }) }) && !raw.has(event.eventId),
+        'shadow-original-ack-mismatch');
+      raw.set(event.eventId, { role: event.role, text: event.text, projectId, hash: sha256(line), byteLength: Buffer.byteLength(line) });
+    }
+    const expectedRefs = new Map(fresh.entries.map(entry => {
+      const original = raw.get(entry.eventId);
+      check(original && original.role === 'user' && original.projectId === entry.projectId
+        && original.text === entry.text && entry.contentHash === sha256(entry.text),
+        'shadow-original-ack-mismatch');
+      const ack: SourceAck = {
+        schema: 'cli-source-ack@1', status: 'durable',
+        binding: { ownerId: entry.ownerId, hostId: fixture.hostId, projectId: entry.projectId, sessionId: fixture.sessionId, branchId: fixture.branchId },
+        eventId: entry.eventId, locator: `cli-jsonl@1/${fixture.sessionId}/${entry.eventId}`,
+        hash: original.hash, byteLength: original.byteLength, contentHash: entry.contentHash,
+      };
+      return [entry.eventId, JSON.stringify(ack)] as const;
+    }));
+    const allJobs = db.prepare("SELECT j.*,w.stage,w.reason,w.record_id AS captured,w.run_id FROM capture_jobs j LEFT JOIN capture_work w USING(job_id) WHERE j.lane='synthetic-fresh-rebuild' ORDER BY j.rowid").all();
     check(allJobs.length === fresh.entries.length && db.prepare('SELECT count(*) AS n FROM capture_jobs').get()?.n === allJobs.length,'shadow-source-job-count');
     const jobs = fresh.entries.map(entry => {
       const row = allJobs.find(j=>j.source_event_id === entry.eventId);
       check(row && row.stage === 'complete' && sha256(String(row.payload)) === row.payload_hash,'shadow-job-not-complete');
-      const data = JSON.parse(String(row.payload)); const envelope = data.rebuild, ack: SourceAck = data.source;
-      const line = raw.get(entry.eventId);
-      check(line && JSON.parse(line).role === 'user' && JSON.parse(line).text === entry.text && sha256(line) === ack.hash && ack.contentHash === sha256(entry.text)
-        && ack.eventId === entry.eventId && ack.binding.ownerId === entry.ownerId && ack.binding.projectId === entry.projectId
-        && data.scope.id === entry.projectId && data.scope.resolved && row.source_owner === fixture.sessionId, 'shadow-original-ack-mismatch');
-      check(envelope.originalSourceIdentity === entry.originalSourceIdentity && envelope.rawHash === entry.rawHash && envelope.locator === entry.locator
-        && envelope.origin === entry.origin && envelope.contentHash === sha256(entry.text) && envelope.eventId === entry.eventId
+      const data = JSON.parse(String(row.payload)); const envelope = data.rebuild;
+      check(JSON.stringify(data.source) === expectedRefs.get(entry.eventId)
+        && data.scope.kind === 'project' && data.scope.id === entry.projectId && data.scope.resolved === true
+        && row.scope_kind === 'project' && row.scope_id === entry.projectId && row.scope_resolved === 1
+        && row.source_owner === fixture.sessionId, 'shadow-original-ack-mismatch');
+      check(row.lane === data.lane && row.original_source_identity === entry.originalSourceIdentity
+        && row.source_project_id === entry.projectId && envelope.originalSourceIdentity === entry.originalSourceIdentity && envelope.rawHash === entry.rawHash && envelope.locator === entry.locator
+        && envelope.origin === entry.origin && envelope.contentHash === entry.contentHash && envelope.eventId === entry.eventId
         && envelope.ownerId === entry.ownerId && envelope.projectId === entry.projectId && envelope.mappingReason === entry.mappingReason
         && envelope.snapshotDigest === fresh.snapshotDigest && envelope.mappingPolicyDigest === fresh.mappingPolicyDigest
         && sha256(JSON.stringify(envelope)) === data.envelopeDigest, 'shadow-import-binding');
       const range = [entry,...fresh.entries.filter(other => other !== entry)];
-      check(data.range.length === range.length && range.every((e,i) => data.range[i].eventId === e.eventId && data.range[i].hash === sha256(raw.get(e.eventId)!)), 'shadow-range-mismatch');
-      const seen = JSON.parse(String(row.searched_refs)) as { ref:SourceAck }[], expanded = JSON.parse(String(row.expanded_refs)) as SourceAck[];
-      for (const ref of [...seen.map(s=>s.ref),...expanded]) check(range.some(e=>e.eventId === ref.eventId && e.contentHash === ref.contentHash) && ref.hash === sha256(raw.get(ref.eventId)!), 'shadow-verifier-scope');
+      const inputs = db.prepare('SELECT * FROM capture_job_sources WHERE job_id=? ORDER BY ordinal').all(row.job_id!);
+      check(inputs.length === range.length && Array.isArray(data.range) && data.range.length === range.length && range.every((e,i) => {
+        const input = inputs[i]!, expected = expectedRefs.get(e.eventId);
+        return JSON.stringify(data.range[i]) === expected && input.ref_json === expected
+          && input.ordinal === i && input.source_owner === fixture.sessionId && input.source_event_id === e.eventId
+          && input.digest === sha256(JSON.stringify([row.job_id,i,fixture.sessionId,e.eventId,input.ref_json]));
+      }), 'shadow-range-mismatch');
+      const workSources = db.prepare('SELECT * FROM capture_work_sources WHERE job_id=? ORDER BY ordinal').all(row.job_id!);
+      const search: string[] = [], expanded: string[] = [];
+      for (const [ordinal, source] of workSources.entries()) {
+        const ref = JSON.parse(String(source.ref_json)) as SourceAck;
+        const entry = range.find(e => e.eventId === ref.eventId);
+        check(entry && source.ref_json === expectedRefs.get(entry.eventId), 'shadow-verifier-scope');
+        const points = Array.from(entry.text);
+        const digest = sha256(JSON.stringify([row.job_id,ordinal,fixture.sessionId,ref.eventId,null,0,points.length,source.ref_json]));
+        check(source.ordinal === ordinal && source.source_owner === fixture.sessionId && source.source_event_id === ref.eventId
+          && source.unit_id === null && source.start_offset === 0 && source.end_offset === points.length
+          && source.digest === digest, 'shadow-verifier-scope');
+        search.push(ref.eventId);
+        if (source.expanded === 1) {
+          const offset = source.expanded_offset, limit = source.expanded_limit;
+          check(typeof offset === 'number' && Number.isSafeInteger(offset) && offset >= 0 && offset < points.length
+            && typeof limit === 'number' && Number.isSafeInteger(limit) && limit > 0 && limit <= 4096, 'shadow-verifier-scope');
+          const excerptHash = sha256(points.slice(offset,offset+limit).join(''));
+          check(source.expanded_hash === sha256(JSON.stringify(['expanded',digest,offset,limit,excerptHash])), 'shadow-verifier-scope');
+          expanded.push(ref.eventId);
+        } else check(source.expanded === 0 && source.expanded_offset === null && source.expanded_limit === null
+          && source.expanded_hash === null, 'shadow-verifier-scope');
+      }
       return {jobId:String(row.job_id),eventId:entry.eventId,envelopeDigest:String(data.envelopeDigest),recordId:row.captured,
-        search:seen.map(s=>s.ref.eventId),expanded:expanded.map(s=>s.eventId),runId:row.run_id,reason:row.reason};
+        search,expanded,runId:row.run_id,reason:row.reason};
     });
     const eligible = db.prepare("SELECT h.record_id,h.revision_id,h.head_event_id,h.verification,h.scope_id,h.verification_run_id,r.content,r.source_event_id FROM memory_heads h JOIN memory_revisions r USING(revision_id) WHERE h.lifecycle='active' ORDER BY h.record_id").all().map(h => {
       const entry = fresh.entries.find(e=>e.eventId === h.source_event_id), job = jobs.find(j=>j.recordId === h.record_id);

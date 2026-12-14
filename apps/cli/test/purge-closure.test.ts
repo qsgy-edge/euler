@@ -10,6 +10,7 @@ import { createSandbox } from '../src/sandbox.ts';
 import { openMaintenanceStore } from '../src/backup.ts';
 import { readPurgeCarriers } from '../src/purge.ts';
 import { startCli } from '../src/process-driver.ts';
+import { skipPurgeMutation } from './support/purge-skipped-mutation.ts';
 
 function setup(scenario: string) {
   const sandbox = createSandbox();
@@ -17,7 +18,7 @@ function setup(scenario: string) {
     const historian = spawnSync(process.execPath, ['apps/cli/src/main.ts', 'historian', '--sandbox', sandbox.root], { encoding: 'utf8' });
     assert.equal(historian.status, 0, historian.stderr);
   }
-  if (scenario === 'integrity') {
+  if (scenario === 'integrity' || scenario === 'budget') {
     const run = spawnSync(process.execPath, ['apps/cli/src/main.ts', 'run', '--sandbox', sandbox.root], { encoding: 'utf8' });
     assert.equal(run.status, 0, run.stderr);
   }
@@ -110,8 +111,34 @@ test('purge removes source-addressable attempt identities while retaining conten
     const sources = new Set(preview.manifest.carriers.filter(carrier => carrier.role === 'source').flatMap(carrier => carrier.entries.map(entry => entry.id)));
     const attempts = db.prepare('SELECT attempt_id,run_id,outcome FROM request_attempts').all().filter(row => sources.has(String(row.attempt_id)));
     assert.ok(attempts.length > 0);
+    const event = db.prepare('SELECT kind,attempt_id,payload FROM request_events WHERE rowid=?');
+    const events = preview.manifest.database.find(item => item.table === 'request_events')!.rows
+      .map(row => ({ ...row, before: event.get(row.rowid)! }));
+    for (const kind of ['agent/event@v1', 'capture/step@v1'])
+      assert.ok(events.some(({ before }) => before.kind === kind && before.attempt_id !== null), kind);
+    const attemptIds = new Set(attempts.map(row => String(row.attempt_id)));
+    const expectedRotated = db.prepare('SELECT rowid, kind, attempt_id FROM request_events').all()
+      .filter(row => row.attempt_id !== null && attemptIds.has(String(row.attempt_id))
+        && row.kind !== 'agent/event@v1' && row.kind !== 'capture/step@v1')
+      .map(row => Number(row.rowid)).sort((a, b) => a - b);
+    const previewRotated = events.filter(row => row.action === 'redact-and-rotate-attempt')
+      .map(row => row.rowid).sort((a, b) => a - b);
+    assert.ok(expectedRotated.length > 0);
+    assert.deepEqual(previewRotated, expectedRotated);
     store.acknowledgePurgePresentation(coordinator, preview.token, preview.digest);
     store.commitPurge(coordinator, store.receivePurgeInput(coordinator, preview.phrase), preview.token, carriers);
+    for (const { rowid, action, before } of events) {
+      const after = event.get(rowid)!;
+      if (before.kind === 'agent/event@v1' || before.kind === 'capture/step@v1') {
+        assert.equal(action, 'redact-ledger', String(before.kind));
+        assert.equal(after.attempt_id, null);
+      }
+      if (action === 'redact-and-rotate-attempt') {
+        assert.ok(before.attempt_id && after.attempt_id);
+        assert.notEqual(after.attempt_id, before.attempt_id);
+        assert.equal(after.payload, null);
+      }
+    }
     for (const attempt of attempts) {
       for (const table of ['request_attempts', 'request_events', 'execution_events'])
         assert.equal(db.prepare(`SELECT 1 FROM ${table} WHERE attempt_id=?`).get(attempt.attempt_id!), undefined, table);
@@ -204,9 +231,8 @@ for (const kind of ['backup', 'recovery']) test(`a committed purge can be reconc
 
 test('a database deletion postcondition failure rolls back the whole logical commit without external deletion', () => {
   const { sandbox, fixture, store, coordinator } = setup('operations');
-  const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'));
+  const restore = skipPurgeMutation('memory_records', 'DELETE');
   try {
-    db.exec("CREATE TRIGGER purge_test_ignore BEFORE DELETE ON memory_records BEGIN SELECT RAISE(IGNORE); END");
     const carriers = () => readPurgeCarriers(sandbox, store, coordinator);
     const preview = store.previewPurge(coordinator, fixture.recordId, carriers());
     store.acknowledgePurgePresentation(coordinator, preview.token, preview.digest);
@@ -220,7 +246,7 @@ test('a database deletion postcondition failure rolls back the whole logical com
     assert.equal(again.digest, preview.digest);
     assert.notEqual(again.token, preview.token);
     store.cancelPurge(coordinator);
-  } finally { db.close(); store.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
+  } finally { restore(); store.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
 });
 
 for (const schema of ['table', 'column']) test(`an unregistered controlled ${schema} stops logical purge before mutation`, () => {
@@ -231,7 +257,7 @@ for (const schema of ['table', 'column']) test(`an unregistered controlled ${sch
     const preview = store.previewPurge(coordinator, fixture.recordId, carriers());
     store.acknowledgePurgePresentation(coordinator, preview.token, preview.digest);
     db.exec(schema === 'table' ? 'CREATE TABLE extra_copy(ref TEXT)' : 'ALTER TABLE search_documents ADD COLUMN extra_ref TEXT');
-    assert.throws(() => store.commitPurge(coordinator, store.receivePurgeInput(coordinator, preview.phrase), preview.token, carriers()), /purge-unregistered-database/);
+    assert.throws(() => store.commitPurge(coordinator, store.receivePurgeInput(coordinator, preview.phrase), preview.token, carriers()), /store-schema-constraints-mismatch/);
     assert.equal(store.purgeStatus(coordinator), null);
     store.cancelPurge(coordinator);
   } finally { db.close(); store.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
@@ -251,4 +277,35 @@ test('a normal runtime explains the independent maintenance entry without openin
     await cli.exit;
     rmSync(sandbox.root, { recursive: true, force: true });
   }
+});
+
+test('shared budget_hash does not pull an unrelated request_run into purge closure', () => {
+  const { sandbox, fixture, store, coordinator } = setup('budget');
+  const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'));
+  try {
+    const run = db.prepare('SELECT rowid, * FROM request_runs WHERE run_id=?');
+    const target = fixture.targetRunId;
+    const dispatched = db.prepare('SELECT DISTINCT run_id FROM request_attempts').all();
+    assert.equal(dispatched.length, 1);
+    const unrelated = dispatched[0]!.run_id!;
+    const before = run.get(target)!, other = run.get(unrelated)!;
+    assert.notEqual(target, unrelated);
+    assert.equal(before.redacted, 0);
+    assert.equal(other.redacted, 0);
+    assert.ok(before.budget_hash && before.budget_hash === other.budget_hash);
+    const carriers = readPurgeCarriers(sandbox, store, coordinator);
+    const preview = store.previewPurge(coordinator, fixture.recordId, carriers);
+    const selected = preview.manifest.database.find(item => item.table === 'request_runs')!.rows;
+    assert.deepEqual(selected.map(row => [row.rowid, row.action]), [[before.rowid, 'redact-ledger']]);
+    store.acknowledgePurgePresentation(coordinator, preview.token, preview.digest);
+    assert.equal(store.commitPurge(coordinator, store.receivePurgeInput(coordinator, preview.phrase), preview.token, carriers).status, 'logical-commit');
+    const redacted = run.get(target)!;
+    assert.equal(redacted.redacted, 1);
+    for (const field of ['context_limit', 'output_reserve', 'safety_margin', 'max_model_attempts', 'max_tool_calls',
+      'max_total_tokens', 'wall_clock_ms', 'tool_timeout_ms', 'budget_hash']) {
+      assert.notEqual(before[field], null, field);
+      assert.equal(redacted[field], null, field);
+    }
+    assert.deepEqual(run.get(unrelated), other);
+  } finally { db.close(); store.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
 });
