@@ -296,8 +296,9 @@ const implementationFiles = ['packages/core/src/store/probe-store.ts','packages/
   'apps/cli/test/support/memory-evolution.ts','fixtures/t14-memory-evolution-cases.json'];
 const passed = checks.length === fixture.cases.length && checks.every(check => check.passed);
 const receipt = { schema: 'memory-evolution-evidence@1', startedAt, endedAt: new Date().toISOString(), result: passed ? 'evidence-gap' : 'failed',
-  syntheticPassed: passed, environment: { platform: platform(), release: release(), arch: arch(), node: process.version },
+  syntheticPassed: passed, environment: { platform: platform(), release: release(), arch: arch(), node: process.version, sqlite: process.versions.sqlite },
   commit: execFileSync('git', ['rev-parse','HEAD'], { cwd: repo, encoding: 'utf8' }).trim(),
+  tree: execFileSync('git', ['rev-parse','HEAD^{tree}'], { cwd: repo, encoding: 'utf8' }).trim(),
   dirty: execFileSync('git', ['status','--porcelain'], { cwd: repo, encoding: 'utf8' }).trim().length > 0,
   implementationFiles: implementationFiles.map(path => ({ path, sha256: digest(readFileSync(join(repo, path))) })),
   fixtureDigest: digest(readFileSync(join(repo, 'fixtures/t14-memory-evolution-cases.json'))), commands, roots, checks, artifacts,

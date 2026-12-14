@@ -229,7 +229,7 @@ const git = (args: string[]) => execFileSync('git', args, { encoding: 'utf8' }).
 const receipt = { schema: 't21-logical-purge-receipt@1', synthetic: true, startedAt, completedAt: new Date().toISOString(),
   status: failed ? 'fail' : evidenceGaps.length ? 'evidence-gap' : 'pass', fixture: { path: fixturePath, sha256: sha256(readFileSync(fixturePath)) },
   implementation: { commit: git(['rev-parse', 'HEAD']), tree: git(['rev-parse', 'HEAD^{tree}']), changes: git(['status', '--short']) },
-  environment: { platform: process.platform, arch: arch(), release: release(), node: process.version },
+  environment: { platform: process.platform, arch: arch(), release: release(), node: process.version, sqlite: process.versions.sqlite },
   authority: ['issue:21', 'docs/architecture/issues/15-euler-v1-spec.md#i18', 'docs/architecture/issues/10-choose-storage-projections.md'],
   scope: 'Logical database commit and continuation for the implemented synthetic carriers; cleanup remains incomplete.',
   evidenceCopies: { owner: 'independent-synthetic-evidence-runner', path: directory, controlledByPurge: false },

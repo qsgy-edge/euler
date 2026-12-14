@@ -208,8 +208,8 @@ const git = (...args: string[]) => execFileSync('git', ['--no-optional-locks', .
 const passed = assertions.length === 10 && assertions.every(item => item.passed);
 const receipt = { schema: 't13-capture-evidence@1', status: passed ? 'evidence-gap' : 'failed', syntheticChecksPassed: passed,
   command: [process.execPath, ...process.argv.slice(1)], startedAt, endedAt: new Date().toISOString(), exitCode: passed ? 0 : 1,
-  implementation: { commit: git('rev-parse', 'HEAD'), dirty: git('status', '--porcelain').length > 0, diffHash: sha256(git('diff', 'HEAD')) },
-  environment: { platform: platform(), release: release(), arch: arch(), node: process.version }, fixtureDigest: sha256(fixtureBytes),
+  implementation: { commit: git('rev-parse', 'HEAD'), tree: git('rev-parse', 'HEAD^{tree}'), dirty: git('status', '--porcelain').length > 0, diffHash: sha256(git('diff', 'HEAD')) },
+  environment: { platform: platform(), release: release(), arch: arch(), node: process.version, sqlite: process.versions.sqlite }, fixtureDigest: sha256(fixtureBytes),
   commands, assertions, artifactDigests: artifacts, controlledSideEffects: { retainedSyntheticRoots: roots },
   evidenceGaps: ['real-provider-and-model-quality', 'non-cli-host-integration', 't20-backup-and-recovery-owner',
     't22-controlled-purge-closure', 't24-combined-acceptance', 't11-38-torn-archive-append-faults'] };

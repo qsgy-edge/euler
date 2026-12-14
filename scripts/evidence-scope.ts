@@ -18,9 +18,10 @@ mkdirSync(directory, { recursive: true });
 const clients: ReturnType<typeof startCli>[] = [], roots: string[] = [];
 const checks: string[] = [];
 const receipt = { commit: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+  tree: execFileSync('git', ['rev-parse', 'HEAD^{tree}'], { encoding: 'utf8' }).trim(),
   workingTree: execFileSync('git', ['status', '--short'], { encoding: 'utf8' }).trim(),
   fixtureHash: sha256(readFileSync(new URL(import.meta.url))), startedAt: new Date().toISOString(),
-  platform: process.platform, release: release(), node: process.version };
+  platform: process.platform, release: release(), arch: process.arch, node: process.version, sqlite: process.versions.sqlite };
 function start(name: string, args: string[], env?: NodeJS.ProcessEnv) {
   writeFileSync(join(directory, name + '-command.json'), JSON.stringify(args));
   const cli = startCli(args, 150000, undefined, env); clients.push(cli);

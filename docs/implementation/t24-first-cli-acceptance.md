@@ -1124,7 +1124,7 @@ Windows 合成对照（`artifacts/t24-restore-78/`）：`pressure1` 和 `pressur
 - **X-12：每日备份限额、迁移副本与清除闭包（Windows 合成通过）。** `store_snapshots` 以类型化 `data_hash` 与状态列支撑每日唯一索引及限额判定；[迁移副本校验](../../apps/cli/test/support/backup-migration.ts)在 `40 → 41` 三个边界（成功、提交前中断、提交后中断）通过逐表行集合深度相等校验（`isDeepStrictEqual`）核验 80 张原表、131 行保持一致（含 4 条 stream、1 条执行事件、1 条请求 attempt、2 条 memory head、2 条 intent head、2 条 `capture_job_sources`、3 条 `capture_work_sources`、1 条 `comparison_peers`），并保留原快照不变。
 - **Windows 本地复验原件（`af01a58`，Windows `10.0.28120` x64，Node `v24.18.0`，SQLite `3.53.1`，零外部模型请求）：**
   - 类型检查（`npm run typecheck`，`artifacts/t24-storage-af01a58/typecheck.log`，SHA-256 `8fa1cf5506304e8abac55868e7f1a136c9b1dde57a3981a382da4c21ea129a6f`）与构建（`npm run build`，`artifacts/t24-storage-af01a58/build.log`，SHA-256 `8fe4571ad4e1c8d99b7bc7e6576a20f57e5d161cc24c4d631421068c0431e2c1`）均退出 0；全量测试（`npm test`，128 个文件：91 并行 + 37 串行）共 **1,370 项：1,369 通过、0 失败、0 取消、1 项非 Windows 文件能力用例跳过**。完整日志与索引见本机 `artifacts/t24-storage-af01a58/test.log`（SHA-256 `af29d7f260d1495973b2a2003a020562198726df3c964fcb94e4ff437e3c3705`）与 `artifacts/t24-storage-af01a58/summary.json`（SHA-256 `d6bd5068803bc2be3ca807865d5197f4d236f3cf83817e22a95945f238a032a4`）。
-  - 顺序执行的 8 项合成正式 evidence 全部通过（`evidence:shadow` 绑定 `af01a58`；其余 7 项绑定 `packages/` 与 `apps/cli/src/` 字节一致的 `28eb300`）：
+  - 顺序执行的 8 项合成场景均通过，正式收据完整性未通过：T13、T14、T20、T21、T22b、T55 原件缺 SQLite 版本，其中 T13、T14、T55 另缺 tree hash，T55 还缺架构。以下为原件各自报告的场景结果，不以汇总环境替代缺失字段（`evidence:shadow` 绑定 `af01a58`；其余 7 项绑定 `packages/` 与 `apps/cli/src/` 字节一致的 `28eb300`）：
     - `evidence:backup`（`28eb300`）：`pass`（61/61 场景、121/121 契约测试、3,579/3,579 文件摘要一致），`artifacts/t20-1797197425891/receipt.json`（SHA-256 `252082fdcb889f77c053e0c15789240418bf878cbb2129dd474b57ad0d3504f7`）
     - `evidence:capture`（`28eb300`）：合成 10/10 通过（保留真实 provider `evidence-gap`），`artifacts/t13-2026-12-13T21-37-28-807Z/receipt.json`（SHA-256 `ac3c51740fe44b36fd5d7f4a0d84cf9d98c5a378ef547ce6b47f658b30ebad01`）
     - `evidence:memory-evolution`（`28eb300`）：合成 15/15 通过（保留真实 provider `evidence-gap`），`artifacts/t14-2026-12-13T21-38-03-105Z/receipt.json`（SHA-256 `506df3467a8c3b7bcaa140bab43567839e8964db3828a599996fd5499c04896c`）
@@ -1137,6 +1137,6 @@ Windows 合成对照（`artifacts/t24-restore-78/`）：`pressure1` 和 `pressur
 
 ## 放行条件与支持范围
 
-B1/B2 的实施及受影响组合证据已闭合，B4 的 Windows 独立批通过，[B5 五案](#b5-历史失败处置与进程取证)的余险已逐案接受。[X-06 合成原件](#pr-77-三平台复算)已解除错配阻塞。X-06 已按首发账户不可查分支验收。[四条件复测](#2026-12-13-官方复测)的模型终答偏差单列。[存储契约缺口](#初始-schema-冻结缺口)的已列受控项已在 Windows 本地合成候选 `af01a58` 通过复验。放行仍需 [B3 的 X-14 官方三组完整配对](#2026-12-13-官方补测)以及最终候选提交的三平台 CI 通过。未启用能力不得冒充通过，不主动付费补样。初始 `migrations/001-initial.sql`、schema version、DDL SHA-256 和实现 commit 在全部放行条件满足后冻结，此后只做 forward migration。
+B1/B2 的实施及受影响组合证据已闭合，B4 的 Windows 独立批通过，[B5 五案](#b5-历史失败处置与进程取证)的余险已逐案接受。[X-06 合成原件](#pr-77-三平台复算)已解除错配阻塞。X-06 已按首发账户不可查分支验收。[四条件复测](#2026-12-13-官方复测)的模型终答偏差单列。[存储契约缺口](#初始-schema-冻结缺口)的已列受控项已在 Windows 本地合成候选 `af01a58` 通过复验。上述场景通过不等于正式收据完整性通过；冻结前还须按 [12 的收据契约](../architecture/issues/12-build-evidence-experiment-matrix.md)复算最终候选，并核对 X-03 实测 batch／lag 及小积压时的读取行为。放行仍需 [B3 的 X-14 官方三组完整配对](#2026-12-13-官方补测)以及最终候选提交的三平台 CI 通过。未启用能力不得冒充通过，不主动付费补样。初始 `migrations/001-initial.sql`、schema version、DDL SHA-256 和实现 commit 在全部放行条件满足后冻结，此后只做 forward migration。
 
 上述通过项仅覆盖各自基线的共享 Core 三平台 CI、Windows 合成普通 CLI、候选续办与本文列出的组合路径；首次完整 capability 仍 blocked。该结论不授权 MC 重建、真实数据迁移、owner 切换或 T27 canary。
