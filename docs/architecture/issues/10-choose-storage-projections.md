@@ -34,7 +34,7 @@ Resolution scope: 2026-09-09 收敛首次切片：canonical/owner/search 不变�
    - execution：`execution_streams`、typed `execution_events`、结构化 reverse refs 及可清除的 assembly/event manifest payload；
    - projection（首次切片）：`projection_jobs`/outbox、`projection_state`、`projection_leases`、`search_documents`、external-content `search_fts`。Scope review 启用时再加入保存有界正文的 `projection_artifacts`、typed `projection_artifact_inputs` 和所需 cursor；raw-backfill 覆盖水位/缺口结构等到实际启用 backfill 前定案，不进入首次 P1。没有外部 overview 文件，也不建其 publish/pin/GC/repair 表；
 
-   - host operation state（按 14 回填）：Host-owned presentation 记录与 durable pending operation；它们是宿主呈现/批准闭环的 identity 与 ordering 权威，与 execution ledger 同库但用途互斥，不得写入 `execution_events`；唯一约束建在 session 层，具体 DDL 归 12；
+   - host operation state（按 14 回填）：Host-owned presentation 记录与 durable pending operation；它们是宿主呈现/批准闭环的 identity 与 ordering 权威，与 execution ledger 同库但用途互斥，不得写入 `execution_events`；批准槽唯一约束建在 session 层；独立的 `host_info_batches` 保存 owner 级 Info 投递与已读状态，不依赖展示会话，具体 DDL 归 12；
    - maintenance：content-free `purge_receipts`，以及 §23a 的 `owner_fences`/`owner_activities`。后两表用于启动 admission、宿主进程登记和维护独占，不要求首版登记每次内容读取/UI 缓存，不是通用任务/插件注册表；列须类型化并受 FK/CAS 约束。
 
    高频过滤、唯一性、外键和时间有效性必须是类型化列与约束；JSON 只保存经过版本化校验、不会参与核心门禁的 metadata。行为 proposal 保存 target/type、expected change、owner/scope、evidence refs、risk、建议 evaluation contract、完整 payload digest 与 supersedes 引用；存储层分配身份，修订追加新 proposal，引用进入 purge 闭包。建议中的 L0–L3/assertions/baseline/held-out/cost 是数据，不是 sealed 执行计划；v1 没有行为评估执行入口，外部 result/accepted 字段也不能获得发布权。将来出现评估或发布消费者，再定 seal/start/result、独立 verifier 及迁移；不把未来行为执行机制放入 X-01/X-07。Memory 的 verification_runs 和独立取源门禁保持不变。

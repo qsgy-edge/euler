@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { sha256 } from '@euler/core';
 import { chmodSync, existsSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -56,6 +57,30 @@ test('the Info owner erases only the approved card and can reconcile deletion be
     assert.equal(bytes.includes(Buffer.from(f.fixture.recordId)), false);
     assert.equal(bytes.includes(Buffer.from(f.fixture.target.content)), false);
   } finally { f.close(); }
+});
+
+test('an interrupted cleanup rejects replacement of its prepared line plan even with a fresh continuation hash', () => {
+  const f = setup(), db = new DatabaseSync(join(f.sandbox.root, 'probe.sqlite'));
+  try {
+    const info = new OwnerInfoLog(f.sandbox, action => action(), () => {});
+    const receiver = new CountingTransport(f.sandbox);
+    assert.throws(() => f.store.cleanupPurgeHost(f.coordinator, { info: {
+      preparePurge: selection => info.preparePurge(selection),
+      purge: () => { throw new Error('interrupted-before-erase'); },
+    }, receiver }), /interrupted-before-erase/);
+    const row = db.prepare("SELECT continuation FROM pending_operations WHERE state='cleaning'").get()!;
+    const progress = JSON.parse(String(row.continuation));
+    const work = progress.hostCleanup[0];
+    assert.equal(work.ack, null);
+    work.plan.ranges[0].offset++;
+    const bytes = JSON.stringify(progress);
+    db.function('euler_store_writer', () => 1);
+    db.function('euler_purge_writer', () => 1);
+    assert.equal(db.prepare("UPDATE pending_operations SET continuation=?,continuation_hash=? WHERE state='cleaning'")
+      .run(bytes, sha256(bytes)).changes, 1);
+    assert.throws(() => f.store.fence(), /purge-continuation-evidence-gap/);
+    assert.equal(info.entries().length, 2);
+  } finally { db.close(); f.close(); }
 });
 
 test('Core settles Info and receiver owners from actual bytes and preserves unrelated entries', () => {
@@ -150,6 +175,22 @@ test('a Windows backup sharing lock prevents deletion until the actual handle is
   }
 });
 
+for (const damage of ['phase', 'carriers']) test(`a rehashed continuation cannot replace approved ${damage}`, () => {
+  const f = setup(), db = new DatabaseSync(join(f.sandbox.root, 'probe.sqlite'));
+  try {
+    db.function('euler_store_writer', () => 1);
+    db.function('euler_purge_writer', () => 1);
+    const original = JSON.parse(String(db.prepare("SELECT continuation FROM pending_operations WHERE kind='purge'").get()!.continuation));
+    assert.ok(original.carriers.length);
+    const bytes = JSON.stringify({ ...original, [damage]: damage === 'phase' ? 'sqlite-maintenance' : [] });
+    assert.equal(db.prepare("UPDATE pending_operations SET continuation=?,continuation_hash=? WHERE cleanup_phase='external-cleanup'")
+      .run(bytes, sha256(bytes)).changes, 1);
+    assert.throws(() => f.store.purgeStatus(f.coordinator), /purge-continuation-evidence-gap/);
+    assert.equal(db.prepare('SELECT count(*) n FROM purge_receipts').get()!.n, 0);
+    assert.equal(db.prepare('SELECT state FROM owner_fences').get()!.state, 'cleaning');
+  } finally { db.close(); f.close(); }
+});
+
 test('completion scrubs sensitive progress before vacuum, preserves both receipts and reopens only the new epoch', () => {
   const f = setup(true, true), db = new DatabaseSync(join(f.sandbox.root, 'probe.sqlite'));
   try {
@@ -162,6 +203,8 @@ test('completion scrubs sensitive progress before vacuum, preserves both receipt
     assert.equal(f.store.preparePurgeMaintenance(f.coordinator).phase, 'sqlite-maintenance');
     const progress = db.prepare("SELECT * FROM pending_operations WHERE kind='purge'").get()!;
     assert.equal(progress.presentation_hash, null);
+    assert.equal(progress.cleanup_set_hash, null);
+    assert.equal(progress.cleanup_phase, 'sqlite-maintenance');
     for (const value of [f.preview.digest, f.fixture.target.source.locator, f.fixture.target.contentHash]) {
       assert.equal(JSON.stringify(progress).includes(value), false);
     }
@@ -182,7 +225,8 @@ test('completion scrubs sensitive progress before vacuum, preserves both receipt
     assert.deepEqual(f.store.completePurge(f.coordinator, f.preview.operationId), complete);
     assert.deepEqual(f.store.purgeCompletion(f.preview.operationId), complete);
     assert.equal(db.prepare('PRAGMA freelist_count').get()!.freelist_count, 0);
-    assert.equal(db.prepare("SELECT count(*) n FROM memory_events WHERE kind IN ('purge-logical-commit','purge-controlled-complete')").get()!.n, 2);
+    assert.equal(db.prepare("SELECT count(*) n FROM memory_events WHERE kind='purge-logical-commit'").get()!.n, 1);
+    assert.equal(db.prepare("SELECT count(*) n FROM purge_receipts").get()!.n, 1);
     assert.equal(db.prepare("SELECT continuation FROM pending_operations WHERE kind='purge'").get()!.continuation, null);
     for (const name of readdirSync(f.sandbox.root)) {
       const bytes = readFileSync(join(f.sandbox.root, name));
@@ -190,5 +234,9 @@ test('completion scrubs sensitive progress before vacuum, preserves both receipt
         assert.equal(bytes.includes(Buffer.from(canary)), false, `${name}: ${canary}`);
       }
     }
+    db.exec("DROP TRIGGER immutable_purge_receipts_update; UPDATE purge_receipts SET epoch=epoch+1");
+    assert.throws(() => f.store.fence(), /purge-completion-evidence-gap/);
+    db.exec('DROP TRIGGER immutable_purge_receipts_delete; DELETE FROM purge_receipts');
+    assert.throws(() => f.store.fence(), /purge-completion-evidence-gap/);
   } finally { db.close(); f.close(); }
 });

@@ -68,7 +68,7 @@ for (const point of fixture.faults) test(`purge resumes the same approved operat
     const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'), { readOnly: true });
     try {
       assert.equal(db.prepare("SELECT count(*) n FROM memory_events WHERE kind='purge-logical-commit'").get()!.n, 1);
-      assert.equal(db.prepare("SELECT count(*) n FROM memory_events WHERE kind='purge-controlled-complete'").get()!.n, point === 'completion-after' ? 1 : 0);
+      assert.equal(db.prepare("SELECT count(*) n FROM purge_receipts").get()!.n, point === 'completion-after' ? 1 : 0);
       assert.equal(db.prepare('SELECT state FROM owner_fences').get()!.state, point === 'completion-after' ? 'open' : 'cleaning');
       if (['scrub-after', 'vacuum-before', 'vacuum-after', 'completion-before', 'sqlite-full'].includes(point)) {
         const progress = db.prepare("SELECT continuation,presentation_hash FROM pending_operations WHERE kind='purge'").get()!;

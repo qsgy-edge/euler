@@ -44,6 +44,20 @@ function isCountingAssembly(assembly: RequestAssembly): boolean {
     && assembly.policyHash === REQUEST_POLICY_HASH && !assembly.context;
 }
 
+function cleanupPlanHash(progress: PurgeContinuation) {
+  const plans = [...progress.sourceCleanup ?? [], ...progress.hostCleanup ?? []].map(({ index, plan }) => ({ index, plan }));
+  return plans.length ? sha256(JSON.stringify(plans)) : null;
+}
+
+function requestEpoch(c: Record<string, unknown>) {
+  return {
+    windowId: String(c.window_id), cacheEpoch: String(c.cache_epoch), prefixHash: String(c.prefix_hash), operationHash: String(c.operation_hash),
+    ...(c.policy_version !== null ? { policyVersion: Number(c.policy_version), policyContentHash: String(c.policy_content_hash) } : {}),
+    ...(c.guidance_run_id !== null ? { guidanceRunId: String(c.guidance_run_id) } : {}),
+    ...(c.discovery_grant_id !== null ? { discoveryGrantId: String(c.discovery_grant_id) } : {}),
+  };
+}
+
 function requestFacts(kind: RequestEventKind, payload: Record<string, unknown>) {
   const agent = kind === 'agent/event@v1' ? payload.event as AgentEvent : null;
   const step = kind === 'capture/step@v1' ? payload as Record<string, unknown> & CaptureStep : null;
@@ -65,8 +79,14 @@ function requestFacts(kind: RequestEventKind, payload: Record<string, unknown>) 
     tool_outcome: agent?.kind === 'tool-result' ? agent.result.outcome : null,
     source_owner: agent?.kind === 'source-access' ? agent.binding.sessionId : source?.binding.sessionId ?? null,
     source_event_id: agent?.kind === 'source-access' ? agent.sourceEventId : source?.eventId ?? null,
-    discovery_grant_id: agent?.kind === 'opened' || agent?.kind === 'source-access' ? agent.discoveryGrantId ?? null : null,
-    cache_epoch: agent?.kind === 'cache-epoch-opened' ? agent.cacheEpoch : null,
+    discovery_grant_id: agent?.kind === 'opened' || agent?.kind === 'cache-epoch-opened' || agent?.kind === 'source-access' ? agent.discoveryGrantId ?? null : null,
+    cache_epoch: agent?.kind === 'cache-epoch-opened' || agent?.kind === 'cache-epoch-invalidated' ? agent.cacheEpoch : null,
+    guidance_run_id: agent?.kind === 'opened' || agent?.kind === 'cache-epoch-opened' ? agent.guidanceRunId ?? null : null,
+    window_id: agent?.kind === 'cache-epoch-opened' || agent?.kind === 'window-opened' ? agent.windowId : null,
+    prefix_hash: agent?.kind === 'cache-epoch-opened' ? agent.prefixHash : null,
+    operation_hash: agent?.kind === 'cache-epoch-opened' ? agent.operationHash : null,
+    policy_version: agent?.kind === 'cache-epoch-opened' ? agent.policyVersion ?? null : null,
+    policy_content_hash: agent?.kind === 'cache-epoch-opened' ? agent.policyContentHash ?? null : null,
     guidance_only: kind === 'run-authorized' ? Number(payload.purpose === 'guidance-only') : null,
     reconciliation: kind === 'model/request-attempt-reconciled@v1' ? (payload.evidence as RequestReconciliation).outcome : null,
   };
@@ -619,6 +639,7 @@ CREATE TABLE request_events (
   file_observed INTEGER CHECK(file_observed IN (0,1)),
   tool_outcome TEXT CHECK(tool_outcome IN ('success','failure','cancelled','timeout','unavailable','unknown')),
   source_owner TEXT, source_event_id TEXT, discovery_grant_id TEXT, cache_epoch TEXT,
+  guidance_run_id TEXT, window_id TEXT, prefix_hash TEXT, operation_hash TEXT, policy_version INTEGER, policy_content_hash TEXT,
   guidance_only INTEGER CHECK(guidance_only IN (0,1)), reconciliation TEXT CHECK(reconciliation IN ('received','not-received')),
   UNIQUE(run_id,seq), CHECK((payload IS NULL)=(hash IS NULL)),
   FOREIGN KEY(run_id,attempt_id) REFERENCES request_attempts(run_id,attempt_id),
@@ -643,8 +664,13 @@ CREATE TABLE request_events (
   CHECK((source_owner IS NULL)=(source_event_id IS NULL)),
   CHECK((source_owner IS NOT NULL)=((kind='capture/step@v1' AND payload IS NOT NULL)
     OR coalesce(agent_kind IN ('response','tool-result','source-access'),0))),
-  CHECK(discovery_grant_id IS NULL OR agent_kind IS 'opened' OR agent_kind IS 'source-access'),
-  CHECK((cache_epoch IS NOT NULL)=(agent_kind IS 'cache-epoch-opened')),
+  CHECK(discovery_grant_id IS NULL OR agent_kind IS 'opened' OR agent_kind IS 'source-access' OR agent_kind IS 'cache-epoch-opened'),
+  CHECK(guidance_run_id IS NULL OR agent_kind IS 'opened' OR agent_kind IS 'cache-epoch-opened'),
+  CHECK((window_id IS NOT NULL)=(agent_kind IS 'window-opened' OR agent_kind IS 'cache-epoch-opened')),
+  CHECK((prefix_hash IS NOT NULL)=(agent_kind IS 'cache-epoch-opened')),
+  CHECK((operation_hash IS NOT NULL)=(agent_kind IS 'cache-epoch-opened')),
+  CHECK((policy_version IS NULL)=(policy_content_hash IS NULL) AND (policy_version IS NULL OR agent_kind IS 'cache-epoch-opened')),
+  CHECK((cache_epoch IS NOT NULL)=(agent_kind IS 'cache-epoch-opened' OR agent_kind IS 'cache-epoch-invalidated')),
   CHECK((guidance_only IS NOT NULL)=(kind='run-authorized' AND payload IS NOT NULL)),
   CHECK((reconciliation IS NOT NULL)=(kind='model/request-attempt-reconciled@v1' AND payload IS NOT NULL))
 ) STRICT;
@@ -673,12 +699,32 @@ CREATE TABLE request_assemblies (
   CHECK((capture_phase IS NULL)=(fallback_ordinal IS NULL)),
   UNIQUE(run_id,identity_hash)
 ) STRICT;
+CREATE TABLE request_assembly_contexts (
+  assembly_id TEXT PRIMARY KEY REFERENCES request_assemblies(assembly_id),
+  selection_hash TEXT NOT NULL CHECK(length(selection_hash)=64),
+  window_id TEXT NOT NULL, cache_epoch TEXT NOT NULL, prefix_hash TEXT NOT NULL CHECK(length(prefix_hash)=64),
+  operation_hash TEXT NOT NULL CHECK(length(operation_hash)=64),
+  policy_version INTEGER REFERENCES owner_policies(version) DEFERRABLE INITIALLY DEFERRED, policy_content_hash TEXT CHECK(length(policy_content_hash)=64),
+  guidance_run_id TEXT REFERENCES request_runs(run_id), guidance_assembly_id TEXT REFERENCES request_assemblies(assembly_id),
+  discovery_grant_id TEXT REFERENCES memory_discovery_grants(grant_id) DEFERRABLE INITIALLY DEFERRED,
+  CHECK((policy_version IS NULL)=(policy_content_hash IS NULL)),
+  CHECK((guidance_run_id IS NULL)=(guidance_assembly_id IS NULL))
+) STRICT;
+CREATE TABLE request_assembly_sources (
+  assembly_id TEXT NOT NULL REFERENCES request_assemblies(assembly_id), ordinal INTEGER NOT NULL CHECK(ordinal>=0),
+  session_id TEXT NOT NULL, branch_id TEXT NOT NULL, project_id TEXT REFERENCES projects(project_id),
+  event_id TEXT NOT NULL, locator TEXT NOT NULL,
+  hash TEXT NOT NULL CHECK(length(hash)=64), byte_length INTEGER NOT NULL CHECK(byte_length>0),
+  content_hash TEXT NOT NULL CHECK(length(content_hash)=64),
+  PRIMARY KEY(assembly_id,ordinal), FOREIGN KEY(session_id,branch_id) REFERENCES sessions(session_id,branch_id)
+) STRICT;
 CREATE TABLE request_assembly_memories (
   assembly_id TEXT NOT NULL REFERENCES request_assemblies(assembly_id),
   ordinal INTEGER NOT NULL CHECK(ordinal>=0),
   record_id TEXT NOT NULL REFERENCES memory_records(record_id),
   revision_id TEXT NOT NULL REFERENCES memory_revisions(revision_id),
   head_event_id TEXT NOT NULL REFERENCES memory_events(event_id),
+  hash TEXT NOT NULL CHECK(length(hash)=64), content_hash TEXT NOT NULL CHECK(length(content_hash)=64),
   reason TEXT NOT NULL CHECK(reason IN ('selected-memory','retrieved-memory')),
   PRIMARY KEY(assembly_id,ordinal),
   UNIQUE(assembly_id,record_id),
@@ -885,7 +931,7 @@ CREATE TABLE memory_heads (
   FOREIGN KEY(scope_kind,scope_id,scope_resolved) REFERENCES memory_scopes(kind,scope_id,resolved)
 ) STRICT;
 CREATE TABLE memory_events (
-  event_id TEXT PRIMARY KEY, record_id TEXT REFERENCES memory_records(record_id), seq INTEGER CHECK(seq > 0), kind TEXT NOT NULL CHECK(kind IN ('capture','resolve-scope','verify','activate','correct','auto-revise','forget','restore','conflict','rollback','comparison','corroborate','reject','supersede','stale','purge-logical-commit','purge-cleanup-incomplete','purge-controlled-complete')),
+  event_id TEXT PRIMARY KEY, record_id TEXT REFERENCES memory_records(record_id), seq INTEGER CHECK(seq > 0), kind TEXT NOT NULL CHECK(kind IN ('capture','resolve-scope','verify','activate','correct','auto-revise','forget','restore','conflict','rollback','comparison','corroborate','reject','supersede','stale','purge-logical-commit','purge-cleanup-incomplete')),
   revision_id TEXT REFERENCES memory_revisions(revision_id), before_snapshot TEXT, after_snapshot TEXT,
   request_hash TEXT UNIQUE, origin_host_id TEXT, origin_seq INTEGER CHECK(origin_seq>0),
   batch_id TEXT REFERENCES activation_batches(batch_id) DEFERRABLE INITIALLY DEFERRED,
@@ -911,11 +957,11 @@ CREATE TABLE memory_events (
   operation_id TEXT REFERENCES pending_operations(operation_id), receipt_id TEXT UNIQUE, receipt_payload TEXT, receipt_hash TEXT,
   CHECK((record_id IS NOT NULL AND seq IS NOT NULL AND revision_id IS NOT NULL AND after_snapshot IS NOT NULL
     AND request_hash IS NOT NULL AND origin_host_id IS NOT NULL AND origin_seq IS NOT NULL
-    AND payload IS NOT NULL AND payload_hash IS NOT NULL AND source_event_id IS NOT NULL AND kind NOT IN ('purge-logical-commit','purge-cleanup-incomplete','purge-controlled-complete'))
+    AND payload IS NOT NULL AND payload_hash IS NOT NULL AND source_event_id IS NOT NULL AND kind NOT IN ('purge-logical-commit','purge-cleanup-incomplete'))
     OR (record_id IS NULL AND seq IS NULL AND revision_id IS NULL AND before_snapshot IS NULL AND after_snapshot IS NULL
       AND request_hash IS NULL AND origin_host_id IS NULL AND origin_seq IS NULL AND payload IS NULL AND payload_hash IS NULL
       AND source_event_id IS NULL AND batch_id IS NULL AND target_event_id IS NULL AND receipt_id IS NOT NULL
-      AND kind IN ('correct','forget','restore','rollback','purge-logical-commit','purge-cleanup-incomplete','purge-controlled-complete'))),
+      AND kind IN ('correct','forget','restore','rollback','purge-logical-commit','purge-cleanup-incomplete'))),
   CHECK((batch_id IS NULL)=(batch_ordinal IS NULL)),
   CHECK((comparison_origin_id IS NOT NULL)=(kind='comparison')),
   CHECK((comparison_job_id IS NOT NULL)=(kind='comparison')),
@@ -990,11 +1036,22 @@ CREATE TABLE presentation_targets (
 CREATE TRIGGER presentation_event_reservation BEFORE INSERT ON presentation_targets
 WHEN (SELECT kind='inspect' FROM host_presentations WHERE presentation_id=NEW.presentation_id) != (NEW.update_event_id IS NULL)
 BEGIN SELECT RAISE(ABORT,'presentation-event-mismatch'); END;
+CREATE TABLE purge_receipts (
+  operation_id TEXT PRIMARY KEY REFERENCES pending_operations(operation_id),
+  store_id TEXT NOT NULL REFERENCES owner_fences(store_id), epoch INTEGER NOT NULL CHECK(epoch>0),
+  receipt_hash TEXT NOT NULL CHECK(length(receipt_hash)=64), UNIQUE(store_id,epoch)
+) STRICT;
 CREATE TABLE pending_operations (
   operation_id TEXT PRIMARY KEY, session_id TEXT, presentation_id TEXT UNIQUE,
   state TEXT NOT NULL CHECK(state IN ('pending','committed','superseded','cancelled','stale','no_op','unavailable','error','cleaning')),
   result TEXT, result_hash TEXT, presentation_hash TEXT,
   kind TEXT NOT NULL DEFAULT 'memory' CHECK(kind IN ('memory','purge')), continuation TEXT, continuation_hash TEXT,
+  cleanup_plan_hash TEXT CHECK(cleanup_plan_hash IS NULL OR (length(cleanup_plan_hash)=64 AND cleanup_phase IS 'external-cleanup')),
+  cleanup_set_hash TEXT CHECK(length(cleanup_set_hash)=64),
+  cleanup_phase TEXT CHECK(cleanup_phase IN ('external-cleanup','sqlite-maintenance')),
+  CHECK((cleanup_set_hash IS NOT NULL)=(cleanup_phase IS 'external-cleanup')),
+  CHECK((state='cleaning')=(cleanup_phase IS NOT NULL)),
+  CHECK(cleanup_phase IS NULL OR (cleanup_phase='external-cleanup')=(presentation_hash IS NOT NULL)),
   CHECK((kind='memory' AND session_id IS NOT NULL AND presentation_id IS NOT NULL AND presentation_hash IS NOT NULL
     AND state!='cleaning' AND continuation IS NULL AND continuation_hash IS NULL)
     OR (kind='purge' AND session_id IS NULL AND presentation_id IS NULL
@@ -1018,7 +1075,7 @@ WHEN NEW.operation_id IS NOT OLD.operation_id OR NEW.summary_event_id IS NOT OLD
 BEGIN SELECT RAISE(ABORT,'operation-delivery-monotonic'); END;
 CREATE TRIGGER immutable_operation_delivery_delete BEFORE DELETE ON host_operation_delivery WHEN euler_purge_writer()!=1 BEGIN SELECT RAISE(ABORT,'append-only'); END;
 CREATE TRIGGER operation_event_target BEFORE INSERT ON memory_events
-WHEN NEW.operation_id IS NOT NULL AND NEW.kind NOT IN ('purge-logical-commit','purge-cleanup-incomplete','purge-controlled-complete') AND NOT EXISTS (
+WHEN NEW.operation_id IS NOT NULL AND NEW.kind NOT IN ('purge-logical-commit','purge-cleanup-incomplete') AND NOT EXISTS (
   SELECT 1 FROM pending_operations o JOIN host_presentations p ON p.presentation_id=o.presentation_id
   JOIN presentation_targets t ON t.presentation_id=p.presentation_id
   WHERE o.operation_id=NEW.operation_id AND o.state='pending' AND p.kind=NEW.kind AND o.presentation_hash=p.payload_hash
@@ -1204,10 +1261,10 @@ CREATE INDEX memory_corroboration ON provenance_refs(owner_id,source_event_id) W
 CREATE INDEX rule_file_lookup ON project_rule_publications(project_id,dev,ino);
 CREATE INDEX memory_heads_eligibility ON memory_heads(lifecycle, verification, scope_kind, scope_id, scope_resolved);
 PRAGMA user_version=${probeSchemaVersion};
-` + ['project_rule_publications','capture_scope_sources','capture_job_sources','capture_scope_resolutions','session_project_bindings','workspaces','workspace_projects','memory_discovery_projects','memory_discovery_targets','presentation_targets','activation_batches','schema_meta','sessions','execution_streams','execution_events','memory_applicability','comparison_peers','request_events','request_source_grants','request_assembly_memories','projects','project_resources','memory_scopes','conflict_sets','conflict_members','verification_evidence','verification_source_units','proposal_evidence','proposal_source_units','projection_jobs','feedback_events','source_query_receipts','store_recovery_events','store_recovered_owners'].map(table => `
+` + ['project_rule_publications','capture_scope_sources','capture_job_sources','capture_scope_resolutions','session_project_bindings','workspaces','workspace_projects','memory_discovery_projects','memory_discovery_targets','presentation_targets','activation_batches','schema_meta','sessions','execution_streams','execution_events','memory_applicability','comparison_peers','request_events','request_source_grants','request_assembly_memories','request_assembly_contexts','request_assembly_sources','purge_receipts','projects','project_resources','memory_scopes','conflict_sets','conflict_members','verification_evidence','verification_source_units','proposal_evidence','proposal_source_units','projection_jobs','feedback_events','source_query_receipts','store_recovery_events','store_recovered_owners'].map(table => `
 CREATE TRIGGER immutable_${table}_update BEFORE UPDATE ON ${table} ${['request_events','execution_events','execution_streams','store_recovery_events'].includes(table) ? 'WHEN euler_purge_writer()!=1 ' : ''}BEGIN SELECT RAISE(ABORT,'append-only'); END;
 CREATE TRIGGER immutable_${table}_delete BEFORE DELETE ON ${table} WHEN euler_purge_writer()!=1 BEGIN SELECT RAISE(ABORT,'append-only'); END;
-`).join('') + ['owner_policies','project_rule_publications','capture_scope_sources','intent_tasks','capture_scope_resolutions','session_project_bindings','memory_heads','intent_heads','owner_fences','host_operation_delivery','workspaces','workspace_projects','host_presentations','pending_operations','presentation_targets','activation_batches','schema_meta','sessions','intent_events','owner_activities','maintenance_residuals','execution_streams','execution_events','request_runs','request_events','request_source_grants','request_assemblies','request_assembly_memories','request_attempts','memory_records','memory_revisions','memory_events','comparison_peers','memory_applicability','capture_jobs','capture_job_sources','provenance_refs',
+`).join('') + ['owner_policies','project_rule_publications','capture_scope_sources','intent_tasks','capture_scope_resolutions','session_project_bindings','memory_heads','intent_heads','owner_fences','host_operation_delivery','workspaces','workspace_projects','host_presentations','pending_operations','presentation_targets','activation_batches','schema_meta','sessions','intent_events','owner_activities','maintenance_residuals','execution_streams','execution_events','request_runs','request_events','request_source_grants','request_assemblies','request_assembly_memories','request_assembly_contexts','request_assembly_sources','purge_receipts','request_attempts','memory_records','memory_revisions','memory_events','comparison_peers','memory_applicability','capture_jobs','capture_job_sources','provenance_refs',
   'verification_runs','verification_evidence','verification_source_units','proposal_evidence','proposal_source_units','projection_jobs','feedback_events','search_projection_jobs','source_projection_jobs','conflict_sets','conflict_members','evolution_proposals','memory_discovery_grants','memory_discovery_targets','source_appends','source_units','source_query_receipts','host_info_batches','capture_work','capture_work_sources','compartments','store_snapshots','store_restores','store_recovery_events','store_recovered_owners'].map(table => `
 CREATE TRIGGER owned_${table}_insert BEFORE INSERT ON ${table}
 WHEN euler_store_writer()!=1 BEGIN SELECT RAISE(ABORT,'store-owned-identity'); END;
@@ -1225,6 +1282,9 @@ WHEN NEW.batch_id IS NOT OLD.batch_id OR NEW.job_id IS NOT OLD.job_id OR NEW.own
     OR NEW.entry_hash IS NOT OLD.entry_hash OR NEW.delivered_at IS NOT OLD.delivered_at))
   OR (OLD.read_state='read' AND (NEW.read_state IS NOT OLD.read_state OR NEW.read_at IS NOT OLD.read_at))
 BEGIN SELECT RAISE(ABORT,'host-info-state-monotonic'); END;
+CREATE TRIGGER guarded_cleanup_set BEFORE UPDATE ON pending_operations
+WHEN OLD.cleanup_phase IS 'external-cleanup' AND NEW.cleanup_phase IS 'external-cleanup'
+  AND NEW.cleanup_set_hash IS NOT OLD.cleanup_set_hash BEGIN SELECT RAISE(ABORT,'immutable-cleanup-set'); END;
 CREATE TRIGGER immutable_pending_delete BEFORE DELETE ON pending_operations WHEN euler_purge_writer()!=1 BEGIN SELECT RAISE(ABORT,'append-only'); END;
 CREATE TRIGGER immutable_presentation_update BEFORE UPDATE ON host_presentations
 WHEN NEW.acknowledged<OLD.acknowledged OR ${['presentation_id','session_id','branch_id','ordinal','epoch','token','kind','operation_id',
@@ -2264,12 +2324,15 @@ export class ProbeStore {
     this.#db.prepare(`INSERT INTO request_events (event_id,run_id,seq,kind,attempt_id,activity_id,created_at,payload,hash,
       agent_kind,agent_terminal,agent_route,file_observed,tool_outcome,source_owner,source_event_id,discovery_grant_id,
       cache_epoch,guidance_only,reconciliation,response_stop,step_phase,step_kind,step_outcome,step_claim_head_id,step_call_id,
-      step_fallback_ordinal,assembly_id,input_tokens,output_tokens,finish_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      step_fallback_ordinal,assembly_id,input_tokens,output_tokens,finish_reason,
+      guidance_run_id,window_id,prefix_hash,operation_hash,policy_version,policy_content_hash)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
       .run(eventId, runId, seq, kind, attemptId, activityId, createdAt, payload, hash, facts.agent_kind,
         facts.agent_terminal, facts.agent_route, facts.file_observed, facts.tool_outcome, facts.source_owner,
         facts.source_event_id, facts.discovery_grant_id, facts.cache_epoch, facts.guidance_only, facts.reconciliation, facts.response_stop ?? null,
         facts.step_phase, facts.step_kind, facts.step_outcome, facts.step_claim_head_id, facts.step_call_id, facts.step_fallback_ordinal,
-        facts.assembly_id, facts.input_tokens, facts.output_tokens, facts.finish_reason);
+        facts.assembly_id, facts.input_tokens, facts.output_tokens, facts.finish_reason, facts.guidance_run_id, facts.window_id,
+        facts.prefix_hash, facts.operation_hash, facts.policy_version, facts.policy_content_hash);
     if (facts.agent_kind === 'source-access') {
       const event = parsed.event as Extract<AgentEvent, { kind: 'source-access' }>;
       for (const [ordinal, grant] of (event.sourceGrantIds ?? []).entries())
@@ -2300,7 +2363,7 @@ export class ProbeStore {
     this.#verifiedAgentVersion = version;
   }
 
-  #assemblyMemories(assemblyId: string): { recordId: string; revisionId: string; headEventId: string; reason: AssemblyMemoryUse['reason'] }[] {
+  #assemblyMemories(assemblyId: string): AssemblyMemoryUse[] {
     const rows = this.#db.prepare('SELECT * FROM request_assembly_memories WHERE assembly_id=? ORDER BY ordinal').all(assemblyId);
     return rows.map((row, index) => {
       check(Number(row.ordinal) === index, 'ledger-evidence-gap');
@@ -2308,24 +2371,27 @@ export class ProbeStore {
         recordId: String(row.record_id),
         revisionId: String(row.revision_id),
         headEventId: String(row.head_event_id),
+        hash: String(row.hash), contentHash: String(row.content_hash),
         reason: String(row.reason) as AssemblyMemoryUse['reason'],
       };
     });
   }
 
-  #checkAssemblyMemories(assemblyId: string, usedMemories: readonly AssemblyMemoryUse[]): void {
+  #checkAssemblyMemories(assemblyId: string, usedMemories: readonly AssemblyMemoryUse[]): AssemblyMemoryUse[] {
     const typed = this.#assemblyMemories(assemblyId);
     check(typed.length === usedMemories.length && typed.every((row, index) => {
       const use = usedMemories[index]!;
       return row.recordId === use.recordId && row.revisionId === use.revisionId
-        && row.headEventId === use.headEventId && row.reason === use.reason;
+        && row.headEventId === use.headEventId && row.reason === use.reason && row.hash === use.hash && row.contentHash === use.contentHash;
     }), 'ledger-evidence-gap');
+    return typed.map((use, index) => ({ ...usedMemories[index], ...use }));
   }
 
   #verifyAssemblyMemories(): void {
     const version = Number(this.#db.prepare('PRAGMA data_version').get()!.data_version);
     if (version === this.#verifiedAssemblyMemoriesVersion) return;
-    check(!this.#db.prepare(`SELECT 1 FROM request_assembly_memories m
+    for (const table of ['request_assembly_memories','request_assembly_contexts','request_assembly_sources'])
+      check(!this.#db.prepare(`SELECT 1 FROM ${table} m
       JOIN request_assemblies a ON a.assembly_id=m.assembly_id
       JOIN request_runs r ON r.run_id=a.run_id WHERE r.redacted=1 LIMIT 1`).get(), 'ledger-evidence-gap');
     for (const row of this.#db.prepare(`SELECT a.assembly_id,a.used_memories FROM request_assemblies a
@@ -2363,15 +2429,39 @@ export class ProbeStore {
   }
 
   #requestAssembly(row: Record<string, unknown>): RequestAssembly {
+    const id = String(row.assembly_id);
+    const c = this.#db.prepare('SELECT * FROM request_assembly_contexts WHERE assembly_id=?').get(id);
+    const context = c ? {
+      ...requestEpoch(c),
+      ...(c.guidance_assembly_id !== null ? { guidanceAssemblyId: String(c.guidance_assembly_id) } : {}),
+    } : undefined;
+    if (c) check(c.selection_hash === sha256(String(row.selection)), 'ledger-evidence-gap');
+    check(row.context === (context ? JSON.stringify(context) : null), 'ledger-evidence-gap');
+    const frozen = JSON.parse(String(row.sources)) as SourceAck[];
+    const refs = this.#db.prepare(`SELECT a.*,s.owner_id,s.host_id FROM request_assembly_sources a
+      JOIN sessions s USING(session_id,branch_id) WHERE assembly_id=? ORDER BY ordinal`).all(id);
+    check(Array.isArray(frozen) && frozen.length === refs.length, 'ledger-evidence-gap');
+    const sources = refs.map((ref, ordinal) => {
+      const binding = { ownerId: String(ref.owner_id), hostId: String(ref.host_id), projectId: ref.project_id as string | null,
+        sessionId: String(ref.session_id), branchId: String(ref.branch_id) };
+      const ack: SourceAck = { schema: 'cli-source-ack@1', status: 'durable', binding,
+        eventId: String(ref.event_id), locator: String(ref.locator), hash: String(ref.hash),
+        byteLength: Number(ref.byte_length), contentHash: String(ref.content_hash) };
+      const original = frozen[ordinal]!;
+      check(ref.ordinal === ordinal && sameSourceAck(original, ack), 'ledger-evidence-gap');
+      // The identity hash includes the original wire key order.
+      return { ...original, ...ack, binding: { ...original.binding, ...binding } };
+    });
+    const usedMemories = this.#checkAssemblyMemories(id, JSON.parse(String(row.used_memories)));
     return {
       assemblyId: String(row.assembly_id), runId: String(row.run_id), epoch: Number(row.epoch),
       route: String(row.route), model: String(row.model), policyHash: String(row.policy_hash),
       estimator: String(row.estimator) as RequestAssembly['estimator'], identityHash: String(row.identity_hash),
       payloadHash: String(row.payload_hash), byteLength: Number(row.byte_length),
       estimatedTokens: Number(row.estimated_tokens), budget: JSON.parse(String(row.budget)),
-      sources: JSON.parse(String(row.sources)), usedMemories: JSON.parse(String(row.used_memories)),
+      sources, usedMemories,
       ...(row.claim_head_event_id ? { claimHeadEventId: String(row.claim_head_event_id) } : {}),
-      ...(row.context ? { context: JSON.parse(String(row.context)) } : {}),
+      ...(context ? { context } : {}),
       intent: row.intent_event_id ? { eventId: String(row.intent_event_id), hash: String(row.intent_hash) } : null,
       zones: JSON.parse(String(row.zones)), selection: JSON.parse(String(row.selection)),
       degradation: String(row.degradation) as RequestAssembly['degradation'],
@@ -2576,7 +2666,7 @@ export class ProbeStore {
         check(/^[a-f0-9]{64}$/.test(input.context.prefixHash)
           && /^[a-f0-9]{64}$/.test(input.context.operationHash), 'invalid-context-identity');
       }
-      this.#assertAgentContext(activity, this.requestStatus(activity, input.runId), input);
+      this.#assertAgentContext(activity, this.requestStatus(activity, input.runId), input, null);
       if (input.context) {
         const opening = this.#db.prepare("SELECT payload FROM request_events WHERE run_id=? AND kind='agent/event@v1' ORDER BY seq LIMIT 1").get(input.runId)!;
         const expected = policyMessage(this.#activePolicy(), JSON.parse(String(opening.payload)).event.files);
@@ -2634,9 +2724,19 @@ export class ProbeStore {
           JSON.stringify(input.sources), JSON.stringify(usedMemories), input.intent?.eventId ?? null, input.intent?.hash ?? null,
           JSON.stringify(input.zones), JSON.stringify(input.selection), input.degradation, 'not-dispatched', input.claimHeadEventId ?? null,
           input.context ? JSON.stringify(input.context) : null, capture?.phase ?? null, capture?.ordinal ?? null);
+      const context = input.context;
+      if (context) this.#db.prepare('INSERT INTO request_assembly_contexts VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+        .run(assemblyId, sha256(JSON.stringify(input.selection)), context.windowId, context.cacheEpoch, context.prefixHash, context.operationHash,
+          context.policyVersion ?? null, context.policyContentHash ?? null, context.guidanceRunId ?? null,
+          context.guidanceAssemblyId ?? null, context.discoveryGrantId ?? null);
+      for (const [ordinal, source] of input.sources.entries()) {
+        this.#db.prepare('INSERT INTO request_assembly_sources VALUES (?,?,?,?,?,?,?,?,?,?)')
+          .run(assemblyId, ordinal, source.binding.sessionId, source.binding.branchId, source.binding.projectId, source.eventId, source.locator,
+            source.hash, source.byteLength, source.contentHash);
+      }
       for (const [ordinal, use] of usedMemories.entries()) {
-        this.#db.prepare('INSERT INTO request_assembly_memories VALUES (?,?,?,?,?,?)')
-          .run(assemblyId, ordinal, use.recordId, use.revisionId, use.headEventId, use.reason);
+        this.#db.prepare('INSERT INTO request_assembly_memories VALUES (?,?,?,?,?,?,?,?)')
+          .run(assemblyId, ordinal, use.recordId, use.revisionId, use.headEventId, use.hash, use.contentHash, use.reason);
       }
       this.#requestEvent(input.runId, 'context/assembly@v1', null, JSON.stringify({
         schema: 'context/assembly@v1', assemblyId, runId: input.runId, epoch: input.epoch, route: input.route,
@@ -2716,7 +2816,7 @@ export class ProbeStore {
       check(frozenAssembly && this.#requestIntentCurrent(activity, run, frozenAssembly), 'intent-stale');
       check(input.adapterVersion !== 'local-counting@1' || isCountingAssembly(frozenAssembly), 'invalid-attempt');
       this.#verifyRequestSources([frozenAssembly], activity);
-      this.#assertAgentContext(activity, status, frozenAssembly);
+      this.#assertAgentContext(activity, status, frozenAssembly, frozenAssembly.assemblyId);
       if (run.ownerKind === 'session') this.correctionModelSummaries(activity);
       const projects = frozenAssembly.context?.discoveryGrantId ? this.#discoveryProjects(activity, frozenAssembly.context.discoveryGrantId).projects : undefined;
       for (const use of frozenAssembly.usedMemories) this.#assemblyMemory(activity, use, true, projects);
@@ -2762,7 +2862,7 @@ export class ProbeStore {
       const assembly = status.assemblies.find(item => item.assemblyId === attempt?.assemblyId);
       this.#verifyRequestSources(status.assemblies, activity, assembly?.assemblyId);
       if (assembly) {
-        this.#assertAgentContext(activity, status, assembly);
+        this.#assertAgentContext(activity, status, assembly, assembly.assemblyId);
         const projects = assembly.context?.discoveryGrantId ? this.#discoveryProjects(activity, assembly.context.discoveryGrantId).projects : undefined;
         for (const use of assembly.usedMemories) this.#assemblyMemory(activity, use, true, projects);
       }
@@ -2772,14 +2872,17 @@ export class ProbeStore {
     });
   }
 
-  #assertAgentContext(activity: Activity, status: RequestStatus, assembly: Pick<RequestAssemblyInput, 'context' | 'sources' | 'usedMemories' | 'intent' | 'selection'>): void {
+  #assertAgentContext(activity: Activity, status: RequestStatus, assembly: RequestAssemblyInput | RequestAssembly, frozenId: string | null): void {
     // Counting probes also append task-outcome Agent events without using model windows.
     if (!this.#db.prepare("SELECT 1 FROM request_events WHERE run_id=? AND agent_kind='window-opened'").get(status.run.runId)) {
       check(!assembly.context, 'context-owner-mismatch'); return;
     }
     check(assembly.context, 'context-identity-required');
     const agent = this.#readAgentLedger(status);
-    const current = agent.cacheEpoch;
+    const transition = this.#db.prepare(`SELECT * FROM request_events WHERE run_id=?
+      AND agent_kind IN ('cache-epoch-opened','cache-epoch-invalidated') ORDER BY seq DESC LIMIT 1`).get(status.run.runId);
+    const current = transition?.agent_kind === 'cache-epoch-opened' ? requestEpoch(transition) : null;
+    check(JSON.stringify(current) === JSON.stringify(agent.cacheEpoch), 'ledger-evidence-gap');
     const policy = this.#activePolicy();
     check(assembly.context.policyVersion === policy?.version && assembly.context.policyContentHash === policy?.contentHash, 'policy-stale');
     for (const selected of agent.windows.at(-1)?.compartments ?? []) {
@@ -2811,7 +2914,10 @@ export class ProbeStore {
     check(current.operationHash === sha256(JSON.stringify(this.correctionModelSummaries(activity))), 'operation-summary-stale');
     check(JSON.stringify(assembly.usedMemories ?? []) === JSON.stringify(this.agentMemoryUses(activity, status.run.runId, assembly.sources)),
       'assembly-memory-mismatch');
-    check(JSON.stringify(assembly.selection) === JSON.stringify(this.agentSourceSelections(activity, status.run.runId, assembly.sources)),
+    const selectionHash = frozenId !== null
+      ? this.#db.prepare('SELECT selection_hash FROM request_assembly_contexts WHERE assembly_id=?').get(frozenId)?.selection_hash
+      : sha256(JSON.stringify(assembly.selection));
+    check(selectionHash === sha256(JSON.stringify(this.agentSourceSelections(activity, status.run.runId, assembly.sources))),
       'assembly-retrieval-mismatch');
   }
 
@@ -3178,8 +3284,10 @@ export class ProbeStore {
     check(run.state !== 'revoked' || events.some(row => row.kind === 'run-revoked'), 'ledger-evidence-gap');
     check(run.state !== 'sealed' || events.some(row => row.kind === 'run-sealed'), 'ledger-evidence-gap');
     const isCapture = this.#isCaptureRun(run);
+    const decoded: RequestStatus['assemblies'][number][] = [];
     for (const assembly of assemblies) {
       const decodedAssembly = this.#requestAssembly(assembly);
+      decoded.push({ ...decodedAssembly, state: String(assembly.state) as RequestAssemblyState });
       check(assemblyIdentityHash(decodedAssembly) === assembly.identity_hash, 'ledger-evidence-gap');
       const capture = isCapture ? captureRouteFacts(decodedAssembly.route) : null;
       check(assembly.capture_phase === (capture?.phase ?? null) && assembly.fallback_ordinal === (capture?.ordinal ?? null), 'ledger-evidence-gap');
@@ -3192,7 +3300,6 @@ export class ProbeStore {
       }
       check(JSON.stringify(assemblyPayload.sources) === JSON.stringify(decodedAssembly.sources.map(source => ({ eventId: source.eventId, hash: source.hash })))
         && JSON.stringify(assemblyPayload.usedMemories) === JSON.stringify(decodedAssembly.usedMemories), 'ledger-evidence-gap');
-      this.#checkAssemblyMemories(String(assembly.assembly_id), decodedAssembly.usedMemories);
       const assemblyAttempts = attempts.filter(attempt => attempt.assembly_id === assembly.assembly_id);
       for (const [index, attempt] of assemblyAttempts.entries()) {
         check(attempt.ordinal === index + 1 && attempt.payload_hash === assembly.payload_hash
@@ -3233,7 +3340,7 @@ export class ProbeStore {
         ...(row.output_tokens != null ? { outputTokens: Number(row.output_tokens) } : {}),
         ...(row.finish_reason != null ? { finishReason: String(row.finish_reason) } : {}),
         ...(row.kind === 'capture/step@v1' ? { step: steps.get(String(row.event_id))! } : {}) })),
-      assemblies: assemblies.map(row => ({ ...this.#requestAssembly(row), state: String(row.state) as RequestStatus['assemblies'][number]['state'] })),
+      assemblies: decoded,
       attempts: attempts.map(row => this.#requestAttempt(row, run)),
       revoked: run.state === 'revoked', sealed: run.state === 'sealed',
       ...this.#requestRecoveryStatus(run.ownerKind, run.ownerId),
@@ -3268,7 +3375,7 @@ export class ProbeStore {
       this.#requestRecoveryGate(activity, ledger.run.relatedRunId, runId);
       const assembly = ledger.assemblies.at(-1);
       this.#verifyRequestSources(ledger.assemblies, activity, assembly?.assemblyId);
-      if (assembly) this.#assertAgentContext(activity, ledger, assembly);
+      if (assembly) this.#assertAgentContext(activity, ledger, assembly, assembly.assemblyId);
       const intent = this.readIntent(activity);
       check(assembly && intent?.status === 'active' && intent.eventId === assembly.intent?.eventId && intent.hash === assembly.intent.hash, 'intent-stale');
       check(Date.now() - Date.parse(ledger.run.authorizedAt) < ledger.run.budget.wallClockMs, 'run-deadline');
@@ -8586,7 +8693,7 @@ export class ProbeStore {
       this.#readComparisonPeers(String(row.event_id));
     }
     for (const row of this.#db.prepare('SELECT * FROM feedback_events').all()) this.#readFeedbackReceipt(row);
-    for (const row of this.#db.prepare("SELECT * FROM memory_events WHERE receipt_id IS NOT NULL AND kind NOT IN ('purge-logical-commit','purge-cleanup-incomplete','purge-controlled-complete')").all()) this.#readOwnerReceipt(row);
+    for (const row of this.#db.prepare("SELECT * FROM memory_events WHERE receipt_id IS NOT NULL AND kind NOT IN ('purge-logical-commit','purge-cleanup-incomplete')").all()) this.#readOwnerReceipt(row);
     for (const row of this.#db.prepare("SELECT DISTINCT operation_id FROM memory_events WHERE kind='purge-cleanup-incomplete'").all())
       this.#purgeFailures(String(row.operation_id));
     for (const session of this.#db.prepare('SELECT * FROM session_scopes').all()) {
@@ -9436,6 +9543,9 @@ export class ProbeStore {
   #purgeContinuation(): PurgeContinuation | null {
     const rows = this.#db.prepare("SELECT * FROM pending_operations WHERE kind='purge' AND state='cleaning'").all();
     check(rows.length <= 1, 'purge-operation-evidence-gap');
+    check(!this.#db.prepare(`SELECT 1 FROM purge_receipts r WHERE NOT EXISTS
+      (SELECT 1 FROM pending_operations o WHERE o.operation_id=r.operation_id AND o.kind='purge' AND o.state='committed')`).get(),
+    'purge-completion-evidence-gap');
     check(!this.#db.prepare(`SELECT 1 FROM memory_events e WHERE e.kind='purge-logical-commit' AND NOT EXISTS
       (SELECT 1 FROM pending_operations o WHERE o.operation_id=e.operation_id AND o.kind='purge' AND o.state IN ('cleaning','committed'))`).get(),
     'purge-continuation-evidence-gap');
@@ -9446,11 +9556,16 @@ export class ProbeStore {
     check(sha256(String(row.continuation)) === row.continuation_hash, 'purge-continuation-evidence-gap');
     const continuation = JSON.parse(String(row.continuation)) as PurgeContinuation;
     check(continuation.schema === 'purge-continuation@1' && continuation.operationId === row.operation_id
-      && ['external-cleanup','sqlite-maintenance'].includes(continuation.phase) && Array.isArray(continuation.sources), 'purge-continuation-evidence-gap');
-    if (continuation.phase === 'sqlite-maintenance') check(row.presentation_hash === null && JSON.stringify(continuation) === JSON.stringify({
+      && continuation.phase === row.cleanup_phase && (row.cleanup_phase === 'external-cleanup' || row.cleanup_phase === 'sqlite-maintenance') && Array.isArray(continuation.sources), 'purge-continuation-evidence-gap');
+    if (row.cleanup_phase === 'sqlite-maintenance') check(row.presentation_hash === null && JSON.stringify(continuation) === JSON.stringify({
       schema: 'purge-continuation@1', operationId: continuation.operationId, phase: 'sqlite-maintenance',
       carriers: [], backups: [], inventory: [], sources: [],
     }), 'purge-continuation-evidence-gap');
+    if (row.cleanup_phase === 'external-cleanup') {
+      const { schema, operationId, phase, carriers, backups, inventory, sources } = continuation;
+      check(sha256(JSON.stringify({ schema, operationId, phase, carriers, backups, inventory, sources })) === row.cleanup_set_hash,
+        'purge-continuation-evidence-gap');
+    }
     const sourceCarriers = continuation.inventory.filter(carrier => carrier.role === 'source');
     check(continuation.sources.length === sourceCarriers.length && new Set(continuation.sources.map(item => item.source.path)).size === sourceCarriers.length
       && continuation.sources.every(item => sourceCarriers.some(carrier => carrier.file.path === item.source.path
@@ -9473,7 +9588,8 @@ export class ProbeStore {
     check(new Set(continuation.outputStarted).size === (continuation.outputStarted?.length ?? 0)
       && (continuation.outputStarted ?? []).every(index => Number.isSafeInteger(index)
         && continuation.carriers[index]?.role === 'project-output' && continuation.carriers[index]?.ruleCleanup), 'purge-continuation-evidence-gap');
-    return continuation;
+    check(cleanupPlanHash(continuation) === row.cleanup_plan_hash, 'purge-continuation-evidence-gap');
+    return { ...continuation, phase: row.cleanup_phase };
   }
 
   #purgeOutputClean(selection: PurgeCarrierSelection): boolean {
@@ -9560,8 +9676,8 @@ export class ProbeStore {
         for (const publication of survivingPublications) this.#recordRulePublication(publication);
         const result = JSON.stringify({ receiptId: operationId }), continuationBytes = JSON.stringify(continuation);
         this.#db.prepare(`INSERT INTO pending_operations
-          (operation_id,state,result,result_hash,presentation_hash,kind,continuation,continuation_hash)
-          VALUES (?,'cleaning',?,?,?,'purge',?,?)`).run(operationId, result, sha256(result), digest, continuationBytes, sha256(continuationBytes));
+          (operation_id,state,result,result_hash,presentation_hash,kind,cleanup_phase,cleanup_set_hash,continuation,continuation_hash)
+          VALUES (?,'cleaning',?,?,?,'purge','external-cleanup',?,?,?)`).run(operationId, result, sha256(result), digest, sha256(continuationBytes), continuationBytes, sha256(continuationBytes));
         const payload = JSON.stringify(receipt);
         this.#db.prepare(`INSERT INTO memory_events (event_id,kind,operation_id,receipt_id,receipt_payload,receipt_hash,created_at)
           VALUES (?,'purge-logical-commit',?,?,?,?,?)`).run(operationId, operationId, operationId, payload, sha256(payload), new Date().toISOString());
@@ -9650,8 +9766,13 @@ export class ProbeStore {
         const bytes = snapshotBytes(selection.file);
         check(sha256(bytes) === selection.hash && bytes.length === selection.bytes, 'purge-source-carrier-changed');
         inspectPurgeLines(selection, work!.plan, bytes);
+        // Blank lines are valid only when resuming a previously verified range.
+        for (const [ordinal, range] of work!.plan.ranges.entries())
+          check(sha256(bytes.subarray(range.offset, range.offset + range.bytes)) === selection.entries[ordinal]!.hash,
+            'purge-source-entry-changed');
+        const previous = cleanupPlanHash(continuation);
         continuation[group] ??= []; continuation[group].push(work!);
-        this.#savePurgeContinuation(continuation);
+        this.#savePurgeContinuation(continuation, previous);
       });
     }
     check(this.#assertCoordinator(coordinator).state === 'cleaning', 'maintenance-not-exclusive');
@@ -9751,7 +9872,7 @@ export class ProbeStore {
         this.#purging = true;
         try {
           this.#db.prepare('DELETE FROM maintenance_residuals WHERE store_id=?').run(this.#storeId);
-          check(this.#db.prepare("UPDATE pending_operations SET presentation_hash=NULL,continuation=?,continuation_hash=? WHERE operation_id=? AND state='cleaning'")
+          check(this.#db.prepare("UPDATE pending_operations SET presentation_hash=NULL,cleanup_set_hash=NULL,cleanup_plan_hash=NULL,cleanup_phase='sqlite-maintenance',continuation=?,continuation_hash=? WHERE operation_id=? AND state='cleaning' AND cleanup_phase='external-cleanup'")
             .run(bytes, sha256(bytes), continuation.operationId).changes === 1, 'purge-continuation-evidence-gap');
         } finally { this.#purging = false; }
         this.#purgePreviews.clear();
@@ -9763,17 +9884,18 @@ export class ProbeStore {
   purgeCompletion(operationId?: string): PurgeCompletion | null {
     return this.#transaction(() => {
       if (operationId) uuid(operationId);
-      const row = this.#db.prepare(`SELECT * FROM memory_events WHERE kind='purge-controlled-complete'
-        ${operationId ? 'AND operation_id=?' : ''} ORDER BY rowid DESC LIMIT 1`).get(...operationId ? [operationId] : []);
+      const row = this.#db.prepare(`SELECT * FROM purge_receipts
+        ${operationId ? 'WHERE operation_id=?' : ''} ORDER BY rowid DESC LIMIT 1`).get(...operationId ? [operationId] : []);
       if (!row) return null;
       const id = String(row.operation_id), operation = this.#db.prepare("SELECT * FROM pending_operations WHERE operation_id=? AND kind='purge'").get(id);
       check(operation?.state === 'committed' && operation.continuation === null && operation.continuation_hash === null
-        && operation.presentation_hash === null && row.record_id === null && sha256(String(row.receipt_payload)) === row.receipt_hash,
+        && operation.presentation_hash === null && operation.cleanup_phase === null && row.store_id === this.#storeId,
       'purge-completion-evidence-gap');
-      const receipt = JSON.parse(String(row.receipt_payload)) as PurgeCompletion['receipt'];
-      check(Number.isSafeInteger(receipt.epoch) && receipt.epoch > 0 && JSON.stringify(receipt) === JSON.stringify({
-        schema: 'purge/controlled-complete@1', operationId: id, status: 'controlled-complete', storeId: this.#storeId, epoch: receipt.epoch,
-      }), 'purge-completion-evidence-gap');
+      const receipt: PurgeCompletion['receipt'] = {
+        schema: 'purge/controlled-complete@1', operationId: id, status: 'controlled-complete', storeId: this.#storeId, epoch: Number(row.epoch),
+      };
+      check(Number.isSafeInteger(receipt.epoch) && receipt.epoch > 0 && sha256(JSON.stringify(receipt)) === row.receipt_hash,
+        'purge-completion-evidence-gap');
       const logical = this.#db.prepare("SELECT receipt_payload,receipt_hash FROM memory_events WHERE operation_id=? AND kind='purge-logical-commit'").get(id);
       check(logical && sha256(String(logical.receipt_payload)) === logical.receipt_hash
         && logical.receipt_payload === JSON.stringify({ schema: 'purge/logical-commit@1', operationId: id, status: 'logical-commit' }), 'purge-receipt-evidence-gap');
@@ -9807,12 +9929,12 @@ export class ProbeStore {
         check(fence.state === 'cleaning' && this.#purgeContinuation()?.phase === 'sqlite-maintenance', 'purge-cleanup-incomplete');
         const receipt: PurgeCompletion['receipt'] = { schema: 'purge/controlled-complete@1', operationId,
           status: 'controlled-complete', storeId: this.#storeId, epoch: fence.epoch + 1 };
-        const payload = JSON.stringify(receipt), id = randomUUID();
         this.#purging = true;
         try {
-          this.#db.prepare("UPDATE pending_operations SET state='committed',continuation=NULL,continuation_hash=NULL WHERE operation_id=?").run(operationId);
-          this.#db.prepare(`INSERT INTO memory_events (event_id,kind,operation_id,receipt_id,receipt_payload,receipt_hash,created_at)
-            VALUES (?,'purge-controlled-complete',?,?,?,?,?)`).run(id, operationId, id, payload, sha256(payload), new Date().toISOString());
+          check(this.#db.prepare("UPDATE pending_operations SET state='committed',cleanup_phase=NULL,continuation=NULL,continuation_hash=NULL WHERE operation_id=? AND cleanup_phase='sqlite-maintenance'")
+            .run(operationId).changes === 1, 'purge-cleanup-incomplete');
+          this.#db.prepare('INSERT INTO purge_receipts VALUES (?,?,?,?)')
+            .run(operationId, this.#storeId, receipt.epoch, sha256(JSON.stringify(receipt)));
           this.#reopenMaintenance(true);
         } finally { this.#purging = false; }
         return this.purgeCompletion(operationId)!;
@@ -9820,12 +9942,14 @@ export class ProbeStore {
     });
   }
 
-  #savePurgeContinuation(continuation: PurgeContinuation): void {
+  #savePurgeContinuation(continuation: PurgeContinuation, previousPlanHash = cleanupPlanHash(continuation)): void {
     const bytes = JSON.stringify(continuation);
     this.#purging = true;
     try {
-      check(this.#db.prepare("UPDATE pending_operations SET continuation=?,continuation_hash=? WHERE operation_id=? AND kind='purge' AND state='cleaning'")
-        .run(bytes, sha256(bytes), continuation.operationId).changes === 1, 'purge-continuation-evidence-gap');
+      check(this.#db.prepare(`UPDATE pending_operations SET continuation=?,continuation_hash=?,cleanup_plan_hash=?
+        WHERE operation_id=? AND kind='purge' AND cleanup_phase='external-cleanup' AND cleanup_plan_hash IS ?`)
+        .run(bytes, sha256(bytes), cleanupPlanHash(continuation), continuation.operationId, previousPlanHash).changes === 1,
+      'purge-continuation-evidence-gap');
     } finally { this.#purging = false; }
   }
 

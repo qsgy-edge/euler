@@ -50,7 +50,7 @@ CREATE TRIGGER immutable_store_owner_issues_delete BEFORE DELETE ON store_owner_
 WHEN euler_purge_writer()!=1 BEGIN SELECT RAISE(ABORT,'append-only'); END;`;
 export const recoveryReadDDL = readTables + receiptGuard + ownerSeals + ownerIssues;
 
-export const probeSchemaVersion = 40;
+export const probeSchemaVersion = 41;
 
 function catalog(db: DatabaseSync) {
   const objects = db.prepare(`SELECT type,name,tbl_name,sql FROM sqlite_schema

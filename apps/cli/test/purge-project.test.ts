@@ -439,7 +439,11 @@ test('legacy committed whole-file cleanup reconciles absence but never unlinks a
     const continuation: PurgeContinuation = JSON.parse(String(row.continuation));
     continuation.carriers.push(selected);
     const bytes = JSON.stringify(continuation);
-    db.prepare("UPDATE pending_operations SET continuation=?,continuation_hash=? WHERE state='cleaning'").run(bytes, sha256(bytes));
+    const guard = db.prepare("SELECT sql FROM sqlite_schema WHERE name='guarded_cleanup_set'").get()!;
+    db.exec('DROP TRIGGER guarded_cleanup_set');
+    db.prepare("UPDATE pending_operations SET continuation=?,continuation_hash=?,cleanup_set_hash=? WHERE state='cleaning'")
+      .run(bytes, sha256(bytes), sha256(bytes));
+    db.exec(String(guard.sql));
   } finally { db.close(); }
   const resumed = openMaintenanceStore(sandbox), path = selected.file.path;
   try {

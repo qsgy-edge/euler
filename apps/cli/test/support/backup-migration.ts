@@ -5,30 +5,30 @@ import { isDeepStrictEqual } from 'node:util';
 
 const schemaSql = 'SELECT type,name,sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY type,name';
 
-// The 40 → 41 probe adds no business data. Preserve the audited checkpoint's exact
+// The 41 → 42 probe adds no business data. Preserve the audited checkpoint's exact
 // rows, including rowid-based ordering and all stream, head and control relationships.
 export function verifyMigration(db: DatabaseSync, snapshotPath: string, point: string) {
   const snapshot = new DatabaseSync(snapshotPath, { readOnly: true });
   try {
     assert.equal(db.prepare('PRAGMA quick_check').get()!.quick_check, 'ok');
     assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
-    const version = point === 'before-commit' ? 40 : 41;
+    const version = point === 'before-commit' ? 41 : 42;
     assert.equal(db.prepare('PRAGMA user_version').get()!.user_version, version);
     const expected = snapshot.prepare(schemaSql).all();
     const schema = db.prepare(schemaSql).all();
     const metadata = snapshot.prepare('SELECT * FROM schema_meta').get()!;
-    assert.equal(metadata.schema_version, 40);
+    assert.equal(metadata.schema_version, 41);
     const probe = schema.find(row => row.type === 'table' && row.name === 'synthetic_migration_probe');
-    if (version === 41) {
+    if (version === 42) {
       const definition = expected.find(row => row.type === 'table' && row.name === 'schema_meta')!;
-      assert.match(String(definition.sql), /CHECK\(schema_version=40\)/);
-      definition.sql = String(definition.sql).replace('CHECK(schema_version=40)', 'CHECK(schema_version=41)');
+      assert.match(String(definition.sql), /CHECK\(schema_version=41\)/);
+      definition.sql = String(definition.sql).replace('CHECK(schema_version=41)', 'CHECK(schema_version=42)');
       assert.equal(probe?.sql, 'CREATE TABLE synthetic_migration_probe(value TEXT NOT NULL) STRICT');
       assert.deepEqual(db.prepare('SELECT value FROM synthetic_migration_probe').all().map(row => row.value), ['forward migration committed']);
       metadata.schema_version = version;
       metadata.ddl_hash = createHash('sha256').update(JSON.stringify(schema)).digest('hex');
     }
-    assert.deepEqual(version === 40 ? schema : schema.filter(row => row !== probe), expected);
+    assert.deepEqual(version === 41 ? schema : schema.filter(row => row !== probe), expected);
     assert.deepEqual(db.prepare('SELECT * FROM schema_meta').all(), [metadata]);
 
     const counts: Record<string, number> = {};
