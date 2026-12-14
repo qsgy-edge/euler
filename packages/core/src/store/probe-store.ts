@@ -8,7 +8,7 @@ import type { AnalysisHeader, ExportSelection } from '../context/analysis-artifa
 import { assertPolicyRef, policyMessage, validatePolicyText } from '../context/active-policy.ts';
 import type { PolicyArtifact, PolicyRef } from '../context/active-policy.ts';
 import { replayAgent, responseInputIds, runTerminals } from '../context/agent-state.ts';
-import type { AgentEvent, AgentStatus, ToolResult } from '../context/agent-state.ts';
+import type { AgentEvent, AgentStatus, ModelReply, ToolResult } from '../context/agent-state.ts';
 import { isUntypedRemember, parseMemoryProposal, parseOwnerAgreement, parseOwnerStatement } from '../context/owner-memory.ts';
 import type { OwnerMemoryStatement } from '../context/owner-memory.ts';
 import { randomUUID } from 'node:crypto';
@@ -3139,6 +3139,10 @@ export class ProbeStore {
           check(run.ownerKind === 'job' && payload.jobId === run.ownerId && payload.inputHash === attempt.payload_hash
             && assembly && assembly.route === payload.route && assembly.claim_head_event_id === row.step_claim_head_id
             && assembly.capture_phase === row.step_phase && assembly.fallback_ordinal === row.step_fallback_ordinal, 'ledger-evidence-gap');
+          if (row.step_kind === 'tool') {
+            const response = [...steps.values()].find(s => s.kind === 'response' && s.attemptId === row.attempt_id);
+            check(response && sameBinding(response.source.binding, (payload.source as SourceAck).binding), 'ledger-evidence-gap');
+          }
           steps.set(String(row.event_id), {
             phase: row.step_phase as CaptureStep['phase'], kind: row.step_kind as CaptureStep['kind'],
             outcome: row.step_outcome as CaptureStep['outcome'], claimHeadEventId: row.step_claim_head_id as string | null,
@@ -4164,7 +4168,8 @@ export class ProbeStore {
   listCaptureJobs(activity: Activity, limit = 16, pendingOnly = false, consumer: CaptureJob['consumer'] = 'memory'): CaptureJob[] {
     return this.withActivity(activity, () => {
       check(Number.isSafeInteger(limit) && limit > 0 && limit <= 32, 'invalid-capture-limit');
-      return this.#db.prepare(`SELECT j.job_id FROM capture_jobs j JOIN session_scopes s ON s.session_id=j.source_owner
+      const jobs: CaptureJob[] = [];
+      const rows = this.#db.prepare(`SELECT j.job_id,w.run_id,w.stage FROM capture_jobs j JOIN session_scopes s ON s.session_id=j.source_owner
         LEFT JOIN capture_work w ON w.job_id=j.job_id
         WHERE s.owner_id=? AND (coalesce((SELECT project_id FROM capture_scope_resolutions sr WHERE sr.job_id=j.job_id),j.source_project_id) IS ?
           OR (j.source_owner=? AND j.source_project_id IS NULL)) AND j.consumer=? AND (?=0 OR ((j.status='pending' OR EXISTS(SELECT 1 FROM capture_scope_resolutions sr WHERE sr.job_id=j.job_id)) AND (w.stage IS NULL OR w.stage IN ('pending','proposing','verifying','comparing'))
@@ -4172,8 +4177,14 @@ export class ProbeStore {
           AND (j.scope_kind IS NOT 'session' OR j.source_owner=?
             OR EXISTS(SELECT 1 FROM capture_scope_resolutions sr WHERE sr.job_id=j.job_id))
           AND (j.consumer='memory' OR j.source_owner=?)
-        ORDER BY j.rowid LIMIT ?`)
-        .all(this.#binding.ownerId, this.#binding.projectId, this.#binding.sessionId, consumer, pendingOnly ? 1 : 0, this.#binding.sessionId, this.#binding.sessionId, limit).map(row => this.#captureJob(String(row.job_id)));
+        ORDER BY j.rowid`)
+        .iterate(this.#binding.ownerId, this.#binding.projectId, this.#binding.sessionId, consumer, pendingOnly ? 1 : 0, this.#binding.sessionId, this.#binding.sessionId);
+      for (const row of rows) {
+        if (pendingOnly && this.#foreignVerifierCall(row)) continue;
+        jobs.push(this.#captureJob(String(row.job_id)));
+        if (jobs.length === limit) break;
+      }
+      return jobs;
     });
   }
 
@@ -4297,6 +4308,18 @@ export class ProbeStore {
     });
   }
 
+  // The declaring response owns its tools until all their steps are durable.
+  // Another session's archive cannot see or reconcile a pending append here.
+  #foreignVerifierCall(work: Record<string, unknown>): boolean {
+    if (!work.run_id || !['verifying','comparing'].includes(String(work.stage))) return false;
+    const ledger = this.#readProjectRequestLedger(String(work.run_id));
+    const steps = ledger.events.flatMap(e => e.step ? [e.step] : []);
+    const reply = steps.findLast(s => s.phase === 'verifier' && s.kind === 'response' && s.outcome === 'response');
+    if (!reply || sameBinding(reply.source.binding, this.#binding)) return false;
+    const body = JSON.parse(this.#archiveRef(reply.source).text) as ModelReply;
+    return body.calls.some(call => !steps.some(s => s.attemptId === reply.attemptId && s.callId === call.id));
+  }
+
   claimCaptureJob(activity: Activity, jobId: string, budget: ProbeBudget, leaseMs: number): CaptureLease | null {
     return this.withActivity(activity, () => {
       validateBudget(budget);
@@ -4305,6 +4328,7 @@ export class ProbeStore {
       if (job.reason === 'recovered_with_gap') return null;
       const previous = this.#db.prepare('SELECT * FROM capture_work WHERE job_id=?').get(jobId);
       if (['complete','blocked','unknown'].includes(job.stage) || previous && Number(previous.lease_until) > Date.now()) return null;
+      if (previous && this.#foreignVerifierCall(previous)) return null;
       if (previous?.budget != null) {
         const fixed = this.#captureWorkBudget(previous);
         check((Object.keys(fixed) as (keyof ProbeBudget)[]).every(key => fixed[key] === budget[key]), 'capture-budget-mismatch');
@@ -4429,6 +4453,21 @@ export class ProbeStore {
       check(sha256(String(row.payload)) === row.hash, 'capture-evidence-gap');
       return sameBinding(JSON.parse(String(row.payload)).source.binding, ref.binding);
     });
+    // A verifier may have committed the tool append but not its step. The
+    // address is reserved by the reply in that session, not by a copied ID.
+    if (ref.eventId[14] === '8') {
+      for (const row of this.#db.prepare(`SELECT * FROM request_events WHERE source_owner=?
+        AND step_phase='verifier' AND step_kind='response' AND step_outcome='response'`).iterate(ref.binding.sessionId)) {
+        const payload = JSON.parse(String(row.payload));
+        check(sha256(String(row.payload)) === row.hash, 'capture-evidence-gap');
+        checkRequestFacts(row, payload);
+        const declaration = payload.source as SourceAck;
+        if (!sameBinding(declaration.binding, ref.binding)) continue;
+        const reply = JSON.parse(this.#archiveRef(declaration).text) as ModelReply;
+        if (reply.calls.some(call => captureToolEventId(declaration.eventId, call.id) === ref.eventId)) return true;
+      }
+      return false;
+    }
     // Before the step is recorded, a response uses its already-owned attempt identity.
     return !!this.#db.prepare(`SELECT 1 FROM request_attempts a
       JOIN capture_work w ON w.run_id=a.run_id JOIN capture_jobs j ON j.job_id=w.job_id
@@ -4500,6 +4539,10 @@ export class ProbeStore {
       check(callId === null || typeof callId === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(callId), 'invalid-tool-call');
       check((input.kind === 'tool') === (callId !== null) && captureOutputId(input.attemptId, callId) === input.source.eventId,
         'capture-output-identity');
+      if (input.kind === 'tool') {
+        const declaration = ledger.events.find(e => e.step?.kind === 'response' && e.attemptId === input.attemptId)?.step;
+        check(declaration && sameBinding(declaration.source.binding, input.source.binding), 'capture-output-identity');
+      }
       const payload = JSON.stringify({ schema: 'capture/step@v1', runId: ledger.run.runId,
         jobId: job.jobId, phase: input.phase, kind: input.kind, source: input.source, attemptId: input.attemptId,
         route: input.route, fallbackOrdinal: input.fallbackOrdinal, configHash: input.configHash, inputHash: input.inputHash,

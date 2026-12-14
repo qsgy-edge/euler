@@ -11,6 +11,13 @@ import { openProbe } from '../src/probe.ts';
 
 const route = { provider: 'synthetic', model: 'capture-fixture', route: 'synthetic-capture', authNamespace: 'synthetic', capability: 'standard' as const };
 
+test('archive children use stable SHA-256 UUIDv8 addresses for each operation domain', () => {
+  const parent = '00112233-4455-4677-8899-aabbccddeeff';
+  assert.equal(sourceEventId('capture-tool', parent, 'find'), '87264a3b-d0c4-804f-89c5-90edde42d7c3');
+  assert.equal(sourceEventId('historian-body', parent), '6929b678-8843-85fa-8550-fae2ce38970b');
+  assert.equal(sourceEventId('correction-summary', parent), 'abc5bc83-6036-8a7d-87a1-8da65c358154');
+});
+
 test('a started capture cannot lose or replace its authorized budget', () => {
   const sandbox = createSandbox(), probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
   try {

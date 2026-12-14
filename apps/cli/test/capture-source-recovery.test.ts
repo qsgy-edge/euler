@@ -8,7 +8,9 @@ import { setTimeout } from 'node:timers/promises';
 import test from 'node:test';
 import { CaptureRun, DEFAULT_BUDGET } from '@euler/core';
 import type { HostAdapter, ModelReply } from '@euler/core';
-import { createSandbox } from '../src/sandbox.ts';
+import { bindingOf, createSandbox, createSandboxSession } from '../src/sandbox.ts';
+import { openMaintenanceStore } from '../src/backup.ts';
+import { readPurgeCarriers } from '../src/purge.ts';
 import { openProbe } from '../src/probe.ts';
 
 const route = { provider: 'synthetic', model: 'capture-fixture', route: 'synthetic-capture', authNamespace: 'synthetic', capability: 'standard' as const };
@@ -16,9 +18,27 @@ const budget = { ...DEFAULT_BUDGET, maxModelAttempts: 8, maxToolCalls: 2, maxTot
 const worker = fileURLToPath(new URL('./support/capture-source-crash.ts', import.meta.url));
 const artifacts = join('artifacts', `capture-source-crash-${process.platform}-${Date.now()}`);
 
+test('purge includes an interrupted verifier failure with no source text in its result', t => {
+  const sandbox = createSandbox();
+  t.after(() => rmSync(sandbox.root, { recursive: true, force: true }));
+  const child = spawnSync(process.execPath, [worker, sandbox.root, 'find', 'durable-failure'], { encoding: 'utf8' });
+  assert.ifError(child.error);
+  const { eventId, recordId, output } = JSON.parse(child.stdout);
+  assert.equal(JSON.parse(output).outcome, 'failure');
+  const store = openMaintenanceStore(sandbox), coordinator = randomUUID();
+  try {
+    store.beginMaintenance(coordinator);
+    assert.ok(store.acquireMaintenance(coordinator).acquired);
+    const preview = store.previewPurge(coordinator, recordId, readPurgeCarriers(sandbox, store, coordinator));
+    assert.ok(preview.manifest.carriers.some(c => c.role === 'source' && c.entries.some(e => e.id === eventId)));
+  } finally { store.close(); }
+});
+
 for (const callId of ['find', 'read']) for (const boundary of ['before', 'after'])
   test(`a real verifier crash ${boundary} source ${callId} reservation commits result and charge together`, async () => {
     const sandbox = createSandbox(), directory = join(artifacts, `${callId}-${boundary}`);
+    const peer = { ...bindingOf(sandbox), sessionId: randomUUID() };
+    createSandboxSession(sandbox, peer);
     mkdirSync(directory, { recursive: true });
     let probe: ReturnType<typeof openProbe> | undefined;
     try {
@@ -32,8 +52,19 @@ for (const callId of ['find', 'read']) for (const boundary of ['before', 'after'
         code: child.status, signal: child.signal, checkpoint }, null, 2));
       cpSync(sandbox.root, join(directory, 'interrupted'), { recursive: true });
       await setTimeout(1050);
+      const other = openProbe(sandbox, undefined, undefined, peer, undefined, true);
+      try {
+        const job = other.store.listCaptureJobs(other.activity)[0]!;
+        assert.equal(other.store.claimCaptureJob(other.activity, job.jobId, budget, 10000), null);
+        assert.deepEqual(other.store.listCaptureJobs(other.activity, 1, true), []);
+      } finally { other.close(); }
       probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
       const job = probe.store.listCaptureJobs(probe.activity)[0]!;
+      if (boundary === 'after') {
+        const ref = probe.archive.lookup(checkpoint.eventId)!;
+        assert.equal(probe.store.isCaptureOutput(probe.activity, ref), true);
+        assert.throws(() => probe!.store.expandSource(probe!.activity, { ref, offset: 0, limit: 4096 }), /source-derived/);
+      }
       const lease = probe.store.claimCaptureJob(probe.activity, job.jobId, budget, 10000)!;
       assert(lease);
       const run = new CaptureRun(probe.store, lease, probe.archive, { proposer: [route], verifier: [route] });

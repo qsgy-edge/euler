@@ -26,13 +26,25 @@ function deliver(reply: ModelReply) {
 }
 deliver({ text: JSON.stringify({ type: 'decision', content: '项目测试应保留完整原始日志' }), calls: [], stop: 'end' });
 run = claim();
+if (boundary === 'durable-failure') {
+  const append = probe.archive.append.bind(probe.archive);
+  const recordId = run.status().record!.recordId;
+  probe.archive.append = (...args) => {
+    const ack = append(...args);
+    if (args[2] === 'tool') {
+      writeSync(1, JSON.stringify({ recordId, eventId: ack.eventId, output: probe.archive.read(ack).text }) + '\n');
+      process.kill(process.pid, 'SIGKILL');
+    }
+    return ack;
+  };
+}
 const exec = DatabaseSync.prototype.exec;
 DatabaseSync.prototype.exec = function(sql: string) {
   if (sql === 'COMMIT') {
     const row = this.prepare("SELECT payload FROM source_appends WHERE status='pending'").get();
     if (row) {
       const event = JSON.parse(JSON.parse(String(row.payload)).bytes);
-      if (event.role === 'tool' && JSON.parse(event.text).callId === callId) {
+      if (boundary !== 'durable-failure' && event.role === 'tool' && JSON.parse(event.text).callId === callId) {
         if (boundary === 'after') exec.call(this, sql);
         writeSync(1, JSON.stringify({ boundary, callId, eventId: event.eventId, output: event.text }) + '\n');
         process.kill(process.pid, 'SIGKILL'); throw new Error('process-was-not-killed');
@@ -41,6 +53,6 @@ DatabaseSync.prototype.exec = function(sql: string) {
   }
   return exec.call(this, sql);
 };
-deliver({ text: '', calls: [{ id: 'find', name: 'source.search', arguments: { query: '原始日志' } }], stop: 'tools' });
+deliver({ text: '', calls: [{ id: 'find', name: 'source.search', arguments: { query: '原始日志', ...(boundary === 'durable-failure' && { invalid: true }) } }], stop: 'tools' });
 if (callId === 'read') deliver({ text: '', calls: [{ id: 'read', name: 'source.expand', arguments: { eventId: input.eventId, offset: 0, limit: 4096 } }], stop: 'tools' });
 throw new Error('missed-crash-checkpoint');

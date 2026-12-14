@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue } from 'node:sqlite';
 import { check, sameBinding, sha256, sourceEventId } from '../contracts.ts';
 import type { SourceAck } from '../contracts.ts';
+import { captureToolEventId } from './request-ledger.ts';
 import { recoveryOwnerKey, recoveryReadKey, recoverySessionDigest } from './snapshot-recovery.ts';
 import type { BoundFile, BoundSource, MemoryRecord, SourceSearchHit, SourceUnitExcerpt } from './probe-store.ts';
 import type { ControlledFile, FilePresentation, FileReceipt } from '../context/file-contract.ts';
@@ -49,7 +50,7 @@ const identities: Record<string, readonly string[]> = {
 };
 
 type Row = Record<string, SQLInputValue>;
-type InterruptedTool = { declaration: string; name: string; success: boolean; modelResult: string; source: SourceAck };
+type InterruptedTool = { producer: 'agent' | 'capture'; declaration: string; name: string; success: boolean; modelResult: string; source: SourceAck };
 export interface PurgeCarrierEntry { id: string; value: unknown; hash: string; source?: SourceAck; content?: string }
 export interface PurgeCarrier {
   role: 'source' | 'owner-info' | 'receiver' | 'project-output'; file: BoundFile; hash: string; bytes: number;
@@ -917,7 +918,7 @@ function authorizedSources(recordId: string, rows: Map<string, Row[]>, selected:
       if (locators.has(tool.declaration)) { locators.add(locator); continue; }
       if (!tool.success) continue;
       if (tool.name === 'source.search' || tool.name === 'source.expand') {
-        if (returnedTargetSource(tool.name, tool.modelResult, evidence, locators, publications, tool.source, 'agent')) locators.add(locator);
+        if (returnedTargetSource(tool.name, tool.modelResult, evidence, locators, publications, tool.source, tool.producer)) locators.add(locator);
       } else if (tool.name === 'memory.search') {
         const page = JSON.parse(tool.modelResult);
         check(Array.isArray(page.results), 'purge-source-evidence-gap');
@@ -1176,7 +1177,30 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
         if (!entry?.content) continue;
         const result = JSON.parse(entry.content);
         if (result.callId !== call.callId || typeof result.modelResult !== 'string' || !['success', 'failure'].includes(result.outcome)) continue;
-        interruptedTools.set(ack.locator, { declaration: declaration.locator, name: call.name, success: result.outcome === 'success', modelResult: result.modelResult, source: ack });
+        interruptedTools.set(ack.locator, { producer: 'agent', declaration: declaration.locator, name: call.name, success: result.outcome === 'success', modelResult: result.modelResult, source: ack });
+        producers.set(ack.locator, String(row.run_id));
+      }
+    }
+  }
+  for (const row of rows.get('request_events')!) {
+    if (row.step_phase !== 'verifier' || row.step_kind !== 'response' || row.step_outcome !== 'response') continue;
+    const step = JSON.parse(String(row.payload)), declaration = exactSource(step.source, allSources);
+    if (!declaration || declaration.eventId !== row.attempt_id || declaration.binding.sessionId !== row.source_owner) continue;
+    const raw = sourceBodies.get(declaration.locator);
+    if (!raw) continue;
+    for (const call of JSON.parse(raw).calls) {
+      const id = captureToolEventId(declaration.eventId, call.id);
+      for (const ack of allSources.get(id) ?? []) {
+        if (!sameBinding(ack.binding, declaration.binding) || producers.has(ack.locator)) continue;
+        const entry = toolEntries.get(ack.locator);
+        const witness = rows.get('source_appends')!.find(w => w.source_owner === ack.binding.sessionId && w.source_event_id === id);
+        check(entry?.content && witness?.status === 'durable' && sha256(String(witness.payload)) === witness.payload_hash
+          && exactSource(JSON.parse(String(witness.payload)), allSources)?.locator === ack.locator, 'purge-source-evidence-gap');
+        const result = JSON.parse(entry.content);
+        check(result.schema === 'capture-tool@1' && result.callId === call.id && result.argumentsHash === sha256(JSON.stringify(call.arguments))
+          && typeof result.modelResult === 'string' && ['success','failure'].includes(result.outcome), 'purge-source-evidence-gap');
+        interruptedTools.set(ack.locator, { producer: 'capture', declaration: declaration.locator, name: call.name,
+          success: result.outcome === 'success', modelResult: result.modelResult, source: ack });
         producers.set(ack.locator, String(row.run_id));
       }
     }

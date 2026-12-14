@@ -36,13 +36,16 @@ for (const scenario of fixture.cases) {
   const cli = (name: string, command: string, args: string[] = [], expected = 0) =>
     run(name, ['apps/cli/src/main.ts', command, '--sandbox', sandbox.root, ...args], expected);
   const start = (name: string, args: string[] = []) => {
-    const fault = scenario === 'postcondition-failure' ? {
-      ...process.env, EULER_PURGE_TEST_POINT: scenario,
-      NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${new URL('../apps/cli/test/support/purge-fault-hook.ts', import.meta.url).href}`,
+    const hook = new URL('../apps/cli/test/support/purge-fault-hook.ts', import.meta.url);
+    const injection = scenario === 'postcondition-failure' ? {
+      env: { EULER_PURGE_TEST_POINT: scenario, NODE_OPTIONS: '--import=' + hook.href },
+      hookSha256: sha256(readFileSync(hook)), mutationSha256: sha256(readFileSync(new URL('purge-skipped-mutation.ts', hook))),
     } : undefined;
+    const fault = injection && { ...process.env, ...injection.env,
+      NODE_OPTIONS: [process.env.NODE_OPTIONS, injection.env.NODE_OPTIONS].filter(Boolean).join(' ') };
     const child = startCli(['purge', '--sandbox', sandbox.root, ...args], undefined, undefined, fault);
     const log = { name, cli: child, input: [] as string[] }; children.push(log);
-    commands.push({ command: [process.execPath, 'apps/cli/src/main.ts', 'purge', '--sandbox', sandbox.root, ...args], stdout: name + '.stdout.jsonl', stderr: name + '.stderr.txt', stdin: name + '.stdin.txt' });
+    commands.push({ command: [process.execPath, 'apps/cli/src/main.ts', 'purge', '--sandbox', sandbox.root, ...args], injection, stdout: name + '.stdout.jsonl', stderr: name + '.stderr.txt', stdin: name + '.stdin.txt' });
     return child;
   };
   const send = (child: ReturnType<typeof startCli>, input: string, event: string) => {
