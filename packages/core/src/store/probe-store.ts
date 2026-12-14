@@ -36,7 +36,11 @@ import type { CaptureStep, RequestAssembly, RequestAssemblyInput, RequestAssembl
 function legacyCountingAttempt(attempt: RequestAttempt, ledger: RequestStatus): boolean {
   if (attempt.adapterVersion !== API_VERSION) return false;
   const assembly = ledger.assemblies.find(item => item.assemblyId === attempt.assemblyId);
-  return assembly?.route === 'local-counting' && assembly.model === 'none'
+  return !!assembly && isCountingAssembly(assembly);
+}
+
+function isCountingAssembly(assembly: RequestAssembly): boolean {
+  return assembly.route === 'local-counting' && assembly.model === 'none'
     && assembly.policyHash === REQUEST_POLICY_HASH && !assembly.context;
 }
 
@@ -2263,8 +2267,9 @@ export class ProbeStore {
   #verifyAgentIndex(): void {
     const version = Number(this.#db.prepare('PRAGMA data_version').get()!.data_version);
     if (version === this.#verifiedAgentVersion) return;
-    for (const row of this.#db.prepare(`SELECT e.* FROM request_events e JOIN request_runs r ON r.run_id=e.run_id
+    for (const row of this.#db.prepare(`SELECT e.*,r.owner_id,r.owner_kind FROM request_events e JOIN request_runs r ON r.run_id=e.run_id
       WHERE r.redacted=0`).iterate()) {
+      if (row.agent_kind === 'response') check(row.owner_kind === 'session' && row.source_owner === row.owner_id, 'ledger-evidence-gap');
       check(row.payload !== null && sha256(String(row.payload)) === row.hash, 'ledger-evidence-gap');
       const payload = JSON.parse(String(row.payload)) as Record<string, unknown>;
       check(payload.runId === row.run_id, 'ledger-evidence-gap');
@@ -2687,6 +2692,7 @@ export class ProbeStore {
         'owner-command-no-provider');
       const frozenAssembly = status.assemblies.find(item => item.assemblyId === input.assemblyId);
       check(frozenAssembly && this.#requestIntentCurrent(activity, run, frozenAssembly), 'intent-stale');
+      check(input.adapterVersion !== 'local-counting@1' || isCountingAssembly(frozenAssembly), 'invalid-attempt');
       this.#verifyRequestSources([frozenAssembly], activity);
       this.#assertAgentContext(activity, status, frozenAssembly);
       if (run.ownerKind === 'session') this.correctionModelSummaries(activity);
@@ -3107,7 +3113,9 @@ export class ProbeStore {
       if (row.kind === 'capture/step@v1' || row.agent_kind === 'response') {
         const attempt = attempts.find(item => item.attempt_id === row.attempt_id);
         check(attempt?.outcome === 'received', 'ledger-evidence-gap');
-        if (row.kind === 'capture/step@v1') {
+        if (row.agent_kind === 'response') {
+          check(run.ownerKind === 'session' && row.source_owner === run.ownerId, 'ledger-evidence-gap');
+        } else {
           const assembly = assemblies.find(item => item.assembly_id === attempt.assembly_id);
           check(run.ownerKind === 'job' && payload.jobId === run.ownerId && payload.inputHash === attempt.payload_hash
             && assembly && assembly.route === payload.route && assembly.claim_head_event_id === row.step_claim_head_id
@@ -3163,6 +3171,7 @@ export class ProbeStore {
         const started = events.find(event => event.kind === 'model/request-attempt-started@v1' && event.attempt_id === attempt.attempt_id)!;
         const startedPayload = JSON.parse(String(started.payload));
         const decodedAttempt = this.#requestAttempt(attempt, run);
+        check(decodedAttempt.adapterVersion !== 'local-counting@1' || isCountingAssembly(decodedAssembly), 'ledger-evidence-gap');
         for (const key of ['attemptId', 'runId', 'assemblyId', 'ordinal', 'payloadHash', 'byteLength',
           'encoding', 'hashAlgorithm', 'adapterVersion', 'startedAt'] as const) {
           check(JSON.stringify(startedPayload[key]) === JSON.stringify(decodedAttempt[key]), 'ledger-evidence-gap');
@@ -3360,7 +3369,7 @@ export class ProbeStore {
     if (state.terminal === 'completed' && final) {
       const finished = ledger.events.find(event => event.kind === 'model/request-attempt-finished@v1' && event.attemptId === final.attemptId);
       const attempt = ledger.attempts.find(item => item.attemptId === final.attemptId);
-      check(finished && attempt && final.source.binding.sessionId === ledger.run.ownerId
+      check(finished && attempt
         && (finished.finishReason === 'end' || finished.finishReason === undefined
           && (attempt.adapterVersion === 'local-counting@1' || legacyCountingAttempt(attempt, ledger))), 'ledger-evidence-gap');
       if (!requireArchive && ledger.recovery && (!this.#readSource || !recoveryAllowsRead(this.#db, final.source))) return;

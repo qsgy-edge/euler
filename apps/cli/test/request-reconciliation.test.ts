@@ -20,6 +20,8 @@ for (const local of [true, false]) test(`legacy absence is usable only for a pro
     const assembly = local ? localAssembly : probe.store.appendRequestAssembly(probe.activity, {
       ...localAssembly, route: 'http://127.0.0.1/v1', payload: turn.payload,
     });
+    if (!local) assert.throws(() => probe.store.startRequestAttempt(probe.activity, { runId, assemblyId: assembly.assemblyId,
+      payloadHash: assembly.payloadHash, byteLength: assembly.byteLength, adapterVersion: 'local-counting@1' }), /invalid-attempt/);
     const attempt = probe.store.startRequestAttempt(probe.activity, { runId, assemblyId: assembly.assemblyId,
       payloadHash: assembly.payloadHash, byteLength: assembly.byteLength, adapterVersion: API_VERSION });
     probe.store.sealRequestRun(probe.activity, runId);

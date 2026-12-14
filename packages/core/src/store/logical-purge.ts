@@ -1859,6 +1859,7 @@ export function applyLogicalPurge(db: DatabaseSync, plan: PurgePlan): void {
     check(!db.prepare('SELECT 1 FROM request_attempts WHERE run_id=? AND (payload_hash IS NOT NULL OR encoding IS NOT NULL OR hash_algorithm IS NOT NULL OR adapter_version IS NOT NULL)').get(run.run_id!), 'purge-database-postcondition-failed');
     check(!db.prepare(`SELECT 1 FROM request_assemblies WHERE run_id=? AND (sources IS NOT NULL OR used_memories IS NOT NULL
       OR payload_hash IS NOT NULL OR identity_hash IS NOT NULL OR claim_head_event_id IS NOT NULL OR context IS NOT NULL
+      OR capture_phase IS NOT NULL OR fallback_ordinal IS NOT NULL
       OR selection IS NOT NULL OR zones IS NOT NULL OR intent_hash IS NOT NULL OR intent_event_id IS NOT NULL)`).get(run.run_id!), 'purge-database-postcondition-failed');
   }
   check(db.prepare('PRAGMA foreign_key_check').all().length === 0, 'purge-database-postcondition-failed');

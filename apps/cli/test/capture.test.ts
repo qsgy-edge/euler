@@ -275,6 +275,23 @@ for (const fault of ['truncated reply', 'contradictory finish reason'] as const)
     } finally { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
   });
 
+test('an unfinished response cannot be reassigned to another session with the same event id', t => {
+  const sandbox = createSandbox(), probe = openProbe(sandbox);
+  const db = new DatabaseSync(resourcesOf(sandbox).store.path);
+  t.after(() => { db.close(); probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); });
+  const { session, store, activity, archive } = probe;
+  const event = (value: Parameters<typeof store.appendAgentEvent>[2]) => store.appendAgentEvent(activity, session.runId, value);
+  event({ kind: 'opened', route: { provider: 'synthetic', model: 'none', route: 'local-counting', authNamespace: 'synthetic' } });
+  const { attemptId } = session.dispatch(session.prepare(randomUUID(), '总结本轮结果'));
+  const source = archive.append(attemptId, JSON.stringify({ text: '结果', calls: [], stop: 'end' }), 'assistant');
+  event({ kind: 'response', attemptId, source, calls: [] });
+  db.exec('DROP TRIGGER immutable_request_events_update');
+  const other = randomUUID();
+  corruptLastEvent(db, session.runId, "agent_kind='response'",
+    `source_owner='${other}',payload=json_set(payload,'$.event.source.binding.sessionId','${other}')`);
+  assert.throws(() => store.requestStatus(activity, session.runId), /ledger-evidence-gap/);
+});
+
 test('response without text and duplicate contradictory attempt finished receipts are rejected', () => {
   const sandbox = createSandbox(), probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
   try {
