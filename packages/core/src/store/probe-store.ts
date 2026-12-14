@@ -1261,6 +1261,13 @@ export class ProbeStore {
     this.#binding = structuredClone(binding);
     this.#resources = structuredClone(resources);
     this.#verifyResources();
+    // Even closing an unused writer can checkpoint an interrupted prior format.
+    // Keep the authoritative check on the writer as well as this read-only preflight.
+    if (!initialize && existsSync(resources.store.path + '-wal')) {
+      const reader = new DatabaseSync(resources.store.path, { readOnly: true, timeout: 2000 });
+      try { checkStoreSchema(reader, probeSchemaDigest, storeId, appId, userInfo().username); }
+      finally { reader.close(); }
+    }
     this.#db = new DatabaseSync(resources.store.path);
     try {
       this.#registerSqlFunctions();
