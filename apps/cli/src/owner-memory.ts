@@ -408,7 +408,8 @@ export class OwnerMemoryHost {
     // Ticket 14: a committed batch whose presentation is missing is recovered before the next dispatch.
     if (!this.deliver()) { emit('ask-refused', { reason: 'host-info-recovery-required' }); return; }
     const boundary = this.#noActiveProject ? { noActiveProject: true as const } : {};
-    const page = store.retrieveMemories(activity, { query: question, ...boundary });
+    // Revalidation during search can restore an earlier record. Collect that delta before draining.
+    const page = store.searchMemories(activity, { query: question, ...boundary });
     const delta = store.pinnedMemoryDelta(activity, boundary);
     const selected = new Map<string, MemoryRecord>();
     if (page.status === 'ready') {

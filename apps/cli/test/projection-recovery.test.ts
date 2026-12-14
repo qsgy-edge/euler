@@ -79,7 +79,10 @@ test('rebuilding one lane does not hide mismatched memory text or accept missing
   assert.throws(() => store.rebuildSearchProjection(activity), /search-projection-rebuild-incomplete/);
   assert.equal(db.prepare('SELECT content FROM search_documents').get()?.content, 'other');
   db.exec('DROP TRIGGER skip_document; DROP TABLE search_fts');
+  assert.throws(() => store.auditStore(activity), /projection-integrity-failed/);
+  assert.equal(store.fence().health, 'healthy');
   store.rebuildSearchProjection(activity);
+  store.auditStore(activity);
   assert.deepEqual(search().results.map(hit => hit.unitId), [captured.recordId]);
   db.exec('DROP TABLE search_fts');
   store.rebuildSourceProjection(activity);

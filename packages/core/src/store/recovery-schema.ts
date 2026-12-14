@@ -52,18 +52,22 @@ export const recoveryReadDDL = readTables + receiptGuard + ownerSeals + ownerIss
 
 export const probeSchemaVersion = 40;
 
-function catalog(db: DatabaseSync): string {
+function catalog(db: DatabaseSync) {
   const objects = db.prepare(`SELECT type,name,tbl_name,sql FROM sqlite_schema
     WHERE name NOT GLOB 'sqlite_stat[1-4]' ORDER BY type,name`).all();
   // Switching the rebuilt FTS table quotes its name and the names of its shadow tables.
   for (const row of objects) if (row.type === 'table' && typeof row.sql === 'string') {
     row.sql = row.sql.replace(/^(CREATE (?:VIRTUAL )?TABLE )(['"])(search_fts(?:_\w+)?)\2/, '$1$3');
   }
-  return JSON.stringify(objects);
+  const ftsTable = (row: typeof objects[number]) => row.type === 'table' && /^search_fts(?:_\w+)?$/.test(String(row.name));
+  return {
+    canonical: JSON.stringify(objects.filter(row => !ftsTable(row))),
+    fts: JSON.stringify(objects.filter(ftsTable)),
+  };
 }
 
-const expectedCatalogs = new Map<string, string>();
-export function checkStoreConstraints(db: DatabaseSync, ddl: string): void {
+const expectedCatalogs = new Map<string, ReturnType<typeof catalog>>();
+export function checkStoreConstraints(db: DatabaseSync, ddl: string, scope: 'canonical' | 'all' = 'all') {
   if (!expectedCatalogs.has(ddl)) {
     const reference = new DatabaseSync(':memory:');
     try {
@@ -71,7 +75,11 @@ export function checkStoreConstraints(db: DatabaseSync, ddl: string): void {
       expectedCatalogs.set(ddl, catalog(reference));
     } finally { reference.close(); }
   }
-  check(catalog(db) === expectedCatalogs.get(ddl), 'store-schema-constraints-mismatch');
+  const actual = catalog(db), expected = expectedCatalogs.get(ddl)!;
+  check(actual.canonical === expected.canonical, 'store-schema-constraints-mismatch');
+  if (actual.fts === expected.fts) return 'healthy';
+  check(scope === 'canonical', 'store-schema-constraints-mismatch');
+  return 'projection-failed';
 }
 
 export function checkStoreSchema(db: DatabaseSync, currentDigest: string, storeId: string, appId: string, osUser: string) {

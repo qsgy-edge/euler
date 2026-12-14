@@ -48,6 +48,24 @@ test('search projection rebuilds canonical content after document corruption', (
   } finally { db.close(); probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
 });
 
+test('a different FTS tokenizer cannot turn a pending two-character hit into an empty ready page', t => {
+  const sandbox = createSandbox(), probe = openProbe(sandbox);
+  const db = new DatabaseSync(`${sandbox.root}/probe.sqlite`);
+  t.after(() => { db.close(); probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); });
+  const { archive, store, activity } = probe;
+  db.exec(`DROP TABLE search_fts; CREATE VIRTUAL TABLE search_fts USING
+    fts5(content, content='search_documents', content_rowid='rowid', tokenize='trigram')`);
+  const input = archive.append(randomUUID(), '记住决定：榆桥');
+  const { record } = store.rememberMemory(activity, { input, hostInfo: 'durable' });
+  const read = () => store.retrieveMemories(activity, { query: '榆桥' });
+  assert.equal(read().status, 'dirty');
+  assert.equal(db.prepare('SELECT count(*) n FROM search_projection_jobs').get()!.n, 0);
+  store.drainSearchProjection(activity);
+  assert.equal(read().coverage.reason, 'fts-integrity-gap');
+  store.rebuildSearchProjection(activity);
+  assert.deepEqual(read().results.map(hit => hit.unitId), [record.recordId]);
+});
+
 test('read-through does not overwrite a damaged hash while a revision is pending', t => {
   const sandbox = createSandbox(), probe = openProbe(sandbox);
   const db = new DatabaseSync(`${sandbox.root}/probe.sqlite`);

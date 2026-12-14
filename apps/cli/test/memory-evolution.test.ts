@@ -308,6 +308,22 @@ for (const losePreviousSource of [false, true]) test(`negative transfer restores
   } finally { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
 });
 
+test('read-through revalidates a pending record with a damaged source without exposing its text', t => {
+  const sandbox = createSandbox();
+  const probe = openProbe(sandbox);
+  t.after(() => { probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); });
+  const { store, activity, archive } = probe;
+  const input = archive.append(randomUUID(), '记住决定：保留原始日志');
+  const { record } = store.rememberMemory(activity, { input, hostInfo: 'durable' });
+  const path = resourcesOf(sandbox).source.path;
+  writeFileSync(path, readFileSync(path, 'utf8').replace('保留原始日志', '不留原始日志'));
+  const page = store.retrieveMemories(activity, { query: '原始日志' });
+  assert.deepEqual([page.status, page.results], ['dirty', []]);
+  assert.equal(store.revalidateMemory(activity, record.recordId).status, 'no_op');
+  assert.equal(store.revalidateMemory(activity, record.recordId).record.verification, 'stale');
+  assert.deepEqual(store.pinnedMemoryDelta(activity).records, []);
+});
+
 for (const change of ['delete', 'change'] as const) test(`source ${change} appends stale state and prevents normal retrieval`, () => {
   const sandbox = createSandbox();
   let probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);

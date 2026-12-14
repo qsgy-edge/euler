@@ -396,6 +396,13 @@ const runnableCaptureJob = `NOT EXISTS(SELECT 1 FROM store_recovered_owners WHER
     AND i.owner_id=j.job_id AND i.operation_id=(SELECT operation_id FROM store_recovery_events ORDER BY rowid DESC LIMIT 1)
     AND i.purpose='worker' AND i.digest=euler_job_issue_digest(j.job_id,i.operation_id)))`;
 
+function sourceInvalidated(error: unknown): boolean {
+  const diagnostic = error instanceof Error ? error.message : '';
+  return diagnostic.startsWith('source-') || diagnostic.startsWith('archive-')
+    || ['file-identity-changed','unsafe-file-identity'].includes(diagnostic)
+    || ['ENOENT','EACCES','EPERM'].includes((error as NodeJS.ErrnoException)?.code ?? '');
+}
+
 const SEARCH_PROJECTION_BATCH = 32;
 const memoryProjectionSql = {
   canonical: `JOIN memory_records r ON r.record_id=h.record_id
@@ -5457,6 +5464,15 @@ export class ProbeStore {
     return this.#applySearchBatch(activity, limit, leaseMs, 'worker');
   }
 
+  #searchIndexIntact(): boolean {
+    const sql = this.#db.prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name='search_fts'").get()?.sql;
+    if (sql !== `CREATE VIRTUAL TABLE search_fts USING ${searchFTS}`
+      && sql !== `CREATE VIRTUAL TABLE "search_fts" USING ${searchFTS}`) return false;
+    try { this.#db.exec("INSERT INTO search_fts(search_fts,rank) VALUES ('integrity-check',1)"); }
+    catch { return false; }
+    return true;
+  }
+
   #applySearchBatch(activity: Activity, limit: number, leaseMs: number, mode: 'worker' | 'read'): SearchProjectionReceipt[] {
     return this.#projectBatch(activity, limit, leaseMs, () => {
       const jobs = this.#db.prepare(`SELECT j.*, e.record_id FROM projection_jobs j JOIN memory_events e ON e.event_id=j.event_id
@@ -5466,8 +5482,7 @@ export class ProbeStore {
       if (mode === 'read') {
         if (!jobs.length || jobs.length > limit) return [];
         // Only catch up a verifiable backlog. A read must not repair a corrupt projection.
-        try { this.#db.exec("INSERT INTO search_fts(search_fts,rank) VALUES ('integrity-check',1)"); }
-        catch { return []; }
+        if (!this.#searchIndexIntact()) return [];
         const damaged = this.#db.prepare(`SELECT 1 FROM search_documents d
           LEFT JOIN memory_revisions v ON v.revision_id=d.revision_id AND v.record_id=d.record_id
           WHERE (d.unit_id=? OR d.record_id=?) AND (d.owner_kind!='memory' OR d.owner_id!=? OR d.unit_id IS NOT d.record_id
@@ -5475,13 +5490,24 @@ export class ProbeStore {
             OR NOT euler_memory_text_matches(v.content,v.content_hash,d.content))`);
         if (jobs.some(job => damaged.get(job.record_id!, job.record_id!, this.#binding.ownerId))) return [];
       }
-      const receipts: SearchProjectionReceipt[] = [];
+      const ready = [];
       for (const job of jobs) {
         this.#validateMemoryOutbox(job);
         const record = this.#readMemoryHead(String(job.record_id));
         const generation = this.#searchGeneration(record);
         const exposure = memoryProjectionExposure(record);
-        if (exposure === 'normal') this.#validateMemorySources(record);
+        if (exposure === 'normal') {
+          try { this.#validateMemorySources(record); }
+          catch (error) {
+            if (mode !== 'read' || !sourceInvalidated(error)) throw error;
+            this.revalidateMemory(activity, record.recordId);
+            return [];
+          }
+        }
+        ready.push({ job, record, generation, exposure });
+      }
+      const receipts: SearchProjectionReceipt[] = [];
+      for (const { job, record, generation, exposure } of ready) {
         const old = this.#db.prepare('SELECT rowid FROM search_documents WHERE unit_id=?').get(record.recordId);
         if (old) this.#db.prepare('DELETE FROM search_fts WHERE rowid=?').run(Number(old.rowid));
         this.#db.prepare('DELETE FROM search_documents WHERE unit_id=?').run(record.recordId);
@@ -5659,9 +5685,7 @@ export class ProbeStore {
         if (!document || String(document.content) !== expected.trim()) return false;
       }
     } catch { return false; }
-    try { this.#db.exec("INSERT INTO search_fts(search_fts,rank) VALUES ('integrity-check',1)"); }
-    catch { return false; }
-    return true;
+    return this.#searchIndexIntact();
   }
 
   drainSourceProjection(activity: Activity, limit = 32, leaseMs = 30000): number {
@@ -5850,8 +5874,7 @@ export class ProbeStore {
             AND (p.proposal_id IS NULL OR p.owner!=? OR p.scope_id!=d.project_id) LIMIT 1`)
           .get(...projects, this.#binding.ownerId);
         if (missing || extra || missingProposal || extraProposal) return finalize(unavailable('index-lag', 'dirty'));
-        try { this.#db.exec("INSERT INTO search_fts(search_fts,rank) VALUES ('integrity-check',1)"); }
-        catch { return finalize(unavailable('fts-integrity-gap', 'dirty')); }
+        if (!this.#searchIndexIntact()) return finalize(unavailable('fts-integrity-gap', 'dirty'));
       }
       const terms = literal ? [literal] : searchTerms(request.query);
       if (!terms.length) return finalize({ status: 'ready', results: [], coverage: { ...coverage, reason: 'unsupported-query' }, truncated: false, nextCursor: null });
@@ -6062,8 +6085,7 @@ export class ProbeStore {
           SELECT record_id FROM head_gaps UNION SELECT record_id FROM projection_gaps LIMIT ?`)
           .all(...args, gapLimit, ...args, gapLimit, gapLimit);
         if (gaps.length > SEARCH_CANDIDATE_LIMIT || gaps.some(row => !isolate(row.record_id, 'index-lag'))) return stop('dirty', 'index-lag');
-        try { this.#db.exec("INSERT INTO search_fts(search_fts,rank) VALUES ('integrity-check',1)"); }
-        catch { return stop('dirty', 'fts-integrity-gap'); }
+        if (!this.#searchIndexIntact()) return stop('dirty', 'fts-integrity-gap');
         return null;
       };
       if (!literal || canIsolate) {
@@ -6378,10 +6400,7 @@ export class ProbeStore {
       try {
         this.#validateMemorySources(current);
       } catch (error) {
-        const diagnostic = error instanceof Error ? error.message : '';
-        if (diagnostic.startsWith('source-') || diagnostic.startsWith('archive-')
-          || ['file-identity-changed','unsafe-file-identity'].includes(diagnostic)
-          || ['ENOENT','EACCES','EPERM'].includes((error as NodeJS.ErrnoException).code ?? '')) reason = 'source-invalidated';
+        if (sourceInvalidated(error)) reason = 'source-invalidated';
         else throw error;
       }
       const feedbackId = this.#recordMemoryFeedback(current, 'source_revalidated',
@@ -8530,8 +8549,8 @@ export class ProbeStore {
       const head = this.#db.prepare('SELECT event_id FROM intent_heads WHERE session_id=? AND branch_id=?').get(binding.sessionId, binding.branchId);
       check((head?.event_id ?? null) === (latest?.eventId ?? null), 'intent-evidence-gap');
     }
-    checkStoreConstraints(this.#db, DDL);
-    return sqliteHealth;
+    const schemaHealth = checkStoreConstraints(this.#db, DDL, 'canonical');
+    return schemaHealth === 'healthy' ? sqliteHealth : schemaHealth;
   }
 
   auditStore(owner: Activity | string): void {
