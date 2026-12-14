@@ -1,4 +1,4 @@
-import { CORE_TOOLS, sha256 } from '../contracts.ts';
+import { CORE_TOOLS, sha256, sourceEventId } from '../contracts.ts';
 import type { ProbeBudget, SourceAck } from '../contracts.ts';
 import type { AttemptOwnership, ExecutionStream } from './probe-store.ts';
 import type { SnapshotRecoveryReceipt } from './snapshot-recovery.ts';
@@ -69,8 +69,7 @@ export interface RequestAttempt extends AttemptOwnership {
   startedAt: string; finishedAt: string | null; outcome: RequestAttemptOutcome;
 }
 export function captureToolEventId(attemptId: string, callId: string): string {
-  const hash = sha256(`${attemptId}/${callId}`);
-  return `${hash.slice(0,8)}-${hash.slice(8,12)}-4${hash.slice(13,16)}-8${hash.slice(17,20)}-${hash.slice(20,32)}`;
+  return sourceEventId('capture-tool', attemptId, callId);
 }
 
 export interface CaptureStep {

@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { rmSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
-import { CaptureRun, DEFAULT_BUDGET, sha256 } from '@euler/core';
+import { CaptureRun, DEFAULT_BUDGET, sha256, sourceEventId } from '@euler/core';
 import type { ModelReply } from '@euler/core';
 import { createSandbox, createSandboxSession, bindingOf, resourcesOf } from '../src/sandbox.ts';
 import { drainCaptures } from '../src/capture.ts';
@@ -152,6 +152,13 @@ test(`the background run records real job attempts and rejects a changed tool id
       const tool = db.prepare("SELECT * FROM request_events WHERE run_id=? AND step_kind='tool' ORDER BY seq LIMIT 1").get(run.runId)!;
       assert.equal(tool.attempt_id, ledger.attempts[1]!.attemptId);
       assert.equal(tool.step_call_id, 'find');
+      const attemptId = ledger.attempts[1]!.attemptId;
+      assert.equal(attemptId[14], '4');
+      const eventId = sourceEventId('capture-tool', attemptId, 'find');
+      assert.equal(tool.source_event_id, eventId);
+      assert.notEqual(eventId, sourceEventId('tool-result', attemptId, 'find'));
+      assert.throws(() => db.prepare('UPDATE request_events SET source_event_id=? WHERE event_id=?')
+        .run(attemptId, tool.event_id!), /CHECK/);
       for (const field of ['attempt_id','step_phase','step_kind','step_outcome','step_claim_head_id','step_call_id'])
         assert.throws(() => db.prepare(`UPDATE request_events SET ${field}=NULL WHERE event_id=?`).run(tool.event_id!), /CHECK/);
       db.prepare("UPDATE request_events SET step_call_id='other' WHERE event_id=?").run(tool.event_id!);

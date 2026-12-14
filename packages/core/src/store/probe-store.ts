@@ -632,7 +632,8 @@ CREATE TABLE request_events (
     AND (step_fallback_ordinal IS NULL)=(step_phase IS NULL)),
   CHECK((step_claim_head_id IS NOT NULL)=(step_phase IS 'verifier')),
   CHECK((step_call_id IS NOT NULL)=(step_kind IS 'tool')),
-  CHECK(step_kind IS NOT 'tool' OR (step_phase IS 'verifier' AND step_outcome IS 'response')),
+  CHECK(step_kind IS NOT 'tool' OR (step_phase IS 'verifier' AND step_outcome IS 'response'
+    AND substr(source_event_id,15,1) IS '8')),
   CHECK((response_stop IS NOT NULL)=(agent_kind IS 'response')),
   CHECK((agent_kind IS NOT NULL)=(kind='agent/event@v1' AND payload IS NOT NULL)),
   CHECK((agent_terminal IS NOT NULL)=(agent_kind IS 'terminal')),

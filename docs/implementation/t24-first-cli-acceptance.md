@@ -4,7 +4,7 @@ Issue：[#25](https://github.com/qsgy-edge/euler/issues/25)。综合证据核对
 
 ## 结论
 
-**Gate：BLOCKED。B1/B2 已闭合，B4 的 Windows 独立检索项通过。[PR #77 三平台复算](#pr-77-三平台复算)的 X-06 崩溃原件 132/132 一致，[旧批次错配](#x-06-崩溃原件与日志不符)保留原判。B5 [前四案](#四案的当前风险对照)和[第五案（PR #78）](#pr-78-windows-info-恢复拒绝)的余险均已由 owner 逐案接受，原失败均未归因。[B3](#放行条件与支持范围) 中 DeepSeek 官方[宿主单域绑定](#x-14-宿主单域绑定)通过离线校验，X-06 按不可查分支验收。[X-14 四条件机制](#2026-12-13-官方复测)通过，换窗终答偏差单列；[官方三组配对](#2026-12-14-官方三组配对)已补齐。[存储契约缺口（X-03 投影租约／分词器切换、I03／X-01 类型化门禁、X-12 每日限额与迁移副本）](#初始-schema-冻结缺口)的已列受控项已在 Windows 本地候选 `af01a58`（方案 B 一次性 schema 40、迁移测试副本 41）通过合成复验，[X-03 本地测量与快照约束核验](#x-03-小积压读取与-x-12-约束校验)见 `b18d6ad`，仍待裁定归档 ID、核对最终候选的正式收据及三平台 CI。不主动付费补样。`ac0f574` 的历史合并基线实验库为 schema 39，独立迁移测试副本为 40。#25 保持开放，初始 schema 未冻结。**
+**Gate：BLOCKED。B1/B2 已闭合，B4 的 Windows 独立检索项通过。[PR #77 三平台复算](#pr-77-三平台复算)的 X-06 崩溃原件 132/132 一致，[旧批次错配](#x-06-崩溃原件与日志不符)保留原判。B5 [前四案](#四案的当前风险对照)和[第五案（PR #78）](#pr-78-windows-info-恢复拒绝)的余险均已由 owner 逐案接受，原失败均未归因。[B3](#放行条件与支持范围) 中 DeepSeek 官方[宿主单域绑定](#x-14-宿主单域绑定)通过离线校验，X-06 按不可查分支验收。[X-14 四条件机制](#2026-12-13-官方复测)通过，换窗终答偏差单列；[官方三组配对](#2026-12-14-官方三组配对)已补齐。[存储契约缺口（X-03 投影租约／分词器切换、I03／X-01 类型化门禁、X-12 每日限额与迁移副本）](#初始-schema-冻结缺口)的已列受控项已在 Windows 本地候选 `af01a58`（方案 B 一次性 schema 40、迁移测试副本 41）通过合成复验，[X-03 本地测量与快照约束核验](#x-03-小积压读取与-x-12-约束校验)见 `b18d6ad`，归档 ID 已按 [10 §9](../architecture/issues/10-choose-storage-projections.md) 定案，仍待核对最终候选的正式收据及三平台 CI。不主动付费补样。`ac0f574` 的历史合并基线实验库为 schema 39，独立迁移测试副本为 40。#25 保持开放，初始 schema 未冻结。**
 
 普通 CLI 输入、显式项目绑定及待定候选自动续办已由 [#54 / PR #56](https://github.com/qsgy-edge/euler/pull/56)、[#55 / PR #58](https://github.com/qsgy-edge/euler/pull/58) 交付，并在合并基线上通过受影响组合复验。共享 Core 三平台回归、Windows 实际 CLI/文件操作、候选验证、恢复与清理证据符合下述限定场景。其他路由的实测不替代首发路由的证据。
 
@@ -684,7 +684,7 @@ Windows [合成对照](../../apps/cli/test/provider-binding.test.ts)使用同一
 | 3–5：Historian | 前台两包之间的后台请求收讫并发布摘要。未选入时摘要未进 P1，稳定前缀同为 3,722 字节且逐字节一致，window 和 epoch 不变。显式选入和新 epoch 只由本地对照验证。 |
 | 6–7：紧急失效 | 首包调用指定工具。旧版后续 attempt 在发送前取消，旧 epoch 失效事件 seq 18 落盘后才显式续办。新版稳定前缀长度仍为 5,068 字节但摘要改变，window／epoch 更新，首包回执和响应原件未变。合成 `/resume` 命令和新输入分别归档，关联旧 run、风险选项及输入一致；未测 CLI 命令解析。 |
 
-**计量。** 输入 10,505 tokens，含 7,040 缓存读取（6/7 包），输出 1,962。按[官方峰价](https://api-docs.deepseek.com/quick_start/pricing/)及实报用量估算 **$0.00343614**，未核账单。按每次 20,000 输入、4,096 输出及全部未命中预留 $0.0764064。上游完整读回 nearest-rank p50/p95/p99 为 1,628/2,426/2,426 ms，不作 TTFT。已封账，额度不可复用；不据此推断可控冷重置、跨域复用或逐请求权威收讫。该批有单批预算授权，但未找到实发前满足[原付费暂停恢复条件](https://github.com/qsgy-edge/euler/issues/25#issuecomment-7431203600)的证据。三组观测结果与 B3 正式放行分列。
+**计量。** 输入 10,505 tokens，含 7,040 缓存读取（6/7 包），输出 1,962。按[官方峰价](https://api-docs.deepseek.com/quick_start/pricing/)及实报用量估算 **$0.00343614**，未核账单。按每次 20,000 输入、4,096 输出及全部未命中预留 $0.0764064。上游完整读回 nearest-rank p50/p95/p99 为 1,628/2,426/2,426 ms，不作 TTFT。已封账，额度不可复用；不据此推断可控冷重置、跨域复用或逐请求权威收讫。该批有单批预算授权，但未找到实发前满足[原付费暂停恢复条件](https://github.com/qsgy-edge/euler/issues/25#issuecomment-7431203600)的证据。owner 已接受该批已有证据用于 B3 三组配对验收，不追认实发前已满足恢复条件，继续暂停主动付费补样。
 
 **原件。** 实现 `6d8cd700129807f0279034e6d145f43ad412479e`，tree `02ed881d91586691fe95392cc8500879f2653415`，01:37:07–01:37:31 UTC，Windows 10.0.28120、x64、Node 24.18.0、SQLite 3.53.1。本机 `artifacts/t24-official-x14-7-6d8cd70/live/closed.json`（SHA-256 `cf8d5932d20860927b2faf3fc5c930090f820c9cf63c5425def7bd08ceef3fd5`）列 91 份文件摘要。四份 schema 40 数据库共 10 条 attempt：七次实发及两次本地对照收讫，一次发送前取消。保留本机批次与输入原件，在仓库根目录运行 `python -I -B artifacts/t24-official-x14-7-6d8cd70/verify.py` 离线复算，脚本 SHA-256 `6f6ba00da1c29aef5c47a304a484b7b7201e6cda48e9160dc04ba6fdd724e2c7`。
 
@@ -1167,10 +1167,10 @@ Windows 合成对照（`artifacts/t24-restore-78/`）：`pressure1` 和 `pressur
 
 - [本地检索](../../apps/cli/test/memory-retrieval.test.ts)：底层查询保留滞后诊断；`memory.search` 首页遇到 `index-lag` 时最多补一批 32 个本地任务，再按原条件查询。超限、租约占用、分词器异常或投影哈希损坏时不返回事实正文。`2274f18` 的[修订对照](../../apps/cli/test/search-projection.test.ts)另验证 `source_seq` 与旧 revision 不一致时不覆盖损坏行，不计入上述计时。来源失效走重验，跨项目和分页不自动重查。[owner ask](../../apps/cli/test/owner-memory-cli.test.ts)在检索触发资格回滚后收集有界增量，发送前仍需交付 Info。
 - [备份恢复](../../apps/cli/test/backup-recovery.test.ts)：按当前 DDL 生成参照库，核对实际约束。同版本快照缺触发器或唯一索引被同名普通索引替换，即使重算文件及清单摘要也在关闭准入前拒绝。缺唯一索引的原库不能发布备份，可用健康快照恢复。单独损坏 FTS 时拒绝备份但保留重建能力。
-- **冻结前待决：** [后台工具归档](../../packages/core/src/store/request-ledger.ts)以 attempt 和 call 派生哈希并标成 UUIDv4。[前台等路径](../../packages/core/src/contracts.ts)用持久操作身份派生 UUIDv8。两者都不是 [10 §9](../architecture/issues/10-choose-storage-projections.md)要求的随机外部稳定 ID，需裁定幂等归档子事件是否允许派生。
+- **归档身份（[10 §9](../architecture/issues/10-choose-storage-projections.md)）：** 主事件保留随机 UUIDv4。[后台工具归档](../../packages/core/src/store/request-ledger.ts)与前台共用 [sourceEventId](../../packages/core/src/contracts.ts)，以 `capture-tool`、attempt ID 和 call ID 派生 UUIDv8。[崩溃续办](../../apps/cli/test/capture-source-recovery.test.ts)重用同一归档地址，账本按完整身份及会话复核。实验库通过 DDL 摘要区分新旧格式，不接续旧地址的未结算写入。
 
 ## 放行条件与支持范围
 
-B1/B2 的实施及受影响组合证据已闭合，B4 的 Windows 独立批通过，[B5 五案](#b5-历史失败处置与进程取证)的余险已逐案接受。[X-06 合成原件](#pr-77-三平台复算)已解除错配阻塞。X-06 已按首发账户不可查分支验收。[四条件复测](#2026-12-13-官方复测)的模型终答偏差单列。[存储契约缺口](#初始-schema-冻结缺口)的已列受控项已在 Windows 本地合成候选 `af01a58` 通过复验。上述场景通过不等于正式收据完整性通过；冻结前还须按 [12 的收据契约](../architecture/issues/12-build-evidence-experiment-matrix.md)复算最终候选并确定归档子事件 ID 规则。[B3 的 X-14 官方三组完整配对](#2026-12-14-官方三组配对)观测通过，原付费暂停条件的处理待确认。放行仍需最终候选提交的三平台 CI 通过。未启用能力不得冒充通过，不主动付费补样。初始 `migrations/001-initial.sql`、schema version、DDL SHA-256 和实现 commit 在全部放行条件满足后冻结，此后只做 forward migration。
+B1/B2 的实施及受影响组合证据已闭合，B4 的 Windows 独立批通过，[B5 五案](#b5-历史失败处置与进程取证)的余险已逐案接受。[X-06 合成原件](#pr-77-三平台复算)已解除错配阻塞。X-06 已按首发账户不可查分支验收。[四条件复测](#2026-12-13-官方复测)的模型终答偏差单列。[存储契约缺口](#初始-schema-冻结缺口)的已列受控项已在 Windows 本地合成候选 `af01a58` 通过复验。上述场景通过不等于正式收据完整性通过；冻结前还须按 [12 的收据契约](../architecture/issues/12-build-evidence-experiment-matrix.md)复算最终候选。[B3 的 X-14 官方三组完整配对](#2026-12-14-官方三组配对)观测通过，owner 已接受该批已有证据；继续暂停付费补样。放行仍需最终候选提交的三平台 CI 通过。未启用能力不得冒充通过，不主动付费补样。初始 `migrations/001-initial.sql`、schema version、DDL SHA-256 和实现 commit 在全部放行条件满足后冻结，此后只做 forward migration。
 
 上述通过项仅覆盖各自基线的共享 Core 三平台 CI、Windows 合成普通 CLI、候选续办与本文列出的组合路径；首次完整 capability 仍 blocked。该结论不授权 MC 重建、真实数据迁移、owner 切换或 T27 canary。

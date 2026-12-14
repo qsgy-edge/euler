@@ -40,6 +40,7 @@ for (const callId of ['find', 'read']) for (const boundary of ['before', 'after'
       const before = probe.store.requestStatus(lease.activity, run.runId).attempts.length;
       let request = run.nextModel()!;
       assert(request);
+      assert.equal(checkpoint.eventId[14], '8');
       const ack = probe.archive.lookup(checkpoint.eventId)!;
       assert.equal(probe.archive.read(ack).text, checkpoint.output);
       if (callId === 'find') {
