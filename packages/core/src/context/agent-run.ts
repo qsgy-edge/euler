@@ -234,7 +234,7 @@ export class AgentRun {
             for (const grantId of this.#store.sourceGrantDependencies(this.#activity, page.results.map(hit => hit.ref), grant)) this.#sourceGrantIds.add(grantId);
           }
         } else if (call.name === 'memory.search') {
-          const page = this.#store.searchMemories(this.#activity, { ...search, ...(grant ? { grantId: grant } : {}) });
+          const page = this.#store.retrieveMemories(this.#activity, { ...search, ...(grant ? { grantId: grant } : {}) });
           const { retrieval: trace, ...modelPage } = page;
           retrieval = trace;
           const records = [...new Map(page.results.filter(hit => hit.kind === 'memory')

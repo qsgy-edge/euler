@@ -396,6 +396,7 @@ const runnableCaptureJob = `NOT EXISTS(SELECT 1 FROM store_recovered_owners WHER
     AND i.owner_id=j.job_id AND i.operation_id=(SELECT operation_id FROM store_recovery_events ORDER BY rowid DESC LIMIT 1)
     AND i.purpose='worker' AND i.digest=euler_job_issue_digest(j.job_id,i.operation_id)))`;
 
+const SEARCH_PROJECTION_BATCH = 32;
 const memoryProjectionSql = {
   canonical: `JOIN memory_records r ON r.record_id=h.record_id
   JOIN memory_revisions v ON v.revision_id=h.revision_id
@@ -5452,12 +5453,28 @@ export class ProbeStore {
     return Number(event.seq);
   }
 
-  drainSearchProjection(activity: Activity, limit = 32, leaseMs = 30000): SearchProjectionReceipt[] {
+  drainSearchProjection(activity: Activity, limit = SEARCH_PROJECTION_BATCH, leaseMs = 30000): SearchProjectionReceipt[] {
+    return this.#applySearchBatch(activity, limit, leaseMs, 'worker');
+  }
+
+  #applySearchBatch(activity: Activity, limit: number, leaseMs: number, mode: 'worker' | 'read'): SearchProjectionReceipt[] {
     return this.#projectBatch(activity, limit, leaseMs, () => {
       const jobs = this.#db.prepare(`SELECT j.*, e.record_id FROM projection_jobs j JOIN memory_events e ON e.event_id=j.event_id
         LEFT JOIN search_projection_jobs p ON p.job_id=j.job_id
         WHERE j.kind='search' AND p.job_id IS NULL AND j.owner_id=? AND ${this.#visibleScopeSql('j')}
-        ORDER BY j.rowid LIMIT ?`).all(this.#binding.ownerId, ...this.#scopeParameters(), limit);
+        ORDER BY j.rowid LIMIT ?`).all(this.#binding.ownerId, ...this.#scopeParameters(), mode === 'read' ? limit + 1 : limit);
+      if (mode === 'read') {
+        if (!jobs.length || jobs.length > limit) return [];
+        // Only catch up a verifiable backlog. A read must not repair a corrupt projection.
+        try { this.#db.exec("INSERT INTO search_fts(search_fts,rank) VALUES ('integrity-check',1)"); }
+        catch { return []; }
+        const damaged = this.#db.prepare(`SELECT 1 FROM search_documents d
+          LEFT JOIN memory_revisions v ON v.revision_id=d.revision_id AND v.record_id=d.record_id
+          WHERE (d.unit_id=? OR d.record_id=?) AND (d.owner_kind!='memory' OR d.owner_id!=? OR d.unit_id IS NOT d.record_id
+            OR v.revision_id IS NULL OR d.content_hash!=v.content_hash OR d.tokenizer_version!='latin-cjk@3'
+            OR NOT euler_memory_text_matches(v.content,v.content_hash,d.content))`);
+        if (jobs.some(job => damaged.get(job.record_id!, job.record_id!, this.#binding.ownerId))) return [];
+      }
       const receipts: SearchProjectionReceipt[] = [];
       for (const job of jobs) {
         this.#validateMemoryOutbox(job);
@@ -5951,6 +5968,19 @@ export class ProbeStore {
       }
       return project;
     } catch { return null; }
+  }
+
+  retrieveMemories(activity: Activity, request: SearchRequest): SearchPage {
+    const first = this.searchMemories(activity, request);
+    // Do not replay a charged discovery query or change the snapshot of a cursor.
+    if (request.grantId || request.cursor || first.status !== 'dirty' || first.coverage.reason !== 'index-lag') return first;
+    try {
+      if (!this.#applySearchBatch(activity, SEARCH_PROJECTION_BATCH, 30000, 'read').length) return first;
+    } catch (error) {
+      if (error instanceof Error && ['projection-lease-busy', 'projection-lease-stale'].includes(error.message)) return first;
+      throw error;
+    }
+    return this.searchMemories(activity, request);
   }
 
   searchMemories(activity: Activity, request: SearchRequest): SearchPage {

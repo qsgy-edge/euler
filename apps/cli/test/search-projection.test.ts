@@ -48,6 +48,29 @@ test('search projection rebuilds canonical content after document corruption', (
   } finally { db.close(); probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
 });
 
+test('read-through does not overwrite a damaged hash while a revision is pending', t => {
+  const sandbox = createSandbox(), probe = openProbe(sandbox);
+  const db = new DatabaseSync(`${sandbox.root}/probe.sqlite`);
+  t.after(() => { db.close(); probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); });
+  const { archive, store, activity } = probe;
+  const input = archive.append(randomUUID(), '记住决定：Atlas version one');
+  const first = store.rememberMemory(activity, { input, hostInfo: 'durable' }).record!;
+  store.drainSearchProjection(activity);
+  const next = archive.append(randomUUID(), '记住决定：Atlas version two');
+  store.reviseMemory(activity, first.recordId, first, next, 'Atlas version two', [next]);
+  const update = db.prepare('UPDATE search_documents SET content_hash=? WHERE record_id=?');
+  update.run('0'.repeat(64), first.recordId);
+  const page = store.retrieveMemories(activity, { query: 'Atlas' });
+  assert.equal(page.status, 'dirty');
+  assert.deepEqual(page.results, []);
+  assert.equal(db.prepare('SELECT content_hash FROM search_documents').get()!.content_hash, '0'.repeat(64));
+  update.run(first.contentHash, first.recordId);
+  const repaired = store.retrieveMemories(activity, { query: 'Atlas' });
+  const hit = repaired.results[0];
+  assert.ok(hit?.kind === 'memory');
+  assert.equal(hit.record.content, 'Atlas version two');
+});
+
 test('rebuilding one project preserves another project search slice', () => {
   const sandbox = createSandbox();
   const otherBinding = { ...bindingOf(sandbox), projectId: randomUUID(), sessionId: randomUUID() };

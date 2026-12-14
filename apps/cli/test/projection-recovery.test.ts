@@ -233,6 +233,7 @@ test(`${lane} search takes over an expired lease after a crash at ${point}`, t =
   const drain = () => lane === 'memory' ? store.drainSearchProjection(activity).length : store.drainSourceProjection(activity);
   assert.equal(search().status, 'dirty');
   assert.deepEqual(search().results, []);
+  if (lane === 'memory') assert.equal(store.retrieveMemories(activity, { query: '榆桥' }).status, 'dirty');
   assert.throws(drain, /projection-lease-busy/);
   assert.throws(() => store.rebuildSearchProjection(activity), /projection-lease-busy/);
   assert.throws(() => store.rebuildSourceProjection(activity), /projection-lease-busy/);
