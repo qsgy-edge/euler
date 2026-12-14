@@ -10,6 +10,7 @@ import { createSandbox } from '../src/sandbox.ts';
 import { openMaintenanceStore } from '../src/backup.ts';
 import { readPurgeCarriers } from '../src/purge.ts';
 import { startCli } from '../src/process-driver.ts';
+import { skipPurgeMutation } from './support/purge-skipped-mutation.ts';
 
 function setup(scenario: string) {
   const sandbox = createSandbox();
@@ -230,9 +231,8 @@ for (const kind of ['backup', 'recovery']) test(`a committed purge can be reconc
 
 test('a database deletion postcondition failure rolls back the whole logical commit without external deletion', () => {
   const { sandbox, fixture, store, coordinator } = setup('operations');
-  const db = new DatabaseSync(join(sandbox.root, 'probe.sqlite'));
+  const restore = skipPurgeMutation('memory_records', 'DELETE');
   try {
-    db.exec("CREATE TRIGGER purge_test_ignore BEFORE DELETE ON memory_records BEGIN SELECT RAISE(IGNORE); END");
     const carriers = () => readPurgeCarriers(sandbox, store, coordinator);
     const preview = store.previewPurge(coordinator, fixture.recordId, carriers());
     store.acknowledgePurgePresentation(coordinator, preview.token, preview.digest);
@@ -246,7 +246,7 @@ test('a database deletion postcondition failure rolls back the whole logical com
     assert.equal(again.digest, preview.digest);
     assert.notEqual(again.token, preview.token);
     store.cancelPurge(coordinator);
-  } finally { db.close(); store.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
+  } finally { restore(); store.close(); rmSync(sandbox.root, { recursive: true, force: true }); }
 });
 
 for (const schema of ['table', 'column']) test(`an unregistered controlled ${schema} stops logical purge before mutation`, () => {
@@ -257,7 +257,7 @@ for (const schema of ['table', 'column']) test(`an unregistered controlled ${sch
     const preview = store.previewPurge(coordinator, fixture.recordId, carriers());
     store.acknowledgePurgePresentation(coordinator, preview.token, preview.digest);
     db.exec(schema === 'table' ? 'CREATE TABLE extra_copy(ref TEXT)' : 'ALTER TABLE search_documents ADD COLUMN extra_ref TEXT');
-    assert.throws(() => store.commitPurge(coordinator, store.receivePurgeInput(coordinator, preview.phrase), preview.token, carriers()), /purge-unregistered-database/);
+    assert.throws(() => store.commitPurge(coordinator, store.receivePurgeInput(coordinator, preview.phrase), preview.token, carriers()), /store-schema-constraints-mismatch/);
     assert.equal(store.purgeStatus(coordinator), null);
     store.cancelPurge(coordinator);
   } finally { db.close(); store.close(); rmSync(sandbox.root, { recursive: true, force: true }); }

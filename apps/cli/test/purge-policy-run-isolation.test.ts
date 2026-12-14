@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test, { mock } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { AgentRun, CaptureRun, DEFAULT_BUDGET, fileIdentity, GuidanceSession, requireProject, sha256, sourceEventId } from '@euler/core';
+import { AgentRun, API_VERSION, CaptureRun, DEFAULT_BUDGET, fileIdentity, GuidanceSession, requireProject, sha256, sourceEventId } from '@euler/core';
 import type { EvolutionProposal, FileCapability, ModelReply, PurgeManifest, SourceAck, SourceSearchPage, ToolCall } from '@euler/core';
 import { pumpAgent } from '../src/agent-pump.ts';
 import { createFileToolHost } from '../src/file-tools.ts';
@@ -45,7 +45,7 @@ function policyRun(probe: Probe, policyText: string, prompt: string) {
   const policy = probe.store.activatePolicy(probe.activity, probe.binding.ownerId, policyText);
   const run = new AgentRun(probe.store, probe.activity, { binding: probe.binding, source: probe.archive }, route, budget);
   run.receive(randomUUID(), prompt);
-  const request = run.nextModel()!, attempt = run.startModel(request, request.payload, probe.transport.kind);
+  const request = run.nextModel()!, attempt = run.startModel(request, request.payload, API_VERSION);
   assert.equal(run.maySend(attempt.attemptId, request.payload), true);
   probe.transport.send(request.payload, attempt);
   run.finishModel(attempt.attemptId, reply);
@@ -158,7 +158,7 @@ function seedInterruptedReply(root: string, grantBound = false) {
     }
     const run = new AgentRun(probe.store, probe.activity, { binding: probe.binding, source: probe.archive, ...(discoveryGrantId && { discoveryGrantId }) }, route, budget);
     run.receive(randomUUID(), 'Check the current independent inventory.');
-    const request = run.nextModel()!, attempt = run.startModel(request, request.payload, probe.transport.kind);
+    const request = run.nextModel()!, attempt = run.startModel(request, request.payload);
     assert.ok(run.maySend(attempt.attemptId, request.payload));
     probe.transport.send(request.payload, attempt);
     const queued = run.receive(randomUUID(), 'Review the forecast on the next round.', 'queue');
@@ -409,7 +409,7 @@ async function seedFileReadback(root: string, projectRoot: string, queued: false
         assert.equal(presentation.content, call.arguments.content);
         return 'approved';
       }), async *stream(request, _signal, authorizeSend) {
-        probe.transport.send(request.payload, authorizeSend(request.payload, probe.transport.kind));
+        probe.transport.send(request.payload, authorizeSend(request.payload));
         if (turns === 1 && (queued === 'writer' && call.arguments.path === 'quartz.txt' && call.name === 'file.write'
           || queued === 'reader' && call.name === 'file.read' && call.arguments.path !== 'quartz.txt'))
           queuedInput = run.receive(randomUUID(), 'Review the independent forecast later.', 'queue');
@@ -492,7 +492,7 @@ async function seedCatalog(root: string, projectRoot: string, interruption: fals
       writer.receive(randomUUID(), 'Save the cobalt skill.');
       let turn = 0;
       return pumpAgent(writer, { ...createFileToolHost(async () => 'approved'), async *stream(request, _signal, authorize) {
-        probe.transport.send(request.payload, authorize(request.payload, probe.transport.kind));
+        probe.transport.send(request.payload, authorize(request.payload));
         yield { kind: 'complete', reply: turn++ ? reply : { text: '', calls: [{ id: 'write-cobalt', name: 'file.write', arguments: { path, content: bytes } }], stop: 'tools' } };
       }, async execute() { throw new Error('unexpected-non-file-tool'); } });
     };

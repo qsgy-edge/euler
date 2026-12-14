@@ -1,4 +1,4 @@
-import { check, sha256 } from '../contracts.ts';
+import { check, sha256, sourceEventId } from '../contracts.ts';
 import type { HostAdapter, ProbeBudget, SourceAck } from '../contracts.ts';
 import type { CaptureLease, CaptureJob, CaptureVerification, ProposedMemory, ProbeStore } from '../store/probe-store.ts';
 import { assertProposedMemory } from '../store/probe-store.ts';
@@ -326,7 +326,7 @@ export class CaptureRun {
   #publishHistorian(attemptId: string): void {
     if (!this.#acceptResult()) return;
     const body = this.#store.prepareCompartment(this.#lease, attemptId);
-    const source = this.#source.append(this.#lease.jobId, JSON.stringify(body), 'assistant');
+    const source = this.#source.append(sourceEventId('historian-body', this.#lease.jobId), JSON.stringify(body), 'assistant');
     this.#store.publishCompartment(this.#lease, attemptId, source);
     this.#store.sealRequestRun(this.#lease.activity, this.runId);
   }

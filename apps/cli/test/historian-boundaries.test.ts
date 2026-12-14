@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from '
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { AgentRun, AnalysisArtifacts, CaptureRun, DEFAULT_BUDGET, encodeOwnerAgreement, fileIdentity, sha256 } from '@euler/core';
+import { AgentRun, AnalysisArtifacts, API_VERSION, CaptureRun, DEFAULT_BUDGET, encodeOwnerAgreement, fileIdentity, sha256, sourceEventId } from '@euler/core';
 import type { AnalysisHeader, CaptureConfig, FileCapability, ModelReply, SourceAck } from '@euler/core';
 import { createSandbox, bindingOf } from '../src/sandbox.ts';
 import { openProbe } from '../src/probe.ts';
@@ -150,13 +150,14 @@ test('an unknown Historian attempt is reconciled without a second model request 
 
 for (const afterAppend of [false, true]) test(`the Historian pump resumes publication without another send after an append failure, written=${afterAppend}`, async () => {
   const value = setup(), failure = new Error('synthetic-publication-interrupted');
+  const bodyId = sourceEventId('historian-body', value.job.jobId);
   let reopened: ReturnType<typeof openProbe> | undefined, closed = false;
   try {
     const lease = value.probe.store.claimCaptureJob(value.probe.activity, value.job.jobId, budget, 30000)!;
     const deadline = value.probe.store.captureRuntime(lease).deadline;
     const source = new Proxy(value.probe.archive, { get(target, key) {
       if (key === 'append') return (id: string, ...args: Parameters<typeof target.append> extends [string, ...infer T] ? T : never) => {
-        if (id !== value.job.jobId) return target.append(id, ...args);
+        if (id !== bodyId) return target.append(id, ...args);
         if (afterAppend) target.append(id, ...args);
         throw failure;
       };
@@ -170,7 +171,7 @@ for (const afterAppend of [false, true]) test(`the Historian pump resumes public
     const attempts = value.probe.store.requestStatus(lease.activity, run.runId).attempts;
     assert.equal(attempts.length, 1); assert.equal(attempts[0]!.outcome, 'received');
     assert.equal(value.probe.transport.count, 1);
-    assert.equal(Boolean(value.probe.archive.lookup(value.job.jobId)), afterAppend);
+    assert.equal(Boolean(value.probe.archive.lookup(bodyId)), afterAppend);
     assert.throws(() => value.probe.store.readCompartment(value.probe.activity, value.job.jobId), /compartment-unavailable/);
     assert.equal(run.nextModel(), null);
     value.probe.close(); closed = true;
@@ -187,7 +188,7 @@ for (const afterAppend of [false, true]) test(`the Historian pump resumes public
     assert.equal(reopened.transport.count, 0);
     assert.equal(reopened.store.requestStatus(next.activity, recovered.runId).attempts.length, 1);
     assert.equal(reopened.store.readCompartment(reopened.activity, value.job.jobId).body.summary, 'A faithful synthetic summary.');
-    assert.equal(reopened.archive.events().filter(event => event.ack.eventId === value.job.jobId).length, 1);
+    assert.equal(reopened.archive.events().filter(event => event.ack.eventId === bodyId).length, 1);
   } finally { reopened?.close(); if (!closed) value.probe.close(); value.release(); rmSync(value.sandbox.root, { recursive: true, force: true }); }
 });
 
@@ -317,7 +318,8 @@ for (const historical of [false, true]) test('unknown reconciliation preserves c
       writeFileSync(path, readFileSync(path, 'utf8').replaceAll('A faithful synthetic summary.', 'X faithful synthetic summary.'));
       value.agent.newWindow();
     }
-    const request = value.agent.nextModel()!, attempt = value.agent.startModel(request, request.payload, value.probe.transport.kind);
+    // The legacy reader requires an actual receiver hit for a non-counting route.
+    const request = value.agent.nextModel()!, attempt = value.agent.startModel(request, request.payload, API_VERSION);
     assert.equal(value.agent.maySend(attempt.attemptId, request.payload), true);
     value.probe.transport.send(request.payload, attempt);
     if (!historical) writeFileSync(path, readFileSync(path, 'utf8').replaceAll('A faithful synthetic summary.', 'X faithful synthetic summary.'));

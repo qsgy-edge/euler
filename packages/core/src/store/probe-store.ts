@@ -1000,7 +1000,7 @@ CREATE TABLE pending_operations (
   FOREIGN KEY(operation_id,presentation_id) REFERENCES host_presentations(operation_id,presentation_id)
 ) STRICT;
 CREATE TABLE host_operation_delivery (
-  operation_id TEXT PRIMARY KEY REFERENCES pending_operations(operation_id), summary_event_id TEXT NOT NULL UNIQUE,
+  operation_id TEXT PRIMARY KEY REFERENCES pending_operations(operation_id), summary_event_id TEXT NOT NULL UNIQUE CHECK(substr(summary_event_id,15,1)='8'),
   owner_ack INTEGER NOT NULL DEFAULT 0 CHECK(owner_ack IN (0,1)),
   approval_source TEXT, approval_hash TEXT, model_source TEXT, model_hash TEXT,
   CHECK((approval_source IS NULL)=(approval_hash IS NULL)), CHECK((model_source IS NULL)=(model_hash IS NULL))
@@ -2621,7 +2621,7 @@ export class ProbeStore {
         return this.#requestAssembly(existing);
       }
       const assemblyId = randomUUID();
-      const capture = run.ownerKind === 'job' ? captureRouteFacts(input.route) : null;
+      const capture = this.#isCaptureRun(run) ? captureRouteFacts(input.route) : null;
       this.#db.prepare('INSERT INTO request_assemblies VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
         .run(assemblyId, input.runId, input.epoch, input.route, input.model, input.policyHash, input.estimator,
           identityHash, input.payloadHash, input.byteLength, input.estimatedTokens, JSON.stringify(input.budget),
@@ -2809,11 +2809,14 @@ export class ProbeStore {
       'assembly-retrieval-mismatch');
   }
 
-  #requestIntentCurrent(activity: Activity, run: RequestRun, assembly: RequestAssembly): boolean {
-    const isCaptureJob = run.ownerKind === 'job' && Boolean(this.#db.prepare(
+  #isCaptureRun(run: RequestRun): boolean {
+    return run.ownerKind === 'job' && Boolean(this.#db.prepare(
       'SELECT 1 FROM capture_jobs WHERE job_id=? UNION ALL SELECT 1 FROM capture_work WHERE job_id=? OR run_id=? LIMIT 1')
       .get(run.ownerId, run.ownerId, run.runId));
-    if (isCaptureJob) {
+  }
+
+  #requestIntentCurrent(activity: Activity, run: RequestRun, assembly: RequestAssembly): boolean {
+    if (this.#isCaptureRun(run)) {
       const work = this.#db.prepare('SELECT * FROM capture_work WHERE job_id=? AND run_id=?').get(run.ownerId, run.runId);
       check(work, 'capture-evidence-gap');
       this.#captureWorkBudget(work);
@@ -2946,13 +2949,13 @@ export class ProbeStore {
         // Only settled history can use a published compartment's original raw range.
         // Undefined keeps strict artifact checks; null denotes a sealed predecessor.
         if (currentAssemblyId !== undefined && assembly.assemblyId !== currentAssemblyId && assembly.state === 'finished') {
-          const row = this.#db.prepare(`SELECT c.* FROM compartments c JOIN capture_jobs j ON j.job_id=c.job_id
-            WHERE c.job_id=? AND j.source_owner=? AND j.consumer='historian'`).get(source.eventId, source.binding.sessionId);
+          const jobId = this.#historianBodyOwner(source);
+          const row = jobId && this.#db.prepare('SELECT * FROM compartments WHERE job_id=?').get(jobId);
           if (row) {
             const published = JSON.parse(String(row.source_json)) as SourceAck, attemptId = String(row.attempt_id);
             if (sameSourceAck(source, published)) {
               check(row.hash === sha256(JSON.stringify({ source: published, attemptId })), 'compartment-integrity');
-              const job = this.#captureJob(source.eventId);
+              const job = this.#captureJob(String(row.job_id));
               check(job.consumer === 'historian' && sameBinding(source.binding, job.source.binding), 'historian-owner-mismatch');
               refs = job.range; scope = job.scope;
             }
@@ -3164,10 +3167,11 @@ export class ProbeStore {
     check((run.state === 'authorized') === !events.some(row => row.kind === 'run-revoked' || row.kind === 'run-sealed'), 'ledger-evidence-gap');
     check(run.state !== 'revoked' || events.some(row => row.kind === 'run-revoked'), 'ledger-evidence-gap');
     check(run.state !== 'sealed' || events.some(row => row.kind === 'run-sealed'), 'ledger-evidence-gap');
+    const isCapture = this.#isCaptureRun(run);
     for (const assembly of assemblies) {
       const decodedAssembly = this.#requestAssembly(assembly);
       check(assemblyIdentityHash(decodedAssembly) === assembly.identity_hash, 'ledger-evidence-gap');
-      const capture = run.ownerKind === 'job' ? captureRouteFacts(decodedAssembly.route) : null;
+      const capture = isCapture ? captureRouteFacts(decodedAssembly.route) : null;
       check(assembly.capture_phase === (capture?.phase ?? null) && assembly.fallback_ordinal === (capture?.ordinal ?? null), 'ledger-evidence-gap');
       const receipt = assemblyList.find(event => event.assembly_id === assembly.assembly_id);
       check(receipt, 'ledger-evidence-gap');
@@ -3810,7 +3814,7 @@ export class ProbeStore {
   publishCompartment(lease: CaptureLease, attemptId: string, source: SourceAck): Compartment {
     return this.withActivity(lease.activity, () => {
       const job = this.#captureLease(lease, true), body = this.#historianBody(job, attemptId);
-      check(source.eventId === job.jobId && sameBinding(source.binding, job.source.binding), 'historian-owner-mismatch');
+      check(source.eventId === sourceEventId('historian-body', job.jobId) && sameBinding(source.binding, job.source.binding), 'historian-owner-mismatch');
       const stored = this.#archiveRef(source);
       check(stored.role === 'assistant' && stored.text === JSON.stringify(body), 'compartment-integrity');
       const hash = sha256(JSON.stringify({ source, attemptId }));
@@ -3832,7 +3836,7 @@ export class ProbeStore {
     const source = JSON.parse(String(row.source_json)) as SourceAck, attemptId = String(row.attempt_id);
     check(job.stage === 'complete' && row.hash === sha256(JSON.stringify({ source, attemptId })), 'compartment-integrity');
     const body = this.#historianBody(job, attemptId, binding);
-    check(source.eventId === jobId && sameBinding(source.binding, job.source.binding)
+    check(source.eventId === sourceEventId('historian-body', jobId) && sameBinding(source.binding, job.source.binding)
       && this.#archiveRef(source).text === JSON.stringify(body), 'compartment-integrity');
     const { row: jobRow, payload } = this.#readCaptureJobMetadata(jobId, binding);
     return { jobId, runId: String(jobRow.boundary_run_id), firstResponse: payload.firstResponse, endResponse: Number(jobRow.end_response),
@@ -4404,10 +4408,18 @@ export class ProbeStore {
     });
   }
 
+  #historianBodyOwner(ref: SourceAck): string | undefined {
+    if (ref.eventId[14] !== '8') return;
+    for (const row of this.#db.prepare("SELECT job_id FROM capture_jobs WHERE consumer='historian' AND source_owner=?")
+      .iterate(ref.binding.sessionId)) {
+      const jobId = String(row.job_id);
+      if (sourceEventId('historian-body', jobId) === ref.eventId) return jobId;
+    }
+  }
+
   #isCaptureOutput(ref: SourceAck): boolean {
-    // The body uses its durable job identity even before its publication row commits.
-    if (this.#db.prepare(`SELECT 1 FROM capture_jobs
-      WHERE job_id=? AND consumer='historian' AND source_owner=?`).get(ref.eventId, ref.binding.sessionId)) return true;
+    // The body address is reserved even before the publication row commits.
+    if (this.#historianBodyOwner(ref)) return true;
     const steps = this.#db.prepare(`SELECT e.payload,e.hash FROM request_events e
       JOIN capture_work w ON w.run_id=e.run_id JOIN capture_jobs j ON j.job_id=w.job_id
       JOIN sessions s ON s.session_id=j.source_owner
@@ -5125,7 +5137,7 @@ export class ProbeStore {
       const presentation = this.readMemoryPresentation(activity, token);
       check(isLiveMemoryOperation(presentation.kind) && presentation.operationId, 'correction-token-required');
       this.#db.prepare('INSERT OR IGNORE INTO host_operation_delivery(operation_id,summary_event_id) VALUES (?,?)')
-        .run(presentation.operationId, randomUUID());
+        .run(presentation.operationId, sourceEventId('correction-summary', presentation.operationId));
       return this.correctionDelivery(activity, token);
     });
   }
@@ -5137,6 +5149,7 @@ export class ProbeStore {
   #readCorrectionDelivery(presentation: MemoryPresentation, binding: Binding = this.#binding) {
     const row = this.#db.prepare('SELECT * FROM host_operation_delivery WHERE operation_id=?').get(presentation.operationId!);
     check(row, 'operation-delivery-missing');
+    check(row.summary_event_id === sourceEventId('correction-summary', presentation.operationId!), 'operation-delivery-evidence-gap');
     const source = (field: 'approval' | 'model'): SourceAck | null => {
       if (row[`${field}_source`] === null) return null;
       const payload = String(row[`${field}_source`]);

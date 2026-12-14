@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { writeSync } from 'node:fs';
-import { AgentRun, CaptureRun, DEFAULT_BUDGET } from '@euler/core';
+import { AgentRun, CaptureRun, DEFAULT_BUDGET, sourceEventId } from '@euler/core';
 import { openProbe } from '../../src/probe.ts';
 import { openSandbox, bindingOf } from '../../src/sandbox.ts';
 
@@ -22,12 +22,13 @@ function crash(): never {
 if (point === 'after-raw') crash();
 const job = probe.store.queueHistorianBoundary(probe.activity, agent.runId, { minBytes: 4096, maxBytes: 60000 })!;
 jobId = job.jobId;
+const bodyId = sourceEventId('historian-body', jobId);
 const lease = probe.store.claimCaptureJob(probe.activity, jobId, budget, 1000)!;
 const source = new Proxy(probe.archive, { get(target, key) {
   if (key === 'append') return (id: string, ...args: Parameters<typeof target.append> extends [string, ...infer T] ? T : never) => {
-    if (id === jobId && point === 'after-reply') crash();
+    if (id === bodyId && point === 'after-reply') crash();
     const result = target.append(id, ...args);
-    if (id === jobId && point === 'after-body') crash();
+    if (id === bodyId && point === 'after-body') crash();
     return result;
   };
   const value = Reflect.get(target, key, target); return typeof value === 'function' ? value.bind(target) : value;

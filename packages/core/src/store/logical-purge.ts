@@ -1117,10 +1117,8 @@ export function planPurge(db: DatabaseSync, recordId: string, carriers: PurgeCar
   for (const task of db.prepare('SELECT task_id FROM intent_tasks').all()) if (allSources.has(String(task.task_id)))
     qualifiedSources.set(String(task.task_id), allSources.get(String(task.task_id))!);
   for (const [table, tableRows] of rows) for (const column of identities[table] ?? []) {
-    // Job and attempt IDs deliberately name their archived output. Other object
-    // kinds cannot acquire a source event merely by sharing its UUID.
-    if (column === 'job_id' && ['capture_jobs', 'capture_job_sources', 'capture_work', 'capture_work_sources', 'compartments'].includes(table)
-      || table === 'request_attempts' && column === 'attempt_id') continue;
+    // Only an attempt directly names its archived response. A job ID is not its body address.
+    if (table === 'request_attempts' && column === 'attempt_id') continue;
     for (const row of tableRows) if (typeof row[column] === 'string' && allSources.has(row[column] as string))
       qualifiedSources.set(row[column] as string, allSources.get(row[column] as string)!);
   }

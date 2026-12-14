@@ -5,7 +5,7 @@ import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { platform, release, arch } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
-import { sha256 } from '@euler/core';
+import { sha256, sourceEventId } from '@euler/core';
 import { createSandbox, resourcesOf } from '../apps/cli/src/sandbox.ts';
 import type { Sandbox } from '../apps/cli/src/sandbox.ts';
 
@@ -113,6 +113,13 @@ for (const entry of fixture.cases) {
             assert.equal(JSON.parse(envelope.p3.messages[0].content).claim.content, claim.content);
             if (envelope.p2.length === 0) assert.equal(envelope.p3.intent.step, 'verifier');
           }
+        }
+        const toolSteps = db.prepare("SELECT * FROM request_events WHERE run_id=? AND step_kind='tool'").all(String(run.run_id));
+        assert.equal(toolSteps.length, archive.events.filter(item => item.event.role === 'tool').length);
+        for (const step of toolSteps) {
+          const id = sourceEventId('capture-tool', String(step.attempt_id), String(step.step_call_id));
+          assert.equal(step.source_event_id, id);
+          assert.deepEqual(JSON.parse(String(step.payload)).source, archive.ack(id));
         }
         const activated = entry.verification === 'verified' ? 1 : 0;
         assert.equal(db.prepare("SELECT count(*) AS n FROM memory_heads WHERE lifecycle='active'").get()!.n, activated);

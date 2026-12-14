@@ -36,7 +36,11 @@ for (const scenario of fixture.cases) {
   const cli = (name: string, command: string, args: string[] = [], expected = 0) =>
     run(name, ['apps/cli/src/main.ts', command, '--sandbox', sandbox.root, ...args], expected);
   const start = (name: string, args: string[] = []) => {
-    const child = startCli(['purge', '--sandbox', sandbox.root, ...args]);
+    const fault = scenario === 'postcondition-failure' ? {
+      ...process.env, EULER_PURGE_TEST_POINT: scenario,
+      NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${new URL('../apps/cli/test/support/purge-fault-hook.ts', import.meta.url).href}`,
+    } : undefined;
+    const child = startCli(['purge', '--sandbox', sandbox.root, ...args], undefined, undefined, fault);
     const log = { name, cli: child, input: [] as string[] }; children.push(log);
     commands.push({ command: [process.execPath, 'apps/cli/src/main.ts', 'purge', '--sandbox', sandbox.root, ...args], stdout: name + '.stdout.jsonl', stderr: name + '.stderr.txt', stdin: name + '.stdin.txt' });
     return child;
@@ -66,7 +70,6 @@ for (const scenario of fixture.cases) {
       snapshotId = cli('backup', 'backup').find(event => event.event === 'backup-result').snapshot.id;
       if (scenario === 'recovery') cli('recovery', 'restore-snapshot', ['--snapshot', snapshotId!]);
     }
-    if (scenario === 'postcondition-failure') fault('CREATE TRIGGER purge_test_ignore BEFORE DELETE ON memory_records BEGIN SELECT RAISE(IGNORE); END');
     if (scenario === 'unknown-carrier') writeFileSync(join(sandbox.root, 'unregistered-copy.json'), JSON.stringify(seeded.target));
     if (scenario === 'unhealthy-canonical') fault("UPDATE owner_fences SET health='failed'");
     if (scenario === 'broken-stream') { fault('DROP TRIGGER immutable_execution_events_update'); fault('UPDATE execution_events SET seq=seq+1'); }

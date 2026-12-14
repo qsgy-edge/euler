@@ -6,6 +6,7 @@ import { arch, release } from 'node:os';
 import { basename, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
+import { sourceEventId } from '@euler/core';
 
 const hash = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
 const args = parseArgs({ options: { 'transport-config': { type: 'string' } } });
@@ -68,6 +69,7 @@ for (const scenario of scenarios) {
       assert.equal(Boolean(published), success); assert.equal(work.stage, success ? 'complete' : ['unknown','cancel'].includes(scenario) ? 'unknown' : 'blocked');
       if (published) {
         const source = JSON.parse(String(published.source_json)), attemptId = String(published.attempt_id);
+        assert.equal(source.eventId, sourceEventId('historian-body', result.jobId));
         assert.equal(published.hash, hash(JSON.stringify({ source, attemptId })));
         assert.ok(attempts.some(attempt => attempt.attempt_id === attemptId && attempt.outcome === 'received'));
         const body = JSON.parse(read(source).text);

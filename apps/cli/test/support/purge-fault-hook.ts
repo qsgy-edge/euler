@@ -7,8 +7,10 @@ import { CliArchive } from '../../src/archive.ts';
 import { OwnerInfoLog } from '../../src/owner-memory.ts';
 import { CountingTransport } from '../../src/probe.ts';
 import { WindowsFileRoot } from '../../src/windows-files.ts';
+import { skipPurgeMutation } from './purge-skipped-mutation.ts';
 
 const point = process.env.EULER_PURGE_TEST_POINT!;
+if (point === 'postcondition-failure') skipPurgeMutation('memory_records', 'DELETE');
 let activeOwner = '';
 function crash(): never {
   fs.writeSync(1, JSON.stringify({ event: 'purge-fault', point }) + '\n');
