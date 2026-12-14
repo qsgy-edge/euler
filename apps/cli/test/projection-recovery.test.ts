@@ -6,8 +6,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { sha256 } from '@euler/core';
 import test from 'node:test';
 import { openProbe } from '../src/probe.ts';
-import { createSandbox, resourcesOf } from '../src/sandbox.ts';
-import { approvedSourceUnit } from './support/source-publication.ts';
+import { bindingOf, createSandbox, createSandboxSession, resourcesOf } from '../src/sandbox.ts';
+import { approvedSourceUnit, saveApprovedProposal } from './support/source-publication.ts';
 
 test('tokenizer upgrade verifies the replacement before switching either lane of the shared FTS', t => {
   const sandbox = createSandbox(), probe = openProbe(sandbox);
@@ -112,19 +112,33 @@ test('source failures roll back the affected document before settling the job an
   assert.equal(store.searchSources(activity, { query: 'Atlas' }).results.length, 2);
 });
 
-test('rebuilding cannot clear a failed source job whose generation is not canonical', t => {
+for (const column of ['owner_id', 'project_id', 'generation'])
+test(`drain and rebuild reject a source or proposal job with a mismatched ${column}`, t => {
   const sandbox = createSandbox(), probe = openProbe(sandbox);
   const { activity, archive, store } = probe;
   const db = new DatabaseSync(resourcesOf(sandbox).store.path);
   t.after(() => { db.close(); probe.close(); rmSync(sandbox.root, { recursive: true, force: true }); });
-  store.publishSourceUnit(activity, approvedSourceUnit(probe, {
-    ref: archive.append(randomUUID(), 'Atlas'), projectId: sandbox.fixture.projectId, kind: 'source', offset: 0, length: 5,
-  }));
+  const projectId = sandbox.fixture.projectId, ref = archive.append(randomUUID(), 'Atlas');
+  const other = { ...bindingOf(sandbox), sessionId: randomUUID(), projectId: randomUUID() };
+  createSandboxSession(sandbox, other);
+  openProbe(sandbox, undefined, undefined, other, undefined, true).close();
+  store.publishSourceUnit(activity, approvedSourceUnit(probe, { ref, projectId, kind: 'source', offset: 0, length: 5 }));
+  saveApprovedProposal(probe, { target: 'Atlas config', expectedChange: 'Atlas plan', owner: sandbox.fixture.ownerId,
+    scope: { kind: 'project', id: projectId, resolved: true }, evidenceRefs: [ref],
+    evaluation: { schema: 'evaluation-contract@1', level: 'L0', assertions: ['No behavior change'] } });
   db.function('euler_store_writer', () => 1);
-  db.exec('DROP TRIGGER source_projection_job_guard; UPDATE source_projection_jobs SET generation=generation+1');
-  assert.equal(store.drainSourceProjection(activity), 1);
+  db.exec('DROP TRIGGER source_projection_job_guard');
+  db.prepare(`UPDATE source_projection_jobs SET ${column}=?`).run(
+    column === 'generation' ? 2 : column === 'project_id' ? other.projectId : other.sessionId);
+  assert.equal(store.drainSourceProjection(activity), 2);
+  const states = () => db.prepare('SELECT status FROM source_projection_jobs').all().map(row => row.status);
+  assert.deepEqual(states(), ['failed', 'failed']);
   assert.throws(() => store.rebuildSourceProjection(activity), /source-projection-rebuild-incomplete/);
-  assert.equal(store.searchSources(activity, { query: 'Atlas' }).coverage.reason, 'index-failed');
+  assert.deepEqual(states(), ['failed', 'failed']);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM search_documents').get()!.n, 0);
+  const page = store.searchSources(activity, { query: 'Atlas' });
+  assert.notEqual(page.status, 'ready');
+  if (column !== 'project_id') assert.equal(page.coverage.reason, 'index-failed');
 });
 
 test('batch errors release the shared lease; ordinary draining does not rescan the full shared FTS', t => {

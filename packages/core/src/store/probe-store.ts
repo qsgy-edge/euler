@@ -5525,22 +5525,14 @@ export class ProbeStore {
         OR EXISTS (SELECT 1 FROM evolution_proposals p WHERE p.proposal_id=search_documents.unit_id
           AND p.owner=? AND p.scope_kind='project' AND p.scope_id=?)`)
         .run(projectId, this.#binding.ownerId, projectId, this.#binding.ownerId, projectId);
-      for (const row of sources) {
-        const unitId = String(row.unit_id);
-        this.#indexSourceUnit(unitId, 'rebuild');
-        const canonical = this.#sourceUnit(unitId).unit;
-        this.#db.prepare(`UPDATE source_projection_jobs SET status='done',processed_at=?,reason='rebuild'
-          WHERE owner_kind='session' AND unit_id=? AND generation=? AND content_hash=? AND status IN ('pending','failed')`)
-          .run(new Date().toISOString(), unitId, canonical.version, canonical.contentHash);
-      }
-      for (const row of proposals) {
-        const proposalId = String(row.proposal_id);
-        this.#indexProposal(proposalId, [projectId], 'rebuild');
-        const canonical = this.#proposalForProjects(proposalId, [projectId]);
-        this.#db.prepare(`UPDATE source_projection_jobs SET status='done',processed_at=?,reason='rebuild'
-          WHERE owner_kind='proposal' AND unit_id=? AND generation=? AND content_hash=? AND status IN ('pending','failed')`)
-          .run(new Date().toISOString(), proposalId, canonical.version, canonical.hash);
-      }
+      for (const row of sources) this.#indexSourceUnit(String(row.unit_id), 'rebuild');
+      for (const row of proposals) this.#indexProposal(String(row.proposal_id), [projectId], 'rebuild');
+      // The rebuilt rows and job settlements are validated together before commit.
+      this.#db.prepare(`UPDATE source_projection_jobs SET status='done',processed_at=?,reason='rebuild'
+        WHERE status IN ('pending','failed') AND project_id=? AND (owner_kind,unit_id,owner_id,generation,content_hash) IN (
+          SELECT owner_kind,unit_id,owner_id,projection_generation,content_hash FROM search_documents
+          WHERE project_id=? AND owner_kind IN ('session','proposal'))`)
+        .run(new Date().toISOString(), projectId, projectId);
       this.#replaceSearchIndex();
       check(this.#sourceProjectionHealthy(projectId), 'source-projection-rebuild-incomplete');
       this.#db.prepare('INSERT OR REPLACE INTO source_projection_health VALUES (?,0)').run(projectId);
@@ -5575,7 +5567,9 @@ export class ProbeStore {
         AND (p.proposal_id IS NULL OR p.owner!=? OR p.scope_id!=d.project_id) LIMIT 1`)
       .get(projectId, this.#binding.ownerId);
     if (missing || extra || missingProposal || extraProposal) return false;
-    if (this.#db.prepare("SELECT 1 FROM source_projection_jobs WHERE project_id=? AND status!='done' LIMIT 1").get(projectId)) return false;
+    if (this.#db.prepare(`SELECT 1 FROM source_projection_jobs j LEFT JOIN search_documents d ON d.unit_id=j.unit_id
+      WHERE j.status!='done' AND (j.project_id=? OR (d.project_id=? AND d.owner_kind IN ('session','proposal'))) LIMIT 1`)
+      .get(projectId, projectId)) return false;
     try {
       const sources = this.#db.prepare('SELECT unit_id FROM source_units WHERE owner_id=? AND project_id=?').all(this.#binding.ownerId, projectId);
       for (const row of sources) {
@@ -5616,12 +5610,13 @@ export class ProbeStore {
           this.#transaction(() => {
             if (job.owner_kind === 'session') {
               const canonical = this.#sourceUnit(String(job.unit_id)).unit;
-              check(canonical.projectId === projectId && canonical.version === Number(job.generation)
+              check(canonical.ref.binding.sessionId === job.owner_id && canonical.projectId === projectId
+                && canonical.version === Number(job.generation)
                 && canonical.contentHash === String(job.content_hash), 'source-projection-job-stale');
               this.#indexSourceUnit(canonical.unitId, 'batch');
             } else {
               const canonical = this.#proposalForProjects(String(job.unit_id), [projectId]);
-              check(canonical.scope.kind === 'project' && canonical.scope.id === projectId
+              check(canonical.proposalId === job.owner_id && canonical.scope.kind === 'project' && canonical.scope.id === projectId
                 && canonical.version === Number(job.generation) && canonical.hash === String(job.content_hash), 'source-projection-job-stale');
               this.#indexProposal(canonical.proposalId, [projectId], 'batch');
             }
