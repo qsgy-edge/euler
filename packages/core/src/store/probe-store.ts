@@ -652,6 +652,12 @@ CREATE UNIQUE INDEX request_attempt_event_once ON request_events(attempt_id,kind
   WHERE kind IN ('model/request-attempt-started@v1','model/request-attempt-finished@v1','model/request-attempt-reconciled@v1');
 CREATE UNIQUE INDEX request_response_once ON request_events(attempt_id) WHERE agent_kind='response' OR step_kind='response';
 CREATE UNIQUE INDEX request_capture_tool_once ON request_events(attempt_id,step_call_id) WHERE step_kind='tool';
+CREATE TRIGGER request_capture_tool_owner BEFORE INSERT ON request_events
+WHEN NEW.step_kind='tool' AND NOT EXISTS (
+  SELECT 1 FROM request_events r WHERE r.attempt_id=NEW.attempt_id AND r.run_id=NEW.run_id
+    AND r.step_kind='response' AND r.step_phase='verifier' AND r.step_outcome='response'
+    AND r.source_owner=NEW.source_owner AND r.seq<NEW.seq
+) BEGIN SELECT RAISE(ABORT,'capture-output-identity'); END;
 CREATE INDEX request_source_access ON request_events(source_owner,source_event_id) WHERE agent_kind='source-access';
 CREATE TABLE request_assemblies (
   assembly_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES request_runs(run_id), epoch INTEGER NOT NULL,
@@ -4449,10 +4455,10 @@ export class ProbeStore {
       JOIN sessions s ON s.session_id=j.source_owner
       WHERE e.kind='capture/step@v1' AND e.source_event_id=? AND s.owner_id=? AND coalesce((SELECT project_id FROM capture_scope_resolutions sr WHERE sr.job_id=j.job_id),j.source_project_id) IS ?`)
       .all(ref.eventId, ref.binding.ownerId, ref.binding.projectId);
-    if (steps.length) return steps.some(row => {
+    if (steps.some(row => {
       check(sha256(String(row.payload)) === row.hash, 'capture-evidence-gap');
       return sameBinding(JSON.parse(String(row.payload)).source.binding, ref.binding);
-    });
+    })) return true;
     // A verifier may have committed the tool append but not its step. The
     // address is reserved by the reply in that session, not by a copied ID.
     if (ref.eventId[14] === '8') {
@@ -4468,6 +4474,7 @@ export class ProbeStore {
       }
       return false;
     }
+    if (steps.length) return false;
     // Before the step is recorded, a response uses its already-owned attempt identity.
     return !!this.#db.prepare(`SELECT 1 FROM request_attempts a
       JOIN capture_work w ON w.run_id=a.run_id JOIN capture_jobs j ON j.job_id=w.job_id

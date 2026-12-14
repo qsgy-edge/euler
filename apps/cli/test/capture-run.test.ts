@@ -107,8 +107,8 @@ for (const fault of ['write ordinal', 'phase', 'fallback ordinal'] as const)
     assert.throws(() => probe.store.auditStore(probe.activity), /ledger-evidence-gap/);
   });
 
-for (const tamperPayload of [false, true])
-test(`the background run records real job attempts and rejects a changed tool identity (payload=${tamperPayload})`, () => {
+for (const tamper of ['column', 'payload', 'session'])
+test(`the background run records real job attempts and rejects a changed tool identity (${tamper})`, () => {
   const sandbox = createSandbox();
   const probe = openProbe(sandbox, undefined, undefined, undefined, undefined, true);
   try {
@@ -168,10 +168,32 @@ test(`the background run records real job attempts and rejects a changed tool id
         .run(attemptId, tool.event_id!), /CHECK/);
       for (const field of ['attempt_id','step_phase','step_kind','step_outcome','step_claim_head_id','step_call_id'])
         assert.throws(() => db.prepare(`UPDATE request_events SET ${field}=NULL WHERE event_id=?`).run(tool.event_id!), /CHECK/);
-      db.prepare("UPDATE request_events SET step_call_id='other' WHERE event_id=?").run(tool.event_id!);
-      if (tamperPayload) {
-        const payload = JSON.stringify({ ...JSON.parse(String(tool.payload)), callId: 'other' });
-        db.prepare('UPDATE request_events SET payload=?,hash=? WHERE event_id=?').run(payload, sha256(payload), tool.event_id!);
+      if (tamper === 'session') {
+        db.function('euler_store_writer', () => 1);
+        const other = { ...bindingOf(sandbox), sessionId: randomUUID() };
+        createSandboxSession(sandbox, other);
+        assert.throws(() => db.prepare(`INSERT INTO request_events
+          (event_id,run_id,seq,kind,attempt_id,activity_id,created_at,payload,hash,step_phase,step_kind,step_outcome,
+           step_claim_head_id,step_call_id,step_fallback_ordinal,source_owner,source_event_id)
+          SELECT ?,run_id,(SELECT max(seq)+1 FROM request_events WHERE run_id=?),kind,attempt_id,activity_id,created_at,
+            payload,hash,step_phase,step_kind,step_outcome,step_claim_head_id,'peer',step_fallback_ordinal,?,?
+          FROM request_events WHERE event_id=?`)
+          .run(randomUUID(), run.runId, other.sessionId, sourceEventId('capture-tool', attemptId, 'peer'), tool.event_id!), /capture-output-identity/);
+        const ack = probe.archive.lookup(eventId)!;
+        const peer = openProbe(sandbox, undefined, undefined, other, undefined, true);
+        const changed = JSON.parse(String(tool.payload));
+        try { changed.source = peer.archive.append(eventId, probe.archive.read(ack).text, 'tool'); }
+        finally { peer.close(); }
+        const encoded = JSON.stringify(changed);
+        db.prepare('UPDATE request_events SET source_owner=?,payload=?,hash=? WHERE event_id=?')
+          .run(other.sessionId, encoded, sha256(encoded), tool.event_id!);
+        assert.throws(() => probe.store.expandSource(probe.activity, { ref: ack, offset: 0, limit: 4096 }), /source-derived/);
+      } else {
+        db.prepare("UPDATE request_events SET step_call_id='other' WHERE event_id=?").run(tool.event_id!);
+        if (tamper === 'payload') {
+          const payload = JSON.stringify({ ...JSON.parse(String(tool.payload)), callId: 'other' });
+          db.prepare('UPDATE request_events SET payload=?,hash=? WHERE event_id=?').run(payload, sha256(payload), tool.event_id!);
+        }
       }
       assert.throws(() => probe.store.requestStatus(lease.activity, run.runId), /ledger-evidence-gap/);
       assert.throws(() => probe.store.auditStore(probe.activity), /ledger-evidence-gap/);
