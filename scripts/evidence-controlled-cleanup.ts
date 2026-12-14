@@ -69,14 +69,18 @@ for (const scenario of cases.cases) {
     if (scenario === 'retired-backup') assert.ok(snapshots.some(row => row.state === 'retired'));
     if (scenario === 'migration-backup') assert.ok(snapshots.some(row => row.kind === 'migration'));
     save('snapshot-states.json', snapshots);
-    cli = startCli(['purge', '--sandbox', sandbox.root, '--record', seeded.recordId]);
-    commands.push({ command: [process.execPath, 'apps/cli/src/main.ts', 'purge', '--sandbox', sandbox.root, '--record', seeded.recordId],
-      stdout: 'purge.stdout.jsonl', stderr: 'purge.stderr.txt', stdin: 'purge.stdin.txt', exit: 'purge.exit.json' });
+    const args = ['purge', '--sandbox', sandbox.root, '--record', seeded.recordId];
+    const purgeCommand = { command: [process.execPath, 'apps/cli/src/main.ts', ...args], startedAt: new Date().toISOString(), completedAt: '',
+      stdout: 'purge.stdout.jsonl', stderr: 'purge.stderr.txt', stdin: 'purge.stdin.txt', exit: 'purge.exit.json' };
+    cli = startCli(args);
+    cli.child.once('close', () => { purgeCommand.completedAt = new Date().toISOString(); });
+    commands.push(purgeCommand);
     if (project) {
       const rejected = await cli.waitFor('purge-rejected');
       assert.equal(rejected.reason, 'purge-file-write-ownership-unresolved');
       assert.ok(!cli.observations.some(e => e.event === 'purge-preview'));
-      assert.deepEqual(readFileSync(join(project, 'result.md')), readFileSync(join(path, 'project-before.md')));
+      cpSync(join(project, 'result.md'), join(path, 'project-after.md'));
+      assert.deepEqual(readFileSync(join(path, 'project-after.md')), readFileSync(join(path, 'project-before.md')));
       assert.ok(!db.prepare("SELECT 1 FROM memory_events WHERE kind='purge-logical-commit'").get());
       assert.equal((await cli.exit).code, 0);
       observations.push({ scenario, status: 'pass', result: 'preflight-rejected', reason: rejected.reason, commands }); continue;
@@ -149,6 +153,7 @@ const contractCommand = ['--test', '--test-concurrency=1', 'apps/cli/test/purge-
   'apps/cli/test/purge-complete.test.ts', 'apps/cli/test/purge-faults.test.ts', 'apps/cli/test/purge-source-recovery.test.ts'];
 const contractStarted = new Date().toISOString();
 const contracts = spawnSync(process.execPath, contractCommand, { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
+const contractCompleted = new Date().toISOString();
 writeFileSync(join(directory, 'contract-tests.stdout.txt'), contracts.stdout ?? '');
 writeFileSync(join(directory, 'contract-tests.stderr.txt'), contracts.stderr ?? '');
 if (contracts.status !== 0 || contracts.error) failed = true;
@@ -165,7 +170,7 @@ const receipt = { schema: 't22b-controlled-cleanup-receipt@1', synthetic: true, 
   evidenceCopies: { owner: 'independent-synthetic-evidence-runner', path: directory, controlledByPurge: false },
   unverified: ['Power loss and torn writes within one archive entry are not process-boundary crash evidence.',
     'ENOSPC and SQLITE_FULL are injected at actual owner/SQLite boundaries; no physical volume is filled.'],
-  contractTests: { command: [process.execPath, ...contractCommand], startedAt: contractStarted, completedAt: new Date().toISOString(),
+  contractTests: { command: [process.execPath, ...contractCommand], startedAt: contractStarted, completedAt: contractCompleted,
     exitCode: contracts.status, signal: contracts.signal, stdout: 'contract-tests.stdout.txt', stderr: 'contract-tests.stderr.txt' },
   observations, evidenceGaps, files };
 writeFileSync(join(directory, 'receipt.json'), JSON.stringify(receipt, null, 2) + '\n');

@@ -29,10 +29,12 @@ for (const scenario of fixture.cases) {
   let outputRoot: string | undefined;
   const commands: Record<string, unknown>[] = [];
   const run = (name: string, args: string[], expected: 'success' | 'error' | 'kill' = 'success', input?: string) => {
+    const startedAt = new Date().toISOString();
     const result = spawnSync(process.execPath, args, { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, ...(input === undefined ? {} : { input }) });
     if (input !== undefined) writeFileSync(join(path, name + '.stdin.txt'), input);
     writeFileSync(join(path, name + '.stdout.jsonl'), result.stdout ?? ''); writeFileSync(join(path, name + '.stderr.txt'), result.stderr ?? '');
-    commands.push({ command: [process.execPath, ...args], exitCode: result.status, signal: result.signal, stdout: name + '.stdout.jsonl', stderr: name + '.stderr.txt', ...(input === undefined ? {} : { stdin: name + '.stdin.txt' }) });
+    commands.push({ command: [process.execPath, ...args], startedAt, completedAt: new Date().toISOString(),
+      exitCode: result.status, signal: result.signal, stdout: name + '.stdout.jsonl', stderr: name + '.stderr.txt', ...(input === undefined ? {} : { stdin: name + '.stdin.txt' }) });
     assert.equal(result.error, undefined);
     if (expected === 'success') assert.equal(result.status, 0, result.stderr);
     else assert.ok(result.signal === 'SIGKILL' || result.status !== 0);
@@ -518,12 +520,13 @@ const contractConcurrency = process.platform === 'win32' ? 1 : Math.max(1, Math.
 const contractTestCommand = ['--test',`--test-concurrency=${contractConcurrency}`,'--test-reporter=tap',
   'apps/cli/test/backup.test.ts','apps/cli/test/backup-inventory.test.ts','apps/cli/test/backup-recovery.test.ts','apps/cli/test/backup-integrity.test.ts','apps/cli/test/backup-content.test.ts','apps/cli/test/backup-operations.test.ts','apps/cli/test/backup-relations.test.ts'];
 const relationEvidence = join(directory,'canonical-relations');
+const contractStarted = new Date().toISOString();
 const contractTestResult = spawnSync(process.execPath, contractTestCommand, { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024,
   env: { ...process.env, EULER_BACKUP_RELATIONS_EVIDENCE: relationEvidence } });
 writeFileSync(join(directory,'contract-tests.stdout.tap'),contractTestResult.stdout ?? '');
 writeFileSync(join(directory,'contract-tests.stderr.txt'),contractTestResult.stderr ?? '');
-const contractTests = { command: [process.execPath,...contractTestCommand], exitCode: contractTestResult.status,
-  signal: contractTestResult.signal, error: contractTestResult.error?.message ?? null,
+const contractTests = { command: [process.execPath,...contractTestCommand], startedAt: contractStarted, completedAt: new Date().toISOString(),
+  exitCode: contractTestResult.status, signal: contractTestResult.signal, error: contractTestResult.error?.message ?? null,
   stdout: 'contract-tests.stdout.tap', stderr: 'contract-tests.stderr.txt', fixtures: 'canonical-relations' };
 if (contractTestResult.status !== 0 || contractTestResult.error) failed = true;
 function files(path: string, prefix = ''): string[] {
