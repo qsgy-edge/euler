@@ -20,7 +20,7 @@ import { restrictShadowWrites } from './shadow-writes.ts';
 import { checkSqliteSnapshot, deleteSnapshot, inspectSnapshotFiles, removeSnapshotFiles, snapshotBytes, snapshotDataHash, snapshotDirectoryExists, syncSnapshotDirectory, syncSnapshotFile, verifiedSnapshotBytes, verifySnapshot, writeSnapshotFile } from './snapshots.ts';
 import type { SnapshotFile, StoreSnapshot, SnapshotCleanupManifest } from './snapshots.ts';
 import { auditFileEvidence, fileProvenanceDDL, fileVersion, physicalVersions } from './file-provenance.ts';
-import { checkStoreSchema, probeSchemaVersion, recoveryReadDDL } from './recovery-schema.ts';
+import { checkStoreConstraints, checkStoreSchema, probeSchemaVersion, recoveryReadDDL } from './recovery-schema.ts';
 import { copyRecoveryHistory, ownerIssueDigest, recoveryOwnerKey, ownerRecoveryReceipt, sealRecoveryOwner, storedReads, limitRecoveryReadCoverage, recoveryReadDigest, writeRecoveryReads, frozenRecoveryOwners, freezeSourceReads, recoverySourceOwners, recoveryAllowsRead, recoveryFileNames, recoveryReadProject, recoveryReceipts, readRecoveryPlanMetadata, restoreFile } from './snapshot-recovery.ts';
 import type { RecoverySourceReads, SnapshotRecoveryPlan, SnapshotRecoveryPreparation, SnapshotRecoveryReceipt } from './snapshot-recovery.ts';
 import type { ControlledFile, FileReceipt } from '../context/file-contract.ts';
@@ -8500,6 +8500,7 @@ export class ProbeStore {
       const head = this.#db.prepare('SELECT event_id FROM intent_heads WHERE session_id=? AND branch_id=?').get(binding.sessionId, binding.branchId);
       check((head?.event_id ?? null) === (latest?.eventId ?? null), 'intent-evidence-gap');
     }
+    checkStoreConstraints(this.#db, DDL);
     return sqliteHealth;
   }
 
@@ -8623,8 +8624,11 @@ export class ProbeStore {
       sameFile(directory.path, directory.identity);
       const path = join(directory.path, 'store.sqlite');
       const snapshotDb = new DatabaseSync(path);
-      try { checkSqliteSnapshot(snapshotDb); snapshotDb.exec('PRAGMA journal_mode=DELETE'); }
-      finally { snapshotDb.close(); }
+      try {
+        checkSqliteSnapshot(snapshotDb);
+        this.#checkSnapshotSchema(snapshotDb);
+        snapshotDb.exec('PRAGMA journal_mode=DELETE');
+      } finally { snapshotDb.close(); }
       syncSnapshotFile(path);
       const bytes = readFileSync(path);
       const snapshot: StoreSnapshot = { schema: 'store-snapshot@1', id: prepared.id, kind, createdAt, day, storeId: this.#storeId,
@@ -8821,6 +8825,11 @@ export class ProbeStore {
     });
   }
 
+  #checkSnapshotSchema(db: DatabaseSync): void {
+    checkStoreSchema(db, probeSchemaDigest, this.#storeId, this.#appId, userInfo().username);
+    checkStoreConstraints(db, DDL);
+  }
+
   #selectedRecoverySnapshot(snapshotId: string): StoreSnapshot {
     check(!this.#db.prepare('SELECT 1 FROM store_snapshots WHERE cleanup IS NOT NULL LIMIT 1').get(), 'snapshot-cleanup-in-progress');
     const saved = this.#db.prepare("SELECT * FROM store_snapshots WHERE snapshot_id=? AND state='ready'").get(snapshotId);
@@ -8829,7 +8838,7 @@ export class ProbeStore {
     check(snapshot.state === 'ready', 'snapshot-not-recoverable');
     verifySnapshot(snapshot);
     const source = new DatabaseSync(join(snapshot.directory.path, 'store.sqlite'), { readOnly: true });
-    try { checkStoreSchema(source, probeSchemaDigest, this.#storeId, this.#appId, userInfo().username); }
+    try { this.#checkSnapshotSchema(source); }
     finally { source.close(); }
     return snapshot;
   }
@@ -8995,7 +9004,7 @@ export class ProbeStore {
         // Node 24.18's SQLite API can read the exact rollback-journal image produced by backup.
         check('deserialize' in snapshot && typeof snapshot.deserialize === 'function', 'snapshot-deserialization-unavailable');
         snapshot.deserialize(selectedImage);
-        checkStoreSchema(snapshot, probeSchemaDigest, this.#storeId, this.#appId, userInfo().username);
+        this.#checkSnapshotSchema(snapshot);
         recoveryReceipts(snapshot);
         const reads: RecoverySourceReads = {};
         plan.sources = this.#controlledSourceOwners(current);
@@ -9044,7 +9053,7 @@ export class ProbeStore {
         stage.function('euler_store_writer', () => 1);
         stage.function('euler_purge_writer', () => 0);
         stage.exec('PRAGMA foreign_keys=ON; BEGIN IMMEDIATE; PRAGMA defer_foreign_keys=ON;');
-        checkStoreSchema(stage, probeSchemaDigest, this.#storeId, this.#appId, userInfo().username);
+        this.#checkSnapshotSchema(stage);
         const copy = (table: string, row: Record<string, unknown>) => {
           const columns = Object.keys(row);
           stage.prepare(`INSERT OR IGNORE INTO ${table} (${columns.join(',')}) VALUES (${columns.map(() => '?').join(',')})`)

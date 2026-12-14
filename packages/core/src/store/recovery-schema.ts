@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync } from 'node:sqlite';
 import { check } from '../contracts.ts';
 
 const receiptGuard = `CREATE TRIGGER immutable_recovery_receipt BEFORE UPDATE OF receipt,digest,operation_id ON store_recovery_events
@@ -51,6 +51,28 @@ WHEN euler_purge_writer()!=1 BEGIN SELECT RAISE(ABORT,'append-only'); END;`;
 export const recoveryReadDDL = readTables + receiptGuard + ownerSeals + ownerIssues;
 
 export const probeSchemaVersion = 40;
+
+function catalog(db: DatabaseSync): string {
+  const objects = db.prepare(`SELECT type,name,tbl_name,sql FROM sqlite_schema
+    WHERE name NOT GLOB 'sqlite_stat[1-4]' ORDER BY type,name`).all();
+  // Switching the rebuilt FTS table quotes its name and the names of its shadow tables.
+  for (const row of objects) if (row.type === 'table' && typeof row.sql === 'string') {
+    row.sql = row.sql.replace(/^(CREATE (?:VIRTUAL )?TABLE )(['"])(search_fts(?:_\w+)?)\2/, '$1$3');
+  }
+  return JSON.stringify(objects);
+}
+
+const expectedCatalogs = new Map<string, string>();
+export function checkStoreConstraints(db: DatabaseSync, ddl: string): void {
+  if (!expectedCatalogs.has(ddl)) {
+    const reference = new DatabaseSync(':memory:');
+    try {
+      reference.exec(ddl);
+      expectedCatalogs.set(ddl, catalog(reference));
+    } finally { reference.close(); }
+  }
+  check(catalog(db) === expectedCatalogs.get(ddl), 'store-schema-constraints-mismatch');
+}
 
 export function checkStoreSchema(db: DatabaseSync, currentDigest: string, storeId: string, appId: string, osUser: string) {
   check(db.prepare('PRAGMA user_version').get()!.user_version === probeSchemaVersion, 'unsupported-probe-schema');
